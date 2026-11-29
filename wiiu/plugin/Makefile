@@ -13,7 +13,7 @@ WUPS_ROOT  ?= $(DEVKITPRO)/wups
 TARGET   := wiiu-recorder
 BUILD    := build
 SOURCES  := source
-INCLUDES := source
+INCLUDES := source ../common/source
 
 # Set CAPTURE_HOOK=1 to register the frame-counting GX2SwapScanBuffers probe.
 CAPTURE_HOOK ?= 0

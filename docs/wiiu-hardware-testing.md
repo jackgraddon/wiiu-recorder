@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.3-diag** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.4-fs** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -43,7 +43,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
    (~10 s at 60 fps). `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to
    catch state-machine errors.
 
-Two extra diagnostics in v0.0.3-diag:
+Two extra diagnostics in v0.0.4-fs:
 
 - `sd:/wiiu-recorder-probe.boot` (or `usb:/…`) is created whenever plugin code executes. If it exists but the
   `.log` does not, filesystem writes are failing after the marker.
@@ -98,7 +98,7 @@ Work down this list and report where it stops:
 - [ ] The active environment contains `PluginBackend.wms`, `FunctionPatcherModule.wms`, `MemoryMappingModule.wms`,
       `NotificationModule.wms` and the WUMSLoader setup files. Without the backend the plugin is only listed, never
       loaded.
-- [ ] You launched a game/title after booting; v0.0.3-diag writes most lines on `ON_APPLICATION_START`, not at boot.
+- [ ] You launched a game/title after booting; v0.0.4-fs writes most lines on `ON_APPLICATION_START`, not at boot.
 - [ ] `wiiu-recorder-probe.boot` exists on the SD card. If yes, the plugin code ran and only file logging failed.
 - [ ] Check Aroma's own log output (`LoggingModule.wms`, UDP 4405, or CafeOS) for a message such as
       `Failed to load plugin: .../wiiu-recorder.wps`, `Relocations failed`, or a heap-corruption/compat warning.
@@ -111,8 +111,8 @@ Work down this list and report where it stops:
 its code, three things happen:
 
 - the plugin config menu (opened with **L + DPAD-DOWN + MINUS**) gains a stub item named
-  **`PROBE CODE RAN - v0.0.3`**;
-- `sd:/wiiu-recorder-minimal.boot` is created;
+  **`PROBE CODE RAN - v0.0.4`**;
+- `sd:/wiiu-recorder-minimal.boot` is created via the raw coreinit FS API;
 - WHB lines such as `init_plugin config_init=0` appear via `LoggingModule` and UDP 4405.
 
 If none appear, the loader is not executing our plugin code at all (build/load/enable problem). If the config item

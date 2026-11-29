@@ -34,6 +34,9 @@ boot-marker and config-stub tests matter.
 - `WUPSConfigAPI_Init()` requires a non-NULL menu-closed callback; passing `NULL` returns
   `WUPSCONFIG_API_RESULT_INVALID_ARGUMENT` and leaves the plugin showing “This plugin can not be configured”.
   The v0.0.2 minimal test had this bug; v0.0.3 supplies a no-op closed callback.
+- Hardware UDP capture showed `fopen("sd:/...")` and `fopen("usb:/...")` both fail with errno 88 (`ENOSYS`)
+  from inside our WUPS plugins. The guide recommends the raw `coreinit/filesystem.h` API for plugins/system code;
+  v0.0.4 writes to `/vol/external01/...` with `FSOpenFile` / `FSWriteFile` instead.
 
 ## Logging
 

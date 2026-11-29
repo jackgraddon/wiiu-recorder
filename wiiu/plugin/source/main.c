@@ -1,24 +1,27 @@
 /* wiiu-recorder: Aroma/WUPS diagnostic probe.
  *
  * This is NOT a recorder. It counts GX2SwapScanBuffers calls and logs lifecycle events. It copies no pixels.
- * Logging deliberately uses two channels: a file on sd:/ (and usb:/ as fallback) and Aroma's WHB log
- * (LoggingModule, with UDP fallback) because the SD card may not be usable during early plugin init.
+ * Logging deliberately uses three channels: raw coreinit FS writes to /vol/external01 (newlib fopen is ENOSYS
+ * inside these plugins), Aroma's WHB log (LoggingModule + UDP), and no silent failure.
  * See docs/wiiu-hardware-testing.md.
  */
 #include <wups.h>
 
-#include <errno.h>
 #include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <whb/log.h>
 #include <whb/log_module.h>
 #include <whb/log_udp.h>
 
+#include "fs_write.h"
 #include "recorder_state.h"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.3-diag");
+WUPS_PLUGIN_VERSION("v0.0.4-fs");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -41,47 +44,46 @@ static void init_whb_log(void) {
     }
 }
 
-/* Try both SD and USB, and always mirror to WHB so a failing filesystem is visible. */
 static void probe_log(const char *fmt, ...) {
     char line[192];
+    char fileLine[224];
     va_list args;
     va_start(args, fmt);
     vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
+    snprintf(fileLine, sizeof(fileLine), "%s\n", line);
 
     if (s_whb_ready) {
         WHBLogPrintf("[wiiu-recorder] %s\n", line);
     }
 
-    static const char *const paths[] = {"sd:/wiiu-recorder-probe.log", "usb:/wiiu-recorder-probe.log"};
+    static const char *const paths[] = {"/vol/external01/wiiu-recorder-probe.log",
+                                        "/vol/external02/wiiu-recorder-probe.log"};
+    FSStatus errors[2]               = {FS_STATUS_OK, FS_STATUS_OK};
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *f = fopen(paths[i], "a");
-        if (f != NULL) {
-            fprintf(f, "%s\n", line);
-            fclose(f);
+        errors[i] = wrFsWrite(paths[i], "a", fileLine, (uint32_t) strlen(fileLine));
+        if (errors[i] == FS_STATUS_OK) {
             return;
         }
     }
     if (s_whb_ready) {
-        WHBLogPrintf("[wiiu-recorder] WARNING: could not open probe log on sd:/ or usb:/\n");
+        WHBLogPrintf("[wiiu-recorder] WARNING: probe log write failed sd=%d usb=%d\n", errors[0], errors[1]);
     }
 }
 
-/* A separate marker file makes it obvious whether plugin code ran at all. */
 static void probe_touch(void) {
-    static const char *const paths[] = {"sd:/wiiu-recorder-probe.boot", "usb:/wiiu-recorder-probe.boot"};
-    int errors[2]                    = {0, 0};
+    static const char marker[] = "wiiu-recorder probe code executed\n";
+    static const char *const paths[] = {"/vol/external01/wiiu-recorder-probe.boot",
+                                        "/vol/external02/wiiu-recorder-probe.boot"};
+    FSStatus errors[2]               = {FS_STATUS_OK, FS_STATUS_OK};
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *f = fopen(paths[i], "w");
-        if (f != NULL) {
-            fputs("wiiu-recorder probe code executed\n", f);
-            fclose(f);
+        errors[i] = wrFsWrite(paths[i], "w", marker, sizeof(marker) - 1);
+        if (errors[i] == FS_STATUS_OK) {
             return;
         }
-        errors[i] = errno;
     }
     if (s_whb_ready) {
-        WHBLogPrintf("[wiiu-recorder] WARNING: marker fopen failed sd=%d usb=%d\n", errors[0], errors[1]);
+        WHBLogPrintf("[wiiu-recorder] WARNING: marker write failed sd=%d usb=%d\n", errors[0], errors[1]);
     }
 }
 
@@ -110,7 +112,6 @@ ON_APPLICATION_START() {
 }
 
 ON_RELEASE_FOREGROUND() {
-    /* A title is losing foreground (HOME Menu / system UI): end any in-flight recording. */
     wr_state_stop(&s_state);
     log_state("foreground_released");
 }
@@ -140,5 +141,6 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
         }
     }
 }
-WUPS_MUST_REPLACE(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers);
+WUPS_MUST_REPLACE_FOR_PROCESS(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers,
+                              WUPS_FP_TARGET_PROCESS_ALL);
 #endif
