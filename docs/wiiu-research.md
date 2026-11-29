@@ -30,8 +30,10 @@ boot-marker and config-stub tests matter.
 - Function patches default to games and the menu. `GX2SwapScanBuffers` is also hooked by the backend itself to
   open the config menu, so multiple patches on that function are expected to coexist via trampolines.
 - v0.0.5 reported `frames_seen=0` at title exit despite the config-menu combo working through
-  `GX2SwapScanBuffers`; this points to our patch target/application, not the function choice. v0.0.6-all widens the
-  diagnostic patch to all processes and logs `gx2_hook_first_call` plus idle heartbeats.
+  `GX2SwapScanBuffers`, pointing to patch target/application rather than the function choice. v0.0.6-all widened the
+  patch to all processes and counted `frames_seen=20`, proving the hook works, but also patched the HOME Menu and
+  froze the console on a second HOME Menu open. v0.0.7-game narrows the patch to games only and removes logging from
+  inside the hook.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.

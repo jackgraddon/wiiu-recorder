@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.6-all** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.7-game** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -32,27 +32,26 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
    ```text
    plugin_loaded frames_seen=0 accepted=0 dropped=0
    app_started frames_seen=0 accepted=0 dropped=0
-   heartbeat frames_seen=600 accepted=0 dropped=0
    foreground_released frames_seen=1812 accepted=0 dropped=0
    foreground_acquired frames_seen=1812 accepted=0 dropped=0
    app_requests_exit frames_seen=2145 accepted=0 dropped=0
    app_ended frames_seen=2145 accepted=0 dropped=0
    ```
 
-   `frames_seen` should increase while a title is rendering; `heartbeat` is written roughly every 600 frames
-   (~10 s at 60 fps). `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to
-   catch state-machine errors.
+   `frames_seen` should increase while a game is rendering; it is logged at lifecycle events. Logging inside the
+   GX2 hook was removed after it proved unreliable from title process context. `accepted`/`dropped` stay at zero
+   until actual recording is implemented; they are there to catch state-machine errors.
 
-Diagnostics in v0.0.6-all:
+Diagnostics in v0.0.7-game:
 
 - Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
-- `gx2_hook_first_call` proves the replacement ran at least once. `heartbeat frames_seen=600` is logged every 600
-  swap calls even when recording is idle.
-- The GX2 patch targets **all processes** for this diagnostic, because v0.0.5 with the default game/menu target
-  still reported `frames_seen=0` even though Aroma's own config-menu combo (also on `GX2SwapScanBuffers`) worked.
+- The GX2 patch targets **games only**. v0.0.6-all proved the hook works (`frames_seen=20`) but also patched the
+  HOME Menu and froze the console on a second HOME Menu open; do not use v0.0.6 on hardware.
+- The hook does no logging and only increments the counter before calling the real function. Counts appear in the
+  normal lifecycle logs.
 - No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
   console at boot; do not use v0.0.4 on hardware.
 

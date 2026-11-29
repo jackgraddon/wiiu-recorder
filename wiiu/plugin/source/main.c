@@ -19,7 +19,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.6-all");
+WUPS_PLUGIN_VERSION("v0.0.7-game");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -27,8 +27,6 @@ WUPS_USE_WUT_DEVOPTAB();
 
 static wr_state_t s_state;
 static bool s_whb_ready = false;
-static bool s_hook_seen = false;
-static uint32_t s_heartbeat = 0;
 
 static void init_whb_log(void) {
     if (s_whb_ready) {
@@ -100,16 +98,8 @@ ON_APPLICATION_ENDS() {
 /* Probe only: count swap calls. Do not copy framebuffers here until the capture path has been measured. */
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
-    if (!s_hook_seen) {
-        s_hook_seen = true;
-        probe_log("gx2_hook_first_call");
-    }
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
-    if (++s_heartbeat >= 600) {
-        s_heartbeat = 0;
-        log_state("heartbeat");
-    }
 }
 WUPS_MUST_REPLACE_FOR_PROCESS(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers,
-                              WUPS_FP_TARGET_PROCESS_ALL);
+                              WUPS_FP_TARGET_PROCESS_GAME);
 #endif
