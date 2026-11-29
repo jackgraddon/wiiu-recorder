@@ -1,7 +1,9 @@
 # Wii U capture feasibility plan
 
 This is the first technical gate for `wiiu-recorder`. Do not build the rest of the application until the
-capture path has been proven. The current plugin skeleton only counts GX2 swap calls; it copies no pixels.
+capture path has been proven. The current plugin skeleton only counts GX2 swap calls and logs the counts to
+`sd:/wiiu-recorder-probe.log`; it copies no pixels. See [`wiiu-hardware-testing.md`](wiiu-hardware-testing.md)
+for the exact hardware request.
 
 ## Questions to answer on hardware
 

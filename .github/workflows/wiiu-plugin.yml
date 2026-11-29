@@ -1,0 +1,28 @@
+name: Wii U plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build frame-counting capture probe
+        run: |
+          docker buildx build \
+            --file tools/wiiu/Dockerfile \
+            --build-arg CAPTURE_HOOK=1 \
+            --output type=local,dest=dist \
+            .
+          mv dist/wiiu-recorder.wps dist/wiiu-recorder-capture-probe.wps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiiu-recorder-capture-probe
+          path: dist/wiiu-recorder-capture-probe.wps
+          if-no-files-found: error

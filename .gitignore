@@ -14,6 +14,10 @@ build-perf/
 *.o
 *.d
 
+# Docker buildx local exports
+dist/
+dist-probe/
+
 # Generated into the app's romfs at build time (sysmod/rec3ds.cxi, web/ via tools/build-web.py)
 app/romfs/rec3ds.cxi
 app/romfs/rec3ds-launch.3gx

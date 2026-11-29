@@ -33,6 +33,23 @@ The build pattern follows the public `example_plugin` Makefile from the WiiUPlug
 no WUPS source, headers or binaries are vendored here. They are linked from the installed SDK. The 3DS build instructions for the preserved upstream tree remain in
 [`building.md`](building.md) (upstream 3DS documentation).
 
+## Docker build (no local toolchain)
+
+`tools/wiiu/Dockerfile` uses the pinned `wiiu-env/devkitppc` and `wiiupluginsystem` images, so a build only needs
+Docker with BuildKit:
+
+```sh
+docker buildx build -f tools/wiiu/Dockerfile --output type=local,dest=dist .
+# dist/wiiu-recorder.wps
+docker buildx build -f tools/wiiu/Dockerfile --build-arg CAPTURE_HOOK=1 \
+  --output type=local,dest=dist-probe .
+# dist-probe/wiiu-recorder.wps (frame-counting probe)
+```
+
+GitHub Actions builds the probe artifact on every push; download it from the workflow run and copy it to
+`sd:/wiiu/environments/<environment>/plugins/`. Reported hardware results go in
+[`wiiu-hardware-testing.md`](wiiu-hardware-testing.md).
+
 ## Upstream 3DS build
 
 The original `app/`, `plugin/` and `sysmod/` targets still build with devkitARM, but they are **reference code
