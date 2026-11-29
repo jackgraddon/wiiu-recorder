@@ -9,6 +9,7 @@ include $(DEVKITPRO)/wups/share/wups_rules
 
 WUT_ROOT   ?= $(DEVKITPRO)/wut
 WUPS_ROOT  ?= $(DEVKITPRO)/wups
+WUMS_ROOT  ?= $(DEVKITPRO)/wums
 
 TARGET   := wiiu-recorder
 BUILD    := build
@@ -25,7 +26,7 @@ ASFLAGS := -g $(ARCH)
 LDFLAGS = -g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map) $(WUPSSPECS)
 
 LIBS    := -lwups -lfunctionpatcher -lwut
-LIBDIRS := $(DEVKITPRO) $(PORTLIBS) $(WUPS_ROOT) $(WUT_ROOT)
+LIBDIRS := $(PORTLIBS) $(WUPS_ROOT) $(WUT_ROOT) $(WUMS_ROOT)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
