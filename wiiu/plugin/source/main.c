@@ -28,8 +28,6 @@ WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
 WUPS_USE_WUT_DEVOPTAB();
-/* UDP logging needs sockets initialized in every process, not only in the menu process. */
-WUPS_USE_WUT_SOCKETS();
 
 #define WR_TARGET_TITLE_ID 0x0005000010106100ULL /* Super Mario 3D World (JPN, ARDJ) */
 

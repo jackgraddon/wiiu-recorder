@@ -44,9 +44,9 @@ boot-marker and config-stub tests matter.
   because it conditioned registration on the current title ID. v0.0.9 registered it unconditionally, but only in
   the menu process: FunctionPatcherModule state is **per process**, so the registration never reached the game
   process. v0.0.10 registers only when `OSGetUPID() == 15` (game process).
-- The plugin backend loads plugins in UPID 2 (Wii U Menu) and UPID 15 (game), and calls hooks in both. Missing
-  game-process UDP lines in earlier builds are explained by socket initialization: `WHBLogUdpInit()` needs
-  `socket_lib_init()`, so v0.0.10 adds `WUPS_USE_WUT_SOCKETS()` and logs each WHB backend result.
+- The plugin backend loads plugins in UPID 2 (Wii U Menu) and UPID 15 (game), and calls hooks in both.
+  `WUPS_PLUGIN_NAME()` already pulls in `WUPS_USE_WUT_SOCKETS()`, so sockets should be initialized in both
+  processes. v0.0.10 logs each WHB backend result to confirm that.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.

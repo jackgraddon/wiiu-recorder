@@ -64,8 +64,8 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
 Diagnostics in v0.0.10-gameproc:
 
 - Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
-  `WUPS_USE_WUT_SOCKETS()` now initializes sockets in **both** the menu and game processes, so the UDP backend can
-  work in the game process too. `whb_init` reports which backends succeeded.
+  `WUPS_PLUGIN_NAME()` already includes the WUT socket hook, so sockets are initialized in both the menu and game
+  processes. `whb_init` reports which backends actually succeeded.
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
