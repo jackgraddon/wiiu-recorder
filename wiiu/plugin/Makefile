@@ -25,7 +25,7 @@ ASFLAGS := -g $(ARCH)
 LDFLAGS = -g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map) $(WUPSSPECS)
 
 LIBS    := -lwups -lfunctionpatcher -lwut
-LIBDIRS := $(PORTLIBS) $(WUPS_ROOT) $(WUT_ROOT)
+LIBDIRS := $(DEVKITPRO) $(PORTLIBS) $(WUPS_ROOT) $(WUT_ROOT)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
