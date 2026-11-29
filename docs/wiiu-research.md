@@ -39,14 +39,18 @@ boot-marker and config-stub tests matter.
   `FUNCTION_PATCHER_REPLACE_FOR_EXECUTABLE_BY_NAME` patch for `gx2.rpl!GX2SwapScanBuffers` restricted to title ID
   `0005000010106100` (Super Mario 3D World JPN). The module checks `OSGetTitleID()` against an explicit title-ID
   list before applying, so this patch cannot touch the HOME Menu or other games.
-- Hardware showed that WUPS lifecycle callbacks run in the menu/backend process: `app_title_id` was
-  `0x000500101004E100` (Wii U Menu) even while the game was foreground. v0.0.8 therefore never registered the patch
-  because it conditioned registration on the current title ID. v0.0.9 registered it unconditionally, but only in
-  the menu process: FunctionPatcherModule state is **per process**, so the registration never reached the game
-  process. v0.0.10 registers only when `OSGetUPID() == 15` (game process).
-- The plugin backend loads plugins in UPID 2 (Wii U Menu) and UPID 15 (game), and calls hooks in both.
-  `WUPS_PLUGIN_NAME()` already pulls in `WUPS_USE_WUT_SOCKETS()`, so sockets should be initialized in both
-  processes. v0.0.10 logs each WHB backend result to confirm that.
+- Hardware showed the boot lifecycle block has `app_title_id=0x000500101004E100` (Wii U Menu) and `upid=15`.
+  `OSGetUPID()` is therefore not a reliable menu/game discriminator here; the title ID is. v0.0.8 conditioned
+  registration on the target title and never registered, v0.0.9 registered only in the menu process, and v0.0.10
+  gated on `upid == 15` which also matched the menu process.
+- The backend does **not** clear plugin BSS when it re-enters for a new process/title (the `memsetBSS` call is
+  commented out). v0.0.10 therefore kept the menu process's `s_whb_attempted` and UDP socket, so the game process
+  sent no UDP packets even if its lifecycle hook ran; it also kept the menu process's `s_gx2_patch_added` flag and
+  stale FunctionPatcher handle. v0.0.11 keys all state on `(OSGetUPID(), OSGetTitleID())`, deinitializes/reinitializes
+  WHB logging on change, drops the old patch handle/flags, and registers a fresh title-scoped patch when the target
+  title starts.
+- The plugin backend gates lifecycle hooks to UPID 2 and UPID 15 and calls them in both. `WUPS_PLUGIN_NAME()`
+  already pulls in `WUPS_USE_WUT_SOCKETS()`. v0.0.11 logs each WHB backend result after every reinitialization.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.

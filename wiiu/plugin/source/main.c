@@ -23,7 +23,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.10-gameproc");
+WUPS_PLUGIN_VERSION("v0.0.11-perproc");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -32,23 +32,59 @@ WUPS_USE_WUT_DEVOPTAB();
 #define WR_TARGET_TITLE_ID 0x0005000010106100ULL /* Super Mario 3D World (JPN, ARDJ) */
 
 static wr_state_t s_state;
-static bool s_whb_ready     = false;
+
+/* Plugin BSS is not cleared when the backend re-enters for a new process/title. Track the process
+ * and title explicitly so logging and patch state are rebuilt for each one. */
+static bool     s_state_key_valid = false;
+static uint32_t s_state_upid      = 0;
+static uint64_t s_state_title     = 0;
+
+static bool state_key_changed(void) {
+    return !s_state_key_valid || s_state_upid != OSGetUPID() || s_state_title != OSGetTitleID();
+}
+
+static void update_state_key(void) {
+    s_state_key_valid = true;
+    s_state_upid      = OSGetUPID();
+    s_state_title     = OSGetTitleID();
+}
+
 static bool s_whb_attempted = false;
+static bool s_module_ready  = false;
+static bool s_udp_ready     = false;
+static bool s_whb_ready     = false;
 
 static void probe_log(const char *fmt, ...);
 
+static void deinit_whb_log(void) {
+    if (s_udp_ready) {
+        WHBLogUdpDeinit();
+        s_udp_ready = false;
+    }
+    if (s_module_ready) {
+        WHBLogModuleDeinit();
+        s_module_ready = false;
+    }
+    s_whb_ready = false;
+}
+
 static void init_whb_log(void) {
-    if (s_whb_attempted) {
+    bool changed = state_key_changed();
+    if (s_whb_attempted && !changed) {
         return;
+    }
+    if (s_whb_attempted) {
+        deinit_whb_log();
     }
     s_whb_attempted = true;
 
     /* Use both backends: the module writes to the console, UDP lets us capture from a PC. */
-    bool module = WHBLogModuleInit();
-    bool udp    = WHBLogUdpInit();
-    s_whb_ready = module || udp;
+    s_module_ready = WHBLogModuleInit();
+    s_udp_ready    = WHBLogUdpInit();
+    s_whb_ready    = s_module_ready || s_udp_ready;
+    update_state_key();
     probe_log("whb_init upid=%u title=0x%016llX module=%d udp=%d", OSGetUPID(),
-              (unsigned long long) OSGetTitleID(), module ? 1 : 0, udp ? 1 : 0);
+              (unsigned long long) OSGetTitleID(), s_module_ready ? 1 : 0, s_udp_ready ? 1 : 0);
 }
 
 static void probe_log(const char *fmt, ...) {
@@ -85,11 +121,20 @@ static function_replacement_data_t s_gx2_patch = REPLACE_FUNCTION_OF_EXECUTABLE_
 static PatchedFunctionHandle s_gx2_patch_handle = 0;
 static bool s_gx2_patch_added = false;
 
+static void reset_title_patch(void) {
+    /* Handles and flags survive the backend's process/title re-entry, so drop the old process's state. */
+    if (s_gx2_patch_handle) {
+        FunctionPatcher_RemoveFunctionPatch(s_gx2_patch_handle);
+        s_gx2_patch_handle = 0;
+    }
+    s_gx2_patch_added = false;
+    s_hook_seen       = false;
+}
+
 static void install_title_patch(void) {
     if (s_gx2_patch_added) {
         return;
     }
-    s_gx2_patch_added = true;
 
     FunctionPatcherStatus status = FunctionPatcher_InitLibrary();
     probe_log("fp_init status=%d", status);
@@ -100,6 +145,7 @@ static void install_title_patch(void) {
     bool patched = false;
     status = FunctionPatcher_AddFunctionPatch(&s_gx2_patch, &s_gx2_patch_handle, &patched);
     probe_log("fp_add status=%d patched=%d handle=%u", status, patched, s_gx2_patch_handle);
+    s_gx2_patch_added = (status == FUNCTION_PATCHER_RESULT_SUCCESS);
 }
 
 static void log_patch_state(void) {
@@ -133,7 +179,13 @@ DEINITIALIZE_PLUGIN() {
 }
 
 ON_APPLICATION_START() {
+    bool changed = state_key_changed();
     init_whb_log();
+#if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
+    if (changed) {
+        reset_title_patch();
+    }
+#endif
     wr_state_init(&s_state, WR_DISPLAY_TV, 0);
     uint64_t title_id = OSGetTitleID();
     uint32_t upid     = OSGetUPID();
@@ -141,9 +193,9 @@ ON_APPLICATION_START() {
     probe_log("target_title_id=0x%016llX", (unsigned long long) WR_TARGET_TITLE_ID);
     log_state("app_started");
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
-    /* FunctionPatcher state is per-process. Registering in UPID 2 never reaches the game process (UPID 15),
-     * so only install the patch in the game process. The patch itself remains title-ID scoped. */
-    if (upid == 15) {
+    /* Register in the process that actually owns the target title. FunctionPatcher state and our
+     * static flags both survive backend re-entry, so the reset above is required before retrying. */
+    if (title_id == WR_TARGET_TITLE_ID) {
         install_title_patch();
         log_state("patch_registered");
     }
