@@ -35,14 +35,18 @@ boot-marker and config-stub tests matter.
   patch to all processes and counted `frames_seen=20`, proving the hook works, but also patched the HOME Menu and
   froze the console on a second HOME Menu open. v0.0.7-game used `WUPS_FP_TARGET_PROCESS_GAME` and still reported
   zero, so the WUPS process-class filter does not match the target title in practice.
-- v0.0.8/v0.0.9 switch to the FunctionPatcherModule API directly. They register a
+- v0.0.8/v0.0.9/v0.0.10 switch to the FunctionPatcherModule API directly. They register a
   `FUNCTION_PATCHER_REPLACE_FOR_EXECUTABLE_BY_NAME` patch for `gx2.rpl!GX2SwapScanBuffers` restricted to title ID
   `0005000010106100` (Super Mario 3D World JPN). The module checks `OSGetTitleID()` against an explicit title-ID
   list before applying, so this patch cannot touch the HOME Menu or other games.
 - Hardware showed that WUPS lifecycle callbacks run in the menu/backend process: `app_title_id` was
   `0x000500101004E100` (Wii U Menu) even while the game was foreground. v0.0.8 therefore never registered the patch
-  because it conditioned registration on the current title ID. v0.0.9 registers unconditionally on application
-  start; FunctionPatcherModule retains the patch across title switches and applies it when the target title loads.
+  because it conditioned registration on the current title ID. v0.0.9 registered it unconditionally, but only in
+  the menu process: FunctionPatcherModule state is **per process**, so the registration never reached the game
+  process. v0.0.10 registers only when `OSGetUPID() == 15` (game process).
+- The plugin backend loads plugins in UPID 2 (Wii U Menu) and UPID 15 (game), and calls hooks in both. Missing
+  game-process UDP lines in earlier builds are explained by socket initialization: `WHBLogUdpInit()` needs
+  `socket_lib_init()`, so v0.0.10 adds `WUPS_USE_WUT_SOCKETS()` and logs each WHB backend result.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.

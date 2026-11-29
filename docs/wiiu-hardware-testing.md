@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.9-title** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.10-gameproc** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -31,42 +31,51 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
    written. Expected lines:
 
    ```text
-   plugin_loaded frames_seen=0 accepted=0 dropped=0
+   whb_init upid=2 title=0x000500101004E100 module=1 udp=1
+   plugin_loaded upid=2 frames_seen=0 accepted=0 dropped=0
    boot_title_id=0x000500101004E100
-   app_title_id=0x000500101004E100
+   app_title_id=0x000500101004E100 upid=2
    target_title_id=0x0005000010106100
-   app_started frames_seen=0 accepted=0 dropped=0
+   app_started upid=2 frames_seen=0 accepted=0 dropped=0
+   foreground_released upid=2 frames_seen=0 accepted=0 dropped=0
+
+   whb_init upid=15 title=0x0005000010106100 module=1 udp=1
+   app_title_id=0x0005000010106100 upid=15
+   app_started upid=15 frames_seen=0 accepted=0 dropped=0
    fp_init status=0
    fp_add status=0 patched=1 handle=...
-   patch_registered frames_seen=0 accepted=0 dropped=0
+   patch_registered upid=15 frames_seen=0 accepted=0 dropped=0
+   gx2_hook_first_call upid=15 title=0x0005000010106100
    fp_is_patched status=0 patched=1
-   foreground_released frames_seen=1812 accepted=0 dropped=0
-   foreground_acquired frames_seen=1812 accepted=0 dropped=0
-   app_requests_exit frames_seen=2145 accepted=0 dropped=0
-   app_ended frames_seen=2145 accepted=0 dropped=0
+   foreground_released upid=15 frames_seen=1812 accepted=0 dropped=0
+   foreground_acquired upid=15 frames_seen=1812 accepted=0 dropped=0
+   app_requests_exit upid=15 frames_seen=2145 accepted=0 dropped=0
+   app_ended upid=15 frames_seen=2145 accepted=0 dropped=0
    ```
 
-   `app_title_id` is the title of the process hosting the WUPS lifecycle callbacks (the Wii U Menu/backend), not
-   necessarily the game; `target_title_id` is the title the patch is restricted to. `frames_seen` should increase
-   while the game is rendering; it is logged at lifecycle events. Logging inside the GX2 hook was removed after it
-   proved unreliable from title process context. `fp_*` lines are from the direct FunctionPatcher API: `status=0`
+   `upid=2` is the Wii U Menu process; `upid=15` is the game process. `app_title_id` is the title of the process
+   hosting that lifecycle callback, so a game launch should produce a second `app_started` block with `upid=15`.
+   `target_title_id` is the title the patch is restricted to. `frames_seen` should increase while the game is
+   rendering; it is logged at lifecycle events. `fp_*` lines come from the direct FunctionPatcher API: `status=0`
    is success, and `patched=1` means the title-specific patch is active.
    `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to catch state-machine
    errors.
 
-Diagnostics in v0.0.9-title:
+Diagnostics in v0.0.10-gameproc:
 
 - Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
+  `WUPS_USE_WUT_SOCKETS()` now initializes sockets in **both** the menu and game processes, so the UDP backend can
+  work in the game process too. `whb_init` reports which backends succeeded.
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
 - The GX2 patch is registered through the **FunctionPatcherModule API** and restricted to title ID
   `0005000010106100` (Super Mario 3D World JPN), instead of WUPS process-class targets. This avoids patching the
   HOME Menu; v0.0.6-all patched all processes and froze the console on a second HOME Menu open.
-- `boot_title_id`, `app_title_id` and `target_title_id` are logged. Hardware showed `app_title_id` is the menu
-  process, so v0.0.9 registers the patch unconditionally and lets FunctionPatcherModule apply it on title switch.
-- The hook does no logging and only increments the counter before calling the real function. Counts appear in the
-  normal lifecycle logs.
+- FunctionPatcher state is **per process**. v0.0.9 registered the patch only in the menu process (`upid=2`), so it
+  could never reach the game. v0.0.10 registers it only when `ON_APPLICATION_START()` runs with `upid=15`.
+- `boot_title_id`, `app_title_id`, `target_title_id` and `upid` are logged so we can see which process produced each
+  line. A single `gx2_hook_first_call` line is emitted from the hook to confirm it is running in the game process.
 - No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
   console at boot; do not use v0.0.4 on hardware.
 
@@ -149,7 +158,10 @@ Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside 
   swap hook is a viable per-frame trigger; next step is to inspect the buffer contents (TV first, DRC second).
 - Counts staying at zero while `fp_is_patched patched=1` → the hook is applied but not called for this title; test
   a different GX2 function (e.g. `GX2SetTVBuffer`) before abandoning the approach.
-- `fp_add status != 0`, `fp_is_patched patched=0`, freezes, or delayed title exits → patch registration/targeting
-  is the problem; test other hooks from `docs/wiiu-capture-plan.md` before writing any recorder code.
+- No `app_started` block with `upid=15`, or `whb_init udp=0` in the game process → the plugin/UDP logger did not
+  load or initialize in the game process; check the config menu and backend logs before changing the hook.
+- `fp_add status != 0`, `fp_is_patched patched=0` in the `upid=15` block, freezes, or delayed title exits → patch
+  registration/targeting is the problem; test other hooks from `docs/wiiu-capture-plan.md` before writing any
+  recorder code.
 
 Background on WUPS loading, config menus and WHB logging is in [`docs/wiiu-research.md`](wiiu-research.md).
