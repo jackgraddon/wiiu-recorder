@@ -10,28 +10,41 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
 - A Wii U with **Aroma** and the **WUPS backend** installed (`PluginBackend.wms` in the active environment's
   `modules/` directory).
 - An SD card mounted at `sd:/`.
-- The `wiiu-recorder-capture-probe.wps` artifact from the latest successful
+- The `wiiu-recorder-capture-probe.wps` from the latest
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.1-diag** or newer), or the artifact
+  from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
 
 ## Install and run
 
 1. Copy the `.wps` to `sd:/wiiu/environments/<your-environment>/plugins/`.
-2. Boot into Aroma. The plugin writes `sd:/wiiu-recorder-probe.log` when it loads. Delete that file between test
-   sessions if you want a clean log.
+2. Boot into Aroma, then **launch a game or system title** — plugin code runs on title start, not just at boot.
 3. For each scenario below: launch the title, play or navigate for ~30 seconds, open the HOME Menu, wait a few
    seconds, return to the title, then exit the title normally.
-4. Copy `sd:/wiiu-recorder-probe.log` off the SD card. It has lines like:
+4. Copy `sd:/wiiu-recorder-probe.log` off the SD card (or `usb:/wiiu-recorder-probe.log` if you use USB storage).
+   Delete old log/boot marker files first for a clean run. Expected lines:
 
    ```text
    plugin_loaded frames_seen=0 accepted=0 dropped=0
+   app_started frames_seen=0 accepted=0 dropped=0
+   heartbeat frames_seen=600 accepted=0 dropped=0
    foreground_released frames_seen=1812 accepted=0 dropped=0
    foreground_acquired frames_seen=1812 accepted=0 dropped=0
-   app_ends frames_seen=2145 accepted=0 dropped=0
+   app_requests_exit frames_seen=2145 accepted=0 dropped=0
+   app_ended frames_seen=2145 accepted=0 dropped=0
    ```
 
-   `frames_seen` should increase while a title is rendering. `accepted`/`dropped` stay at zero until actual
-   recording is implemented; they are there to catch state-machine errors.
+   `frames_seen` should increase while a title is rendering; `heartbeat` is written roughly every 600 frames
+   (~10 s at 60 fps). `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to
+   catch state-machine errors.
+
+Two extra diagnostics in v0.0.1-diag:
+
+- `sd:/wiiu-recorder-probe.boot` (or `usb:/…`) is created whenever plugin code executes. If it exists but the
+  `.log` does not, filesystem writes are failing after the marker.
+- Every line is also sent to Aroma's WHB log (`LoggingModule`, UDP port 4405 fallback). If you have a UDP log
+  server running on your PC, you can capture the lines there even with no working SD write.
 
 ## Scenarios (highest value first)
 
@@ -69,6 +82,22 @@ TV mode / GamePad state:
 Probe log:
 Problems observed:
 ```
+
+## If nothing is written
+
+Work down this list and report where it stops:
+
+- [ ] The `.wps` is in `sd:/wiiu/environments/<environment>/plugins/` (not `modules/`), and the plugin is
+      **enabled** in the Aroma plugin menu (not greyed out/disabled).
+- [ ] The active environment contains `PluginBackend.wms`, `FunctionPatcherModule.wms`, `MemoryMappingModule.wms`,
+      `NotificationModule.wms` and the WUMSLoader setup files. Without the backend the plugin is only listed, never
+      loaded.
+- [ ] You launched a game/title after booting; v0.0.1-diag writes most lines on `ON_APPLICATION_START`, not at boot.
+- [ ] `wiiu-recorder-probe.boot` exists on the SD card. If yes, the plugin code ran and only file logging failed.
+- [ ] Check Aroma's own log output (LoggingModule / UDP 4405 / CafeOS) for a message such as
+      `Failed to load plugin: .../wiiu-recorder.wps`, `Relocations failed`, or a heap-corruption/compat warning.
+      Beta 26+ disables plugins built against incompatible WUPS/devkitPPC versions.
+- [ ] Try with all other plugins disabled, then re-enable them one at a time.
 
 ## What this tells us
 
