@@ -22,7 +22,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.8-title");
+WUPS_PLUGIN_VERSION("v0.0.9-title");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -125,11 +125,13 @@ ON_APPLICATION_START() {
     wr_state_init(&s_state, WR_DISPLAY_TV, 0);
     uint64_t title_id = OSGetTitleID();
     probe_log("app_title_id=0x%016llX", (unsigned long long) title_id);
+    probe_log("target_title_id=0x%016llX", (unsigned long long) WR_TARGET_TITLE_ID);
     log_state("app_started");
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
-    if (title_id == WR_TARGET_TITLE_ID) {
-        install_title_patch();
-    }
+    /* Lifecycle callbacks run in the menu/backend process, not in the game. Register the patch here anyway:
+     * FunctionPatcherModule keeps it across title switches and applies it when the target title loads. */
+    install_title_patch();
+    log_state("patch_registered");
 #endif
 }
 
