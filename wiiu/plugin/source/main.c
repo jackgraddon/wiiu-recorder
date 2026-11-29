@@ -7,6 +7,7 @@
  */
 #include <wups.h>
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <whb/log.h>
@@ -17,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.1-diag");
+WUPS_PLUGIN_VERSION("v0.0.3-diag");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -31,9 +32,11 @@ static void init_whb_log(void) {
     if (s_whb_ready) {
         return;
     }
+    /* Use both backends: the module writes to the console, UDP lets us capture from a PC. */
     if (WHBLogModuleInit()) {
         s_whb_ready = true;
-    } else if (WHBLogUdpInit()) {
+    }
+    if (WHBLogUdpInit()) {
         s_whb_ready = true;
     }
 }
@@ -67,6 +70,7 @@ static void probe_log(const char *fmt, ...) {
 /* A separate marker file makes it obvious whether plugin code ran at all. */
 static void probe_touch(void) {
     static const char *const paths[] = {"sd:/wiiu-recorder-probe.boot", "usb:/wiiu-recorder-probe.boot"};
+    int errors[2]                    = {0, 0};
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         FILE *f = fopen(paths[i], "w");
         if (f != NULL) {
@@ -74,6 +78,10 @@ static void probe_touch(void) {
             fclose(f);
             return;
         }
+        errors[i] = errno;
+    }
+    if (s_whb_ready) {
+        WHBLogPrintf("[wiiu-recorder] WARNING: marker fopen failed sd=%d usb=%d\n", errors[0], errors[1]);
     }
 }
 

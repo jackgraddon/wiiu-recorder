@@ -31,6 +31,9 @@ boot-marker and config-stub tests matter.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.
+- `WUPSConfigAPI_Init()` requires a non-NULL menu-closed callback; passing `NULL` returns
+  `WUPSCONFIG_API_RESULT_INVALID_ARGUMENT` and leaves the plugin showing “This plugin can not be configured”.
+  The v0.0.2 minimal test had this bug; v0.0.3 supplies a no-op closed callback.
 
 ## Logging
 
