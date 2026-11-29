@@ -23,7 +23,8 @@ boot-marker and config-stub tests matter.
 ## Lifecycle and build facts relevant to our probes
 
 - `INITIALIZE_PLUGIN()` runs once when the plugin is loaded; `ON_APPLICATION_START()` runs on each title start.
-  v0.0.1-diag logs on both, plus foreground/exit hooks, but produced no marker on hardware.
+  Hardware UDP capture proved both hooks run: v0.0.3-minimal logged `init_plugin config_init=0` and added its
+  config stub. v0.0.5 logs both plus foreground/exit hooks over WHB only.
 - `WUPS_PLUGIN_NAME()` is mandatory and expands the WUT facilities/init wrappers. We have it in both probes.
 - `WUPS_USE_WUT_DEVOPTAB()` is the explicit devoptab opt-in for `sd:` / `usb:` access; we have it too.
 - Function patches default to games and the menu. `GX2SwapScanBuffers` is also hooked by the backend itself to
@@ -35,14 +36,15 @@ boot-marker and config-stub tests matter.
   `WUPSCONFIG_API_RESULT_INVALID_ARGUMENT` and leaves the plugin showing “This plugin can not be configured”.
   The v0.0.2 minimal test had this bug; v0.0.3 supplies a no-op closed callback.
 - Hardware UDP capture showed `fopen("sd:/...")` and `fopen("usb:/...")` both fail with errno 88 (`ENOSYS`)
-  from inside our WUPS plugins. The guide recommends the raw `coreinit/filesystem.h` API for plugins/system code;
-  v0.0.4 writes to `/vol/external01/...` with `FSOpenFile` / `FSWriteFile` instead.
+  from inside our WUPS plugins. v0.0.4 replaced them with raw `coreinit/filesystem.h` calls, but
+  `FSAddClient`/`FSOpenFile` from `INITIALIZE_PLUGIN()` hung the console at boot. v0.0.5 removes all filesystem
+  access; future FS work must be instrumented step by step and kept out of plugin init.
 
 ## Logging
 
-`WHBLogModuleInit()` routes WHB messages into Aroma's `LoggingModule.wms`. If that module is absent,
-`WHBLogUdpInit()` falls back to UDP port 4405; CafeOS logging is another backend. Our v0.0.1-diag tries module
-logging first, then UDP, and mirrors every line to `sd:` / `usb:` files.
+`WHBLogModuleInit()` routes WHB messages into Aroma's `LoggingModule.wms`. `WHBLogUdpInit()` also sends them to UDP
+port 4405; CafeOS logging is another backend. Our v0.0.5 probes initialize **both** module and UDP backends and do
+not attempt file logging.
 
 The LoggingModule is not part of every Aroma install. Latest standalone release:
 [LoggingModule-20230723-083901](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
@@ -60,4 +62,4 @@ For UDP-only capture, run `udplogserver` (ships with wut) on the PC and allow UD
 | `sd:/wiiu/environments/<env>/modules/configs/wupsbackend.json` | backend config (`inactive_plugins`, `possibly_broken_reent_plugins`) |
 
 The Aroma plugin config menu opens with **L + DPAD-DOWN + MINUS**. That is how to check for the
-`PROBE CODE RAN - v0.0.2` stub item from the minimal load test.
+`PROBE CODE RAN - v0.0.5` stub item from the minimal load test.

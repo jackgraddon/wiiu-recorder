@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.4-fs** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.5-safe** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -26,8 +26,8 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
 2. Boot into Aroma, then **launch a game or system title** — plugin code runs on title start, not just at boot.
 3. For each scenario below: launch the title, play or navigate for ~30 seconds, open the HOME Menu, wait a few
    seconds, return to the title, then exit the title normally.
-4. Copy `sd:/wiiu-recorder-probe.log` off the SD card (or `usb:/wiiu-recorder-probe.log` if you use USB storage).
-   Delete old log/boot marker files first for a clean run. Expected lines:
+4. Capture the WHB output via `LoggingModule` on the console or `udplogserver` on UDP port 4405. No SD file is
+   written by v0.0.5-safe. Expected lines:
 
    ```text
    plugin_loaded frames_seen=0 accepted=0 dropped=0
@@ -43,14 +43,14 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
    (~10 s at 60 fps). `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to
    catch state-machine errors.
 
-Two extra diagnostics in v0.0.4-fs:
+Diagnostics in v0.0.5-safe:
 
-- `sd:/wiiu-recorder-probe.boot` (or `usb:/…`) is created whenever plugin code executes. If it exists but the
-  `.log` does not, filesystem writes are failing after the marker.
-- Every line is also sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
+- Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
+- No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
+  console at boot; do not use v0.0.4 on hardware.
 
 ## Scenarios (highest value first)
 
@@ -89,7 +89,7 @@ Probe log:
 Problems observed:
 ```
 
-## If nothing is written
+## If nothing is logged
 
 Work down this list and report where it stops:
 
@@ -98,26 +98,33 @@ Work down this list and report where it stops:
 - [ ] The active environment contains `PluginBackend.wms`, `FunctionPatcherModule.wms`, `MemoryMappingModule.wms`,
       `NotificationModule.wms` and the WUMSLoader setup files. Without the backend the plugin is only listed, never
       loaded.
-- [ ] You launched a game/title after booting; v0.0.4-fs writes most lines on `ON_APPLICATION_START`, not at boot.
-- [ ] `wiiu-recorder-probe.boot` exists on the SD card. If yes, the plugin code ran and only file logging failed.
-- [ ] Check Aroma's own log output (`LoggingModule.wms`, UDP 4405, or CafeOS) for a message such as
+- [ ] You launched a game/title after booting; v0.0.5-safe logs most lines on `ON_APPLICATION_START`, not at boot.
+- [ ] Check Aroma's own WHB output (`LoggingModule.wms`, UDP 4405, or CafeOS) for the `[wiiu-recorder]` lines, or
+      for loader errors such as
       `Failed to load plugin: .../wiiu-recorder.wps`, `Relocations failed`, or a heap-corruption/compat warning.
       Backend version gating is described in [`docs/wiiu-research.md`](wiiu-research.md).
 - [ ] Try with all other plugins disabled, then re-enable them one at a time.
 
 ## Minimal load test (if still nothing)
 
-`wiiu-recorder-minimal.wps` is a stripped-down plugin with no GX2 hook and no function patching. If the loader runs
-its code, three things happen:
+`wiiu-recorder-minimal.wps` is a stripped-down plugin with no GX2 hook, no function patching, and no filesystem
+access. If the loader runs its code, two things happen:
 
 - the plugin config menu (opened with **L + DPAD-DOWN + MINUS**) gains a stub item named
-  **`PROBE CODE RAN - v0.0.4`**;
-- `sd:/wiiu-recorder-minimal.boot` is created via the raw coreinit FS API;
+  **`PROBE CODE RAN - v0.0.5`**;
 - WHB lines such as `init_plugin config_init=0` appear via `LoggingModule` and UDP 4405.
 
-If none appear, the loader is not executing our plugin code at all (build/load/enable problem). If the config item
-and WHB lines appear but the boot file does not, the plugin runs but SD writes from plugin code are failing. That
-cleanly separates "plugin never loaded" from "filesystem broken".
+If neither appears, the loader is not executing our plugin code at all (build/load/enable problem). This build is
+intentionally filesystem-free because v0.0.4's raw `FSOpenFile` call hung the console during plugin init.
+
+### Recovery from a v0.0.4 black screen
+
+Power the console off by holding the power button, remove the SD card, and delete these files on a computer:
+
+- `sd:/wiiu/environments/aroma/plugins/wiiu-recorder-minimal.wps`
+- `sd:/wiiu/environments/aroma/plugins/wiiu-recorder-capture-probe.wps`
+
+Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside the v0.0.4 filesystem call.
 
 ## What this tells us
 

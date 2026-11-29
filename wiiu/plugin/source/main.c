@@ -1,9 +1,8 @@
 /* wiiu-recorder: Aroma/WUPS diagnostic probe.
  *
  * This is NOT a recorder. It counts GX2SwapScanBuffers calls and logs lifecycle events. It copies no pixels.
- * Logging deliberately uses three channels: raw coreinit FS writes to /vol/external01 (newlib fopen is ENOSYS
- * inside these plugins), Aroma's WHB log (LoggingModule + UDP), and no silent failure.
- * See docs/wiiu-hardware-testing.md.
+ * Logging uses Aroma's WHB log (LoggingModule + UDP). Raw filesystem writes were removed after v0.0.4 hung
+ * the console at boot; see docs/wiiu-hardware-testing.md.
  */
 #include <wups.h>
 
@@ -16,12 +15,11 @@
 #include <whb/log_module.h>
 #include <whb/log_udp.h>
 
-#include "fs_write.h"
 #include "recorder_state.h"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.4-fs");
+WUPS_PLUGIN_VERSION("v0.0.5-safe");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -46,44 +44,13 @@ static void init_whb_log(void) {
 
 static void probe_log(const char *fmt, ...) {
     char line[192];
-    char fileLine[224];
     va_list args;
     va_start(args, fmt);
     vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
-    snprintf(fileLine, sizeof(fileLine), "%s\n", line);
 
     if (s_whb_ready) {
         WHBLogPrintf("[wiiu-recorder] %s\n", line);
-    }
-
-    static const char *const paths[] = {"/vol/external01/wiiu-recorder-probe.log",
-                                        "/vol/external02/wiiu-recorder-probe.log"};
-    FSStatus errors[2]               = {FS_STATUS_OK, FS_STATUS_OK};
-    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        errors[i] = wrFsWrite(paths[i], "a", fileLine, (uint32_t) strlen(fileLine));
-        if (errors[i] == FS_STATUS_OK) {
-            return;
-        }
-    }
-    if (s_whb_ready) {
-        WHBLogPrintf("[wiiu-recorder] WARNING: probe log write failed sd=%d usb=%d\n", errors[0], errors[1]);
-    }
-}
-
-static void probe_touch(void) {
-    static const char marker[] = "wiiu-recorder probe code executed\n";
-    static const char *const paths[] = {"/vol/external01/wiiu-recorder-probe.boot",
-                                        "/vol/external02/wiiu-recorder-probe.boot"};
-    FSStatus errors[2]               = {FS_STATUS_OK, FS_STATUS_OK};
-    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        errors[i] = wrFsWrite(paths[i], "w", marker, sizeof(marker) - 1);
-        if (errors[i] == FS_STATUS_OK) {
-            return;
-        }
-    }
-    if (s_whb_ready) {
-        WHBLogPrintf("[wiiu-recorder] WARNING: marker write failed sd=%d usb=%d\n", errors[0], errors[1]);
     }
 }
 
@@ -95,7 +62,6 @@ static void log_state(const char *event) {
 INITIALIZE_PLUGIN() {
     init_whb_log();
     wr_state_init(&s_state, WR_DISPLAY_TV, 0);
-    probe_touch();
     log_state("plugin_loaded");
 }
 
@@ -107,7 +73,6 @@ DEINITIALIZE_PLUGIN() {
 ON_APPLICATION_START() {
     init_whb_log();
     wr_state_init(&s_state, WR_DISPLAY_TV, 0);
-    probe_touch();
     log_state("app_started");
 }
 
@@ -141,6 +106,5 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
         }
     }
 }
-WUPS_MUST_REPLACE_FOR_PROCESS(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers,
-                              WUPS_FP_TARGET_PROCESS_ALL);
+WUPS_MUST_REPLACE(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers);
 #endif
