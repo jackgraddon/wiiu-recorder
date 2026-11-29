@@ -26,3 +26,14 @@ jobs:
           name: wiiu-recorder-capture-probe
           path: dist/wiiu-recorder-capture-probe.wps
           if-no-files-found: error
+      - name: Build minimal WUPS load test
+        run: |
+          docker buildx build \
+            --file tools/wiiu/Dockerfile.minimal \
+            --output type=local,dest=dist-minimal \
+            .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiiu-recorder-minimal
+          path: dist-minimal/wiiu-recorder-minimal.wps
+          if-no-files-found: error

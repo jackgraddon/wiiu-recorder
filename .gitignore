@@ -17,6 +17,7 @@ build-perf/
 # Docker buildx local exports
 dist/
 dist-probe/
+dist-minimal/
 
 # Generated into the app's romfs at build time (sysmod/rec3ds.cxi, web/ via tools/build-web.py)
 app/romfs/rec3ds.cxi

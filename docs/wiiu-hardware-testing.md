@@ -99,6 +99,18 @@ Work down this list and report where it stops:
       Beta 26+ disables plugins built against incompatible WUPS/devkitPPC versions.
 - [ ] Try with all other plugins disabled, then re-enable them one at a time.
 
+## Minimal load test (if still nothing)
+
+`wiiu-recorder-minimal.wps` is a stripped-down plugin with no GX2 hook and no WHB logging. If the loader runs its
+code, two things happen:
+
+- the plugin config menu gains a stub item named **`PROBE CODE RAN - v0.0.2`**;
+- `sd:/wiiu-recorder-minimal.boot` is created.
+
+If neither appears, the loader is not executing our plugin code at all (build/load/enable problem). If the config
+item appears but the boot file does not, the plugin runs but SD writes from plugin code are failing. This cleanly
+separates "plugin never loaded" from "logging broken".
+
 ## What this tells us
 
 - Counts increasing in games **and** the HOME Menu → a GX2 swap hook is a viable per-frame trigger; next step is
