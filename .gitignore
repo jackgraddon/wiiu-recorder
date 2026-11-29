@@ -6,6 +6,7 @@ build-perf/
 *.cia
 *.cxi
 *.elf
+*.wps
 *.3gx
 *.smdh
 *.map
@@ -19,6 +20,7 @@ app/romfs/rec3ds-launch.3gx
 app/romfs/web/
 
 # Host test and tool binaries
+wiiu/tests/test_recorder_state
 tests/host/test_audio
 tests/host/test_bench
 tests/host/test_codec

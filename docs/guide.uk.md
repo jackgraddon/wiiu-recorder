@@ -1,3 +1,6 @@
+> **Документація оригінального 3DS-проєкту, збережена для довідки.** Йдеться про 3DS Recorder, а не про
+> `wiiu-recorder`.
+
 # 3DS Recorder — посібник
 
 [← README](../README.uk.md) · [English](guide.md)

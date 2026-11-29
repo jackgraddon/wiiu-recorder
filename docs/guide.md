@@ -1,3 +1,6 @@
+> **Upstream 3DS documentation, preserved for reference.** It describes the original 3DS app, not
+> `wiiu-recorder`, which has no user-facing app yet.
+
 # 3DS Recorder — the guide
 
 [← README](../README.md) · [Українська](guide.uk.md)

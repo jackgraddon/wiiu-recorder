@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md"><b>English</b></a> · <b>Українська</b>
+  <a href="README.3ds-upstream.md"><b>English</b></a> · <b>Українська</b>
 </p>
 
 https://github.com/user-attachments/assets/d1b3c15e-1c8d-4e66-b38b-ae4036cdea3c

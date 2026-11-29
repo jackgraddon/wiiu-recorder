@@ -1,3 +1,6 @@
+> **Upstream 3DS documentation, preserved for reference.** The converter may be reusable for a future Wii U
+> intermediate format, but no Wii U recording format exists yet.
+
 # r3d2video — recordings to high-quality video on a computer
 
 The console's own MP4 is made for a phone: small (400 × 480) and compressed. There are two ways to

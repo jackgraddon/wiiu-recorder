@@ -1,3 +1,6 @@
+> **Upstream 3DS documentation, preserved for reference.** The commands and paths below describe the original
+> 3DS build, not `wiiu-recorder`. For the Wii U skeleton, see [`wiiu-building.md`](wiiu-building.md).
+
 # Building from source
 
 [← README](../README.md)

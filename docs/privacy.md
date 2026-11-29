@@ -1,3 +1,5 @@
+> **Upstream 3DS documentation, preserved for reference.** The Wii U fork does not collect statistics.
+
 # Anonymous statistics
 
 [← README](../README.md) · [Українська](privacy.uk.md)
