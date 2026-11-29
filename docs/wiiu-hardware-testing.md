@@ -10,6 +10,10 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
 - A Wii U with **Aroma** and the **WUPS backend** installed (`PluginBackend.wms` in the active environment's
   `modules/` directory).
 - An SD card mounted at `sd:/`.
+- Optional but useful: `LoggingModule.wms` in the active environment's `modules/` directory so WHB logs have a
+  destination. It is not installed in every Aroma setup; see the
+  [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
+  Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
   [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.1-diag** or newer), or the artifact
   from the latest successful
@@ -43,8 +47,10 @@ Two extra diagnostics in v0.0.1-diag:
 
 - `sd:/wiiu-recorder-probe.boot` (or `usb:/…`) is created whenever plugin code executes. If it exists but the
   `.log` does not, filesystem writes are failing after the marker.
-- Every line is also sent to Aroma's WHB log (`LoggingModule`, UDP port 4405 fallback). If you have a UDP log
-  server running on your PC, you can capture the lines there even with no working SD write.
+- Every line is also sent to Aroma's WHB log (`LoggingModule`, UDP port 4405 fallback). Install
+  [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
+  into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
+  PC and allow UDP 4405 to capture them even with no working SD write.
 
 ## Scenarios (highest value first)
 
@@ -94,9 +100,9 @@ Work down this list and report where it stops:
       loaded.
 - [ ] You launched a game/title after booting; v0.0.1-diag writes most lines on `ON_APPLICATION_START`, not at boot.
 - [ ] `wiiu-recorder-probe.boot` exists on the SD card. If yes, the plugin code ran and only file logging failed.
-- [ ] Check Aroma's own log output (LoggingModule / UDP 4405 / CafeOS) for a message such as
+- [ ] Check Aroma's own log output (`LoggingModule.wms`, UDP 4405, or CafeOS) for a message such as
       `Failed to load plugin: .../wiiu-recorder.wps`, `Relocations failed`, or a heap-corruption/compat warning.
-      Beta 26+ disables plugins built against incompatible WUPS/devkitPPC versions.
+      Backend version gating is described in [`docs/wiiu-research.md`](wiiu-research.md).
 - [ ] Try with all other plugins disabled, then re-enable them one at a time.
 
 ## Minimal load test (if still nothing)
@@ -104,7 +110,8 @@ Work down this list and report where it stops:
 `wiiu-recorder-minimal.wps` is a stripped-down plugin with no GX2 hook and no WHB logging. If the loader runs its
 code, two things happen:
 
-- the plugin config menu gains a stub item named **`PROBE CODE RAN - v0.0.2`**;
+- the plugin config menu (opened with **L + DPAD-DOWN + MINUS**) gains a stub item named
+  **`PROBE CODE RAN - v0.0.2`**;
 - `sd:/wiiu-recorder-minimal.boot` is created.
 
 If neither appears, the loader is not executing our plugin code at all (build/load/enable problem). If the config
@@ -118,3 +125,5 @@ separates "plugin never loaded" from "logging broken".
 - Counts increasing only in games → system UI needs a different hook or process target.
 - No counts, hangs, or delayed title exits → capture via this hook is not viable; test other hooks from
   `docs/wiiu-capture-plan.md` before writing any recorder code.
+
+Background on WUPS loading, config menus and WHB logging is in [`docs/wiiu-research.md`](wiiu-research.md).

@@ -1,0 +1,57 @@
+# Background research: Aroma/WUPS and WHB logging
+
+Source: [Olavo635/wiiu-guide docs](https://github.com/Olavo635/wiiu-guide/tree/main/docs), especially
+[10-plugins-wups.md](https://github.com/Olavo635/wiiu-guide/blob/main/docs/10-plugins-wups.md),
+[11-modules-aroma.md](https://github.com/Olavo635/wiiu-guide/blob/main/docs/11-modules-aroma.md) and
+[08-logging-debugging.md](https://github.com/Olavo635/wiiu-guide/blob/main/docs/08-logging-debugging.md).
+These are approach notes only; no code was copied from the guide.
+
+## What a `.wps` listing actually proves
+
+WUPS is two cooperating pieces:
+
+- `libwups`, linked into every plugin, provides metadata macros, lifecycle hooks, function patching, storage,
+  button combos and the config API.
+- `WiiUPluginLoaderBackend` (`PluginBackend.wms`, export name `homebrew_wupsbackend`) scans
+  `sd:/wiiu/environments/<env>/plugins/`, parses `.wups.meta`, relocates/links the plugin, resolves `.wups.load`
+  and `.wups.hooks`, calls the hooks, and performs the actual memory patching.
+
+The config menu is rendered by the backend. Seeing our plugin name/version in that menu proves its **metadata**
+parsed; it does not prove the loader successfully relocated it or called any of our functions. That is why the
+boot-marker and config-stub tests matter.
+
+## Lifecycle and build facts relevant to our probes
+
+- `INITIALIZE_PLUGIN()` runs once when the plugin is loaded; `ON_APPLICATION_START()` runs on each title start.
+  v0.0.1-diag logs on both, plus foreground/exit hooks, but produced no marker on hardware.
+- `WUPS_PLUGIN_NAME()` is mandatory and expands the WUT facilities/init wrappers. We have it in both probes.
+- `WUPS_USE_WUT_DEVOPTAB()` is the explicit devoptab opt-in for `sd:` / `usb:` access; we have it too.
+- Function patches default to games and the menu. `GX2SwapScanBuffers` is also hooked by the backend itself to
+  open the config menu, so multiple patches on that function are expected to coexist via trampolines.
+- Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
+  stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
+  suspect.
+
+## Logging
+
+`WHBLogModuleInit()` routes WHB messages into Aroma's `LoggingModule.wms`. If that module is absent,
+`WHBLogUdpInit()` falls back to UDP port 4405; CafeOS logging is another backend. Our v0.0.1-diag tries module
+logging first, then UDP, and mirrors every line to `sd:` / `usb:` files.
+
+The LoggingModule is not part of every Aroma install. Latest standalone release:
+[LoggingModule-20230723-083901](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
+Extract `LoggingModule.wms` into `sd:/wiiu/environments/<environment>/modules/` and reboot into Aroma.
+For UDP-only capture, run `udplogserver` (ships with wut) on the PC and allow UDP 4405 through the firewall.
+
+## Aroma paths used by this project
+
+| Path | Purpose |
+|---|---|
+| `sd:/wiiu/environments/<env>/modules/*.wms` | WUMS modules, including `PluginBackend.wms` and optional `LoggingModule.wms` |
+| `sd:/wiiu/environments/<env>/modules/setup/*.rpx` | setup payloads run before the environment |
+| `sd:/wiiu/environments/<env>/plugins/*.wps` | WUPS plugins |
+| `sd:/wiiu/environments/<env>/plugins/config/<id>.json` | per-plugin config |
+| `sd:/wiiu/environments/<env>/modules/configs/wupsbackend.json` | backend config (`inactive_plugins`, `possibly_broken_reent_plugins`) |
+
+The Aroma plugin config menu opens with **L + DPAD-DOWN + MINUS**. That is how to check for the
+`PROBE CODE RAN - v0.0.2` stub item from the minimal load test.

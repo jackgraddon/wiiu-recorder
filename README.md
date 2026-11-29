@@ -17,12 +17,14 @@ deliberately absent until they are demonstrated on hardware.
 
 | Path | Role |
 |---|---|
-| [`wiiu/plugin/`](wiiu/plugin/) | New WUPS plugin skeleton; output `wiiu-recorder.wps` |
+| [`wiiu/plugin/`](wiiu/plugin/) | New WUPS capture probe; output `wiiu-recorder.wps` |
+| [`wiiu/minimal/`](wiiu/minimal/) | Minimal WUPS load test; output `wiiu-recorder-minimal.wps` |
 | [`wiiu/tests/`](wiiu/tests/) | Host tests for the portable recorder state machine |
 | [`docs/REUSE.md`](docs/REUSE.md) | What is reused, ported, replaced, or dropped from 3DS Recorder |
 | [`docs/wiiu-capture-plan.md`](docs/wiiu-capture-plan.md) | TV/GamePad capture experiments and go/no-go criteria |
 | [`docs/wiiu-hardware-testing.md`](docs/wiiu-hardware-testing.md) | What to collect from a real Wii U for the first probe |
 | [`docs/wiiu-building.md`](docs/wiiu-building.md) | Toolchain, build, install, and test instructions |
+| [`docs/wiiu-research.md`](docs/wiiu-research.md) | Aroma/WUPS and WHB logging notes distilled from the Wii U guide |
 | `app/`, `plugin/`, `sysmod/`, `spike/` | Original 3DS code, preserved for reference |
 | `codec/`, `prep/`, `web/`, `stats/`, `tools/`, `third_party/` | Upstream host-side code and bundled components (see inventory) |
 | [`README.3ds-upstream.md`](README.3ds-upstream.md) | Upstream README, preserved unchanged apart from its renamed language cross-link (also `.uk.md`) |
