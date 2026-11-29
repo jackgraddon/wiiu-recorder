@@ -5,6 +5,7 @@ FROM ghcr.io/wiiu-env/devkitppc:20260225 AS build
 
 ARG CAPTURE_HOOK=0
 COPY --from=ghcr.io/wiiu-env/wiiupluginsystem:20260418 /artifacts/wups $DEVKITPRO/wups
+COPY --from=ghcr.io/wiiu-env/libfunctionpatcher:20260331 /artifacts $DEVKITPRO
 
 WORKDIR /src
 COPY . .

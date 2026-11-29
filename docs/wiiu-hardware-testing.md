@@ -3,7 +3,7 @@
 Goal: decide whether the TV framebuffer can be captured reliably enough to build a recorder. This probe only
 counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recordings.
 
-**Report your results in [issue #1](https://github.com/jackgraddon/wiiu-recorder/issues/1).**
+**Report your results in chat, not in [issue #1](https://github.com/jackgraddon/wiiu-recorder/issues/1).**
 
 ## What you need
 
@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.7-game** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.8-title** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -23,33 +23,43 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
 ## Install and run
 
 1. Copy the `.wps` to `sd:/wiiu/environments/<your-environment>/plugins/`.
-2. Boot into Aroma, then **launch a game or system title** — plugin code runs on title start, not just at boot.
-3. For each scenario below: launch the title, play or navigate for ~30 seconds, open the HOME Menu, wait a few
-   seconds, return to the title, then exit the title normally.
+2. Boot into Aroma, then **launch Super Mario 3D World (JPN, title ID `0005000010106100`)** — this build only
+   patches that exact title. Plugin code runs on title start, not just at boot.
+3. Play or navigate for ~30 seconds, open the HOME Menu, wait a few seconds, return to the title, then exit the
+   title normally.
 4. Capture the WHB output via `LoggingModule` on the console or `udplogserver` on UDP port 4405. No SD file is
    written. Expected lines:
 
    ```text
    plugin_loaded frames_seen=0 accepted=0 dropped=0
+   boot_title_id=0x...
+   app_title_id=0x0005000010106100
    app_started frames_seen=0 accepted=0 dropped=0
+   fp_init status=0
+   fp_add status=0 patched=1 handle=...
+   fp_is_patched status=0 patched=1
    foreground_released frames_seen=1812 accepted=0 dropped=0
    foreground_acquired frames_seen=1812 accepted=0 dropped=0
    app_requests_exit frames_seen=2145 accepted=0 dropped=0
    app_ended frames_seen=2145 accepted=0 dropped=0
    ```
 
-   `frames_seen` should increase while a game is rendering; it is logged at lifecycle events. Logging inside the
-   GX2 hook was removed after it proved unreliable from title process context. `accepted`/`dropped` stay at zero
-   until actual recording is implemented; they are there to catch state-machine errors.
+   `frames_seen` should increase while the game is rendering; it is logged at lifecycle events. Logging inside the
+   GX2 hook was removed after it proved unreliable from title process context. `fp_*` lines are from the direct
+   FunctionPatcher API: `status=0` is success, and `patched=1` means the title-specific patch is active.
+   `accepted`/`dropped` stay at zero until actual recording is implemented; they are there to catch state-machine
+   errors.
 
-Diagnostics in v0.0.7-game:
+Diagnostics in v0.0.8-title:
 
 - Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
-- The GX2 patch targets **games only**. v0.0.6-all proved the hook works (`frames_seen=20`) but also patched the
-  HOME Menu and froze the console on a second HOME Menu open; do not use v0.0.6 on hardware.
+- The GX2 patch is registered through the **FunctionPatcherModule API** and restricted to title ID
+  `0005000010106100` (Super Mario 3D World JPN), instead of WUPS process-class targets. This avoids patching the
+  HOME Menu; v0.0.6-all patched all processes and froze the console on a second HOME Menu open.
+- `boot_title_id` and `app_title_id` are logged so we can confirm the patch is installed in the right process.
 - The hook does no logging and only increments the counter before calling the real function. Counts appear in the
   normal lifecycle logs.
 - No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
@@ -57,13 +67,12 @@ Diagnostics in v0.0.7-game:
 
 ## Scenarios (highest value first)
 
-1. **Three games** with different engines/resolutions. Name each game and its title ID if convenient.
-2. **Wii U Menu**, then **HOME Menu** over a running game — do the counts keep increasing while the HOME Menu is
-   open?
-3. **A system applet** with overlays/notifications (e.g. eShop or the Internet Browser).
-4. Repeat one game with **other Aroma plugins enabled**, especially anything else hooking GX2, to check for
-   patch-order interactions.
-5. Optional: a title that changes resolution or switches the GamePad/TV presentation.
+1. **Super Mario 3D World (JPN)** with the HOME Menu opened and closed once — do the counts increase before the
+   HOME Menu opens and resume after returning to the game?
+2. Repeat with **other Aroma plugins enabled**, especially anything else hooking GX2, to check for patch-order
+   interactions.
+3. Optional: a title that changes resolution or switches the GamePad/TV presentation. A different game needs a new
+   build with its title ID added to `WR_TARGET_TITLE_ID` in `wiiu/plugin/source/main.c`.
 
 Note the TV output mode if you know it (480p/720p/1080p) and whether the GamePad was on.
 
@@ -131,10 +140,11 @@ Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside 
 
 ## What this tells us
 
-- Counts increasing in games **and** the HOME Menu → a GX2 swap hook is a viable per-frame trigger; next step is
-  to inspect the buffer contents (TV first, DRC second).
-- Counts increasing only in games → system UI needs a different hook or process target.
-- No counts, hangs, or delayed title exits → capture via this hook is not viable; test other hooks from
-  `docs/wiiu-capture-plan.md` before writing any recorder code.
+- `fp_add patched=1`, `fp_is_patched patched=1`, and counts increasing in the target game → a title-scoped GX2
+  swap hook is a viable per-frame trigger; next step is to inspect the buffer contents (TV first, DRC second).
+- Counts staying at zero while `fp_is_patched patched=1` → the hook is applied but not called for this title; test
+  a different GX2 function (e.g. `GX2SetTVBuffer`) before abandoning the approach.
+- `fp_add status != 0`, `fp_is_patched patched=0`, freezes, or delayed title exits → patch registration/targeting
+  is the problem; test other hooks from `docs/wiiu-capture-plan.md` before writing any recorder code.
 
 Background on WUPS loading, config menus and WHB logging is in [`docs/wiiu-research.md`](wiiu-research.md).

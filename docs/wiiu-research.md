@@ -27,13 +27,18 @@ boot-marker and config-stub tests matter.
   config stub. v0.0.5 logs both plus foreground/exit hooks over WHB only.
 - `WUPS_PLUGIN_NAME()` is mandatory and expands the WUT facilities/init wrappers. We have it in both probes.
 - `WUPS_USE_WUT_DEVOPTAB()` is the explicit devoptab opt-in for `sd:` / `usb:` access; we have it too.
-- Function patches default to games and the menu. `GX2SwapScanBuffers` is also hooked by the backend itself to
-  open the config menu, so multiple patches on that function are expected to coexist via trampolines.
+- Function patches registered through WUPS default to games and the menu. `GX2SwapScanBuffers` is also hooked by
+  the backend itself to open the config menu, so multiple patches on that function are expected to coexist via
+  trampolines.
 - v0.0.5 reported `frames_seen=0` at title exit despite the config-menu combo working through
   `GX2SwapScanBuffers`, pointing to patch target/application rather than the function choice. v0.0.6-all widened the
   patch to all processes and counted `frames_seen=20`, proving the hook works, but also patched the HOME Menu and
-  froze the console on a second HOME Menu open. v0.0.7-game narrows the patch to games only and removes logging from
-  inside the hook.
+  froze the console on a second HOME Menu open. v0.0.7-game used `WUPS_FP_TARGET_PROCESS_GAME` and still reported
+  zero, so the WUPS process-class filter does not match the target title in practice.
+- v0.0.8-title switches to the FunctionPatcherModule API directly. It registers a
+  `FUNCTION_PATCHER_REPLACE_FOR_EXECUTABLE_BY_NAME` patch for `gx2.rpl!GX2SwapScanBuffers` restricted to title ID
+  `0005000010106100` (Super Mario 3D World JPN). The module checks `OSGetTitleID()` against an explicit title-ID
+  list before applying, so this patch cannot touch the HOME Menu or other games.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.
