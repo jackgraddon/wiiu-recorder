@@ -3,6 +3,8 @@
 Goal: decide whether the TV framebuffer can be captured reliably enough to build a recorder. This probe only
 counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recordings.
 
+**Report your results in [issue #1](https://github.com/jackgraddon/wiiu-recorder/issues/1).**
+
 ## What you need
 
 - A Wii U with **Aroma** and the **WUPS backend** installed (`PluginBackend.wms` in the active environment's
