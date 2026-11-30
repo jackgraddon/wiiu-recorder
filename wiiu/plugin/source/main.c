@@ -43,7 +43,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.3"
+#define WR_VERSION "v0.1.4"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -98,6 +98,7 @@ static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 afte
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
+static uint32_t s_cfg_gp_div   = 1;   /* GamePad frame rate = TV frame rate / this (1 or 2) */
 
 static WUPSButtonCombo_ComboHandle s_combo_handle = {0};
 static volatile bool s_toggle_request = false;
@@ -105,6 +106,7 @@ static volatile bool s_toggle_request = false;
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {{0, "Lossless"}, {1, "Smaller (slightly lossy)"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
+static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (saves SD bandwidth)"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -143,6 +145,7 @@ static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     else if (strcmp(item->identifier, "quality") == 0) s_cfg_quality = value;
     else if (strcmp(item->identifier, "max_minutes") == 0) s_cfg_max_min = value;
     else if (strcmp(item->identifier, "screens") == 0) s_cfg_screens = value;
+    else if (strcmp(item->identifier, "gamepad_rate") == 0) s_cfg_gp_div = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &value, sizeof(value));
 }
 
@@ -166,6 +169,9 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                 s_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
                                                    index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "gamepad_rate", "GamePad frame rate", 0,
+                                                   index_of(s_gp_values, 2, s_cfg_gp_div), s_gp_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -191,6 +197,8 @@ static void config_closed(void) {
         s_cfg_max_min     = 10;
         s_cfg_combo       = DEFAULT_COMBO;
         s_cfg_screens     = 2;
+        s_cfg_gp_div      = 1;
+        WUPSStorageAPI_StoreItem(NULL, "gamepad_rate", WUPS_STORAGE_ITEM_U32, &s_cfg_gp_div, sizeof(s_cfg_gp_div));
         WUPSStorageAPI_StoreItem(NULL, "screens", WUPS_STORAGE_ITEM_U32, &s_cfg_screens, sizeof(s_cfg_screens));
         WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
         WUPSStorageAPI_StoreItem(NULL, "fps", WUPS_STORAGE_ITEM_U32, &s_cfg_fps, sizeof(s_cfg_fps));
@@ -235,11 +243,12 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
  * ========================================================================================================== */
 #define WR_MAX_W          640u
 #define WR_MAX_PIXELS     (640u * 360u)  /* buffers are sized for this; bigger outputs are refused */
-#define WR_RING_SLOTS     8u
+#define WR_RING_SLOTS     10u /* absorbs SD dips; v0.1.3 dropped 4% with 8 slots and two screens */
 #define WR_RING_CAP       (400u * 1024u) /* q565 3D frames averaged ~240 KB at 640x360; larger ones are dropped */
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31
-#define WR_IO_CHUNK       (128u * 1024u)
+#define WR_IO_CHUNK       (512u * 1024u) /* whole frame records go out in one FSWriteFile */
+#define WR_RING_RESERVE   3u /* GamePad captures are skipped when fewer free slots remain, to protect the TV */
 #define WR_WARMUP_BYTES   (4u * 1024u * 1024u)
 #define WR_MAX_FILE_BYTES (3900u * 1024u * 1024u) /* FAT32 limit is 4 GiB */
 #define WR_COPY_TIMEOUT   120u
@@ -631,10 +640,18 @@ static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, OSThrea
 }
 
 static void log_stats(const char *tag) {
+    static uint64_t last_bytes = 0;
+    static OSTime last_t       = 0;
+    OSTime now                 = OSGetTime();
+    uint32_t ms  = last_t ? (uint32_t) (OSTicksToMicroseconds(now - last_t) / 1000u) : 0u;
+    uint32_t kbs = ms && s_wr_bytes > last_bytes ? (uint32_t) ((s_wr_bytes - last_bytes) / ms) : 0u;
+    last_bytes   = s_wr_bytes;
+    last_t       = now;
     uint32_t enc = s_encoded;
-    wr_log("%s tv=%u/%u gp=%u/%u (slots/busy) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u ring=%u", tag,
-           s_streams[0].slots, s_streams[0].drop_busy, s_streams[1].slots, s_streams[1].drop_busy, s_written,
-           s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u, (unsigned) (s_wr_bytes >> 20), ring_used());
+    wr_log("%s tv=%u/%u gp=%u/%u (slots/skipped) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u kbps=%u ring=%u",
+           tag, s_streams[0].slots, s_streams[0].drop_busy, s_streams[1].slots, s_streams[1].drop_busy, s_written,
+           s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u, (unsigned) (s_wr_bytes >> 20), kbs,
+           ring_used());
 }
 
 /* Last color buffer seen per screen (metadata copy only), so a recording can size both streams up front. */
@@ -792,9 +809,14 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
 
     stream_t *st = &s_streams[idx];
     if (!st->wanted || now < st->next_capture) return;
-    st->next_capture += OSMicrosecondsToTicks(s_interval_us);
-    if (st->next_capture < now) st->next_capture = now + OSMicrosecondsToTicks(s_interval_us); /* game ran slow */
+    uint32_t interval_us = s_interval_us * (idx == 1 ? (s_cfg_gp_div == 2u ? 2u : 1u) : 1u);
+    st->next_capture += OSMicrosecondsToTicks(interval_us);
+    if (st->next_capture < now) st->next_capture = now + OSMicrosecondsToTicks(interval_us); /* game ran slow */
     st->slots++;
+    if (idx == 1 && s_streams[0].wanted && WR_RING_SLOTS - ring_used() < WR_RING_RESERVE) {
+        st->drop_busy++; /* SD is behind: keep the remaining room for the TV */
+        return;
+    }
     if (!ensure_stream(idx, &buffer->surface)) {
         end_recording("source changed");
         return;
@@ -883,6 +905,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("max_minutes", &s_cfg_max_min);
     storage_get_u32("combo", &s_cfg_combo);
     storage_get_u32("screens", &s_cfg_screens);
+    storage_get_u32("gamepad_rate", &s_cfg_gp_div);
     WUPSStorageAPI_SaveStorage(false);
 
     WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};

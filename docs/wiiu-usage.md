@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.1.3)
+# Using wiiu-recorder (v0.1.4)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -22,6 +22,7 @@
 |---|---|---|
 | Recorder enabled | on / off | on |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
+| GamePad frame rate | Same as TV / Half | Same as TV |
 | Start / stop recording | any button combo | MINUS + right stick click |
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
@@ -31,6 +32,8 @@
 ## Current limits
 
 - No audio yet.
+- If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
+  smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.
 - Games only: not the Wii U Menu, HOME Menu overlay, or system apps.
 - Output is downscaled to at most 640 wide (720p → 640×360, 1080p → 640×360, GamePad 854×480 → 426×240).
 - Needs game memory for the first recording in a session: ~11 MB for the TV, ~3.3 MB more for the GamePad. If a
