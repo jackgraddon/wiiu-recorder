@@ -8,7 +8,8 @@
 
 #include <coreinit/cache.h>
 #include <coreinit/debug.h>
-#include <coreinit/memdefaultheap.h>
+#include <coreinit/memexpheap.h>
+#include <coreinit/memheap.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
 #include <stdarg.h>
@@ -32,7 +33,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.17-steps");
+WUPS_PLUGIN_VERSION("v0.0.18-mem2");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -147,9 +148,18 @@ static bool ensure_linear(const GX2Surface *src) {
     s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
     probe_log("step calc w=%u h=%u fmt=0x%X", src->width, src->height, (unsigned) src->format);
     GX2CalcSurfaceSizeAndAlignment(&s_linear);
-    probe_log("step alloc size=%u align=%u fn=%p", s_linear.imageSize, s_linear.alignment,
-              (void *) MEMAllocFromDefaultHeapEx);
-    s_linear.image = MEMAllocFromDefaultHeapEx(s_linear.imageSize, s_linear.alignment);
+    /* v0.0.17 froze in GX2DrawDone: inside a plugin, MEMAllocFromDefaultHeapEx is redirected to Aroma's mapped
+     * memory (0x80xxxxxx), which the GPU cannot write. Allocate from the game's own MEM2 heap instead, and refuse
+     * anything outside the MEM2 range so a bad pointer never reaches the GPU. */
+    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    probe_log("step alloc size=%u align=%u mem2=%p", s_linear.imageSize, s_linear.alignment, (void *) mem2);
+    s_linear.image = mem2 ? MEMAllocFromExpHeapEx(mem2, s_linear.imageSize, (int) s_linear.alignment) : NULL;
+    uintptr_t addr = (uintptr_t) s_linear.image;
+    if (s_linear.image && (addr < 0x10000000u || addr + s_linear.imageSize > 0x50000000u)) {
+        probe_log("linear_alloc outside MEM2 image=%p; not using it", s_linear.image);
+        MEMFreeToExpHeap(mem2, s_linear.image);
+        s_linear.image = NULL;
+    }
     probe_log("linear_alloc image=%p size=%u align=%u pitch=%u", s_linear.image, s_linear.imageSize,
               s_linear.alignment, s_linear.pitch);
     if (!s_linear.image) {
