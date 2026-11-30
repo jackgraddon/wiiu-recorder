@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.30-abtest");
+WUPS_PLUGIN_VERSION("v0.0.31-pipeline");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -151,8 +151,8 @@ static void probe_log(const char *fmt, ...) {
 
 static bool s_hook_seen = false;
 
-/* v0.0.30: one 30 s recording, stored lossless (q565). Every frame is ALSO encoded as lossy q1+q565 into a
- * scratch buffer (not written) so both codecs are measured on identical frames. Window 1 is disabled. */
+/* v0.0.31: one 30 s lossless (q565) recording. Lossless won the v0.0.30 same-frame A/B. Two GPU copy buffers
+ * let the next frame's copy overlap the current frame's encode, to remove the v0.0.30 encoder-busy drops. */
 #define WR_REC_FRAMES     1800u  /* ~30 s */
 static const uint32_t s_win_start[2] = {1801u, 0xFFFFFFF0u};
 static const uint32_t s_win_codec[2] = {1u, 1u}; /* codec ids, stored in frame flags bits 8-15 */
@@ -163,7 +163,7 @@ static const uint32_t s_win_codec[2] = {1u, 1u}; /* codec ids, stored in frame f
 #define WR_SMALL_W        640u
 #define WR_SMALL_H        360u
 #define WR_SMALL_PIXELS   (WR_SMALL_W * WR_SMALL_H)
-#define WR_RING_SLOTS     10u
+#define WR_RING_SLOTS     8u
 #define WR_COPY_TIMEOUT_FRAMES 120u
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31
@@ -172,27 +172,28 @@ static const uint32_t s_win_codec[2] = {1u, 1u}; /* codec ids, stored in frame f
 
 static uint32_t s_copy_calls[2];
 
-/* GPU copy target and frame buffers */
-static GX2Surface s_linear;
+/* GPU copy targets: two linear surfaces, each FREE -> GPU (copy queued/in flight) -> READY (copy retired) ->
+ * ENC (encoder reading it) -> FREE. Only the game thread changes these states. */
+typedef enum { BUF_FREE, BUF_QUEUED, BUF_GPU, BUF_READY, BUF_ENC } buf_state_t;
+typedef struct {
+    GX2Surface surf;
+    buf_state_t state;
+    OSTime ts;        /* GPU timestamp of the command buffer holding the copy */
+    uint32_t wait;    /* frames spent in BUF_GPU */
+    uint32_t source_n;
+} copy_buf_t;
+static copy_buf_t s_bufs[2];
 static bool s_buffers_ready  = false;
 static bool s_buffers_failed = false;
 static uint16_t *s_cur       = NULL;
 static uint16_t *s_prev      = NULL;
-static uint16_t *s_ab_pix    = NULL; /* q1 copy of the frame */
-static uint8_t *s_ab_out     = NULL; /* q1 encode output, discarded */
-
-typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
-static copy_phase_t s_copy_phase = COPY_IDLE;
-static OSTime s_copy_ts          = 0;
-static uint32_t s_copy_wait      = 0;
-static uint32_t s_copy_n         = 0;
-static uint32_t s_copy_codec     = 0;
-static bool s_win_prepared[2]    = {false, false};
+static bool s_win_prepared[2] = {false, false};
 
 /* Encoder hand-off (game thread -> encoder) */
 static volatile bool s_enc_busy = false;
 static uint32_t s_enc_source_n  = 0;
-static uint32_t s_enc_codec     = 0; /* 0 xrle, 1 q565, 2 q565 after dropping 1 low bit per channel */
+static uint32_t s_enc_buf       = 0;
+static uint32_t s_enc_codec     = 1; /* 0 xrle, 1 q565, 2 q565 after dropping 1 low bit per channel */
 
 /* Ring (encoder -> writer). A slot is free when its state is 0, filled when 1. */
 typedef struct {
@@ -222,10 +223,8 @@ static volatile uint32_t s_enc_bytes   = 0;
 static volatile uint32_t s_enc_us_sum  = 0;
 static volatile uint32_t s_enc_us_max  = 0;
 static volatile uint32_t s_scale_us_sum = 0;
-static volatile uint32_t s_q0_us_sum    = 0; /* lossless q565 encode only */
-static volatile uint32_t s_q1_us_sum    = 0; /* lossy: mask copy + q565 encode */
-static volatile uint32_t s_q1_bytes     = 0;
 static volatile uint32_t s_too_big      = 0;
+static uint32_t s_drop_late             = 0; /* a READY frame was replaced before the encoder took it */
 static volatile uint32_t s_written     = 0;
 static volatile uint32_t s_wr_bytes    = 0;
 static volatile uint32_t s_wr_us       = 0;
@@ -269,7 +268,8 @@ static uint32_t ring_used(void) {
 
 static bool ensure_buffers(const GX2Surface *src) {
     if (s_buffers_ready) {
-        return s_linear.width == src->width && s_linear.height == src->height && s_linear.format == src->format;
+        const GX2Surface *l = &s_bufs[0].surf;
+        return l->width == src->width && l->height == src->height && l->format == src->format;
     }
     if (s_buffers_failed) {
         return false;
@@ -280,24 +280,31 @@ static bool ensure_buffers(const GX2Surface *src) {
         probe_log("capture unsupported fmt=0x%X %ux%u", (unsigned) src->format, src->width, src->height);
         return false;
     }
-    memset(&s_linear, 0, sizeof(s_linear));
-    s_linear.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
-    s_linear.width     = src->width;
-    s_linear.height    = src->height;
-    s_linear.depth     = 1;
-    s_linear.mipLevels = 1;
-    s_linear.format    = src->format;
-    s_linear.aa        = GX2_AA_MODE1X;
-    s_linear.use       = GX2_SURFACE_USE_TEXTURE;
-    s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
-    GX2CalcSurfaceSizeAndAlignment(&s_linear);
-    s_linear.image = mem2_alloc(s_linear.imageSize, s_linear.alignment);
-    s_cur          = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
-    s_prev         = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
-    s_ab_pix       = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
-    s_ab_out       = mem2_alloc(WR_SMALL_PIXELS * 3u + 64u, 64);
-    s_ring_cap     = 400u * 1024u; /* q565 frames averaged ~190-225 KB in 3D (v0.0.29); bigger ones are dropped */
-    uint32_t total = s_linear.imageSize + WR_SMALL_PIXELS * 9u;
+    uint32_t total = 0;
+    for (uint32_t k = 0; k < 2; k++) {
+        GX2Surface *l = &s_bufs[k].surf;
+        memset(&s_bufs[k], 0, sizeof(s_bufs[k]));
+        l->dim       = GX2_SURFACE_DIM_TEXTURE_2D;
+        l->width     = src->width;
+        l->height    = src->height;
+        l->depth     = 1;
+        l->mipLevels = 1;
+        l->format    = src->format;
+        l->aa        = GX2_AA_MODE1X;
+        l->use       = GX2_SURFACE_USE_TEXTURE;
+        l->tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
+        GX2CalcSurfaceSizeAndAlignment(l);
+        l->image = mem2_alloc(l->imageSize, l->alignment);
+        total += l->imageSize;
+        if (!l->image) {
+            probe_log("copy buffer %u alloc failed", k);
+            return false;
+        }
+    }
+    s_cur      = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
+    s_prev     = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
+    s_ring_cap = 400u * 1024u; /* lossless q565 averaged ~240 KB in 3D (v0.0.30); bigger frames are dropped */
+    total += WR_SMALL_PIXELS * 4u;
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
         s_ring[i].state = 0;
         s_ring[i].data  = mem2_alloc(32u + s_ring_cap, 64);
@@ -307,21 +314,21 @@ static bool ensure_buffers(const GX2Surface *src) {
             return false;
         }
     }
-    if (!s_linear.image || !s_cur || !s_prev || !s_ab_pix || !s_ab_out) {
-        probe_log("buffer alloc failed linear=%p cur=%p prev=%p", s_linear.image, (void *) s_cur, (void *) s_prev);
+    if (!s_cur || !s_prev) {
+        probe_log("frame buffer alloc failed");
         return false;
     }
-    probe_log("buffers ready total=%u B ring=%ux%u", total, WR_RING_SLOTS, s_ring_cap);
+    probe_log("buffers ready total=%u B copy_bufs=2 ring=%ux%u", total, WR_RING_SLOTS, s_ring_cap);
     s_buffers_failed = false;
     s_buffers_ready  = true;
     return true;
 }
 
 /* Encoder: point-sample 2x2 and convert 10-bit RGB to RGB565 (native u16 values). */
-static void downscale_into(uint16_t *dst, uint16_t mask) {
-    DCInvalidateRange(s_linear.image, s_linear.imageSize);
-    const uint32_t *src = (const uint32_t *) s_linear.image;
-    uint32_t pitch      = s_linear.pitch;
+static void downscale_into(const GX2Surface *lin, uint16_t *dst, uint16_t mask) {
+    DCInvalidateRange(lin->image, lin->imageSize);
+    const uint32_t *src = (const uint32_t *) lin->image;
+    uint32_t pitch      = lin->pitch;
     for (uint32_t y = 0; y < WR_SMALL_H; y++) {
         const uint32_t *row = src + (size_t) (y * 2u) * pitch;
         for (uint32_t x = 0; x < WR_SMALL_W; x++) {
@@ -347,29 +354,25 @@ static int encoder_main(int argc, void *argv) {
         } else {
             OSTime t0      = OSGetTime();
             uint32_t codec = s_enc_codec;
-            downscale_into(s_cur, 0xFFFFu);
+            downscale_into(&s_bufs[s_enc_buf].surf, s_cur, codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
             OSTime t1 = OSGetTime();
             bool key  = true; /* q565 frames are self-contained */
-            /* stored: lossless q565 (row-major frame passed as WR_SMALL_H "columns" of WR_SMALL_W pixels) */
-            size_t n = codec_q565_encode((const uint8_t *) s_cur, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
-                                         slot->data + 32, s_ring_cap);
-            OSTime t2 = OSGetTime();
-            /* measured only: lossy q1 (clear the lowest bit of R, G and B) on the identical frame */
-            for (uint32_t i = 0; i < WR_SMALL_PIXELS; i++) {
-                s_ab_pix[i] = s_cur[i] & 0xF7DEu;
+            size_t n;
+            if (codec == 0u) {
+                key = since_key >= WR_KEYFRAME_EVERY;
+                n   = codec_xrle_encode(key ? NULL : s_prev, s_cur, WR_SMALL_PIXELS, slot->data + 32);
+            } else {
+                /* row-major frame passed as WR_SMALL_H "columns" of WR_SMALL_W pixels */
+                n = codec_q565_encode((const uint8_t *) s_cur, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
+                                      slot->data + 32, s_ring_cap);
             }
-            size_t n1 = codec_q565_encode((const uint8_t *) s_ab_pix, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
-                                          s_ab_out, WR_SMALL_PIXELS * 3u + 64u);
-            OSTime t3 = OSGetTime();
+            OSTime t2 = OSGetTime();
             s_scale_us_sum += (uint32_t) OSTicksToMicroseconds(t1 - t0);
             if (n == 0) {
                 s_too_big++;
                 __atomic_store_n(&s_enc_busy, false, __ATOMIC_RELEASE);
                 continue;
             }
-            s_q0_us_sum += (uint32_t) OSTicksToMicroseconds(t2 - t1);
-            s_q1_us_sum += (uint32_t) OSTicksToMicroseconds(t3 - t2);
-            s_q1_bytes += (uint32_t) n1;
             uint16_t *t = s_prev;
             s_prev      = s_cur;
             s_cur       = t;
@@ -549,10 +552,8 @@ static void log_stats(const char *tag, uint32_t n) {
     last_us    = s_wr_us;
     probe_log("%s n=%u slots=%u enc=%u written=%u drop_gpu=%u drop_ring=%u too_big=%u ring_peak=%u", tag, n,
               s_slots_total, enc, s_written, s_drop_gpu, s_drop_ring, s_too_big, s_ring_peak);
-    probe_log("%s ab lossless_kb=%u lossy_kb=%u scale_ms=%u lossless_ms=%u lossy_ms=%u", tag,
-              enc ? s_enc_bytes / enc / 1024u : 0u, enc ? s_q1_bytes / enc / 1024u : 0u,
-              enc ? s_scale_us_sum / enc / 1000u : 0u, enc ? s_q0_us_sum / enc / 1000u : 0u,
-              enc ? s_q1_us_sum / enc / 1000u : 0u);
+    probe_log("%s codec kb=%u scale_ms=%u enc_ms=%u enc_max_ms=%u", tag, enc ? s_enc_bytes / enc / 1024u : 0u,
+              enc ? s_scale_us_sum / enc / 1000u : 0u, enc ? s_enc_us_sum / enc / 1000u : 0u, s_enc_us_max / 1000u);
     probe_log("%s sd recent_kbps=%u overall_kbps=%u", tag, dus ? (unsigned) ((uint64_t) dbytes * 1000u / dus) : 0u,
               s_wr_us ? (unsigned) ((uint64_t) s_wr_bytes * 1000u / s_wr_us) : 0u);
 }
@@ -565,18 +566,32 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
         return;
     }
 
-    /* Hand a finished GPU copy to the encoder. */
-    if (s_copy_phase == COPY_IN_FLIGHT) {
-        s_copy_wait++;
-        if (GX2GetRetiredTimeStamp() >= s_copy_ts) {
-            s_enc_source_n = s_copy_n;
-            s_enc_codec    = s_copy_codec;
-            s_copy_phase   = COPY_IDLE;
-            __atomic_store_n(&s_enc_busy, true, __ATOMIC_RELEASE);
-        } else if (s_copy_wait > WR_COPY_TIMEOUT_FRAMES) {
-            probe_log("copy timeout");
-            s_copy_phase = COPY_IDLE;
+    /* Advance the two copy buffers: retire GPU copies, free buffers the encoder finished, feed the encoder. */
+    bool enc_busy = __atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE);
+    OSTime retired = GX2GetRetiredTimeStamp();
+    int ready = -1;
+    for (uint32_t k = 0; k < 2; k++) {
+        copy_buf_t *b = &s_bufs[k];
+        if (b->state == BUF_GPU) {
+            if (retired >= b->ts) {
+                b->state = BUF_READY;
+            } else if (++b->wait > WR_COPY_TIMEOUT_FRAMES) {
+                probe_log("copy timeout buf=%u", k);
+                b->state = BUF_FREE;
+            }
         }
+        if (b->state == BUF_ENC && !enc_busy) {
+            b->state = BUF_FREE;
+        }
+        if (b->state == BUF_READY && (ready < 0 || b->source_n < s_bufs[ready].source_n)) {
+            ready = (int) k;
+        }
+    }
+    if (!enc_busy && ready >= 0) {
+        s_enc_buf      = (uint32_t) ready;
+        s_enc_source_n = s_bufs[ready].source_n;
+        s_bufs[ready].state = BUF_ENC;
+        __atomic_store_n(&s_enc_busy, true, __ATOMIC_RELEASE);
     }
 
     /* Find the recording window this frame belongs to (or is preparing for). */
@@ -597,7 +612,7 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
             /* fresh stats for this window (pipeline is idle between windows) */
             s_slots_total = s_drop_gpu = s_drop_ring = s_encoded = s_keyframes = s_enc_bytes = 0;
             s_enc_us_sum = s_enc_us_max = s_scale_us_sum = s_written = s_wr_bytes = s_wr_us = s_ring_peak = 0;
-            s_q0_us_sum = s_q1_us_sum = s_q1_bytes = s_too_big = 0;
+            s_too_big = s_drop_late = 0;
             s_file_failed = false;
             s_open_req    = s_encoder && s_writer;
             probe_log("window %u prepare codec=%u", w, s_win_codec[w]);
@@ -623,25 +638,36 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
         return;
     }
     s_slots_total++;
-    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE) ||
-        buffer->surface.aa != GX2_AA_MODE1X || !ensure_buffers(&buffer->surface)) {
+    if (buffer->surface.aa != GX2_AA_MODE1X || !ensure_buffers(&buffer->surface)) {
         s_drop_gpu++;
         return;
     }
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
-    GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
-    s_copy_n     = n;
-    s_copy_codec = s_win_codec[w];
-    s_copy_wait  = 0;
-    s_copy_phase = COPY_QUEUED;
+    copy_buf_t *dst = NULL;
+    for (uint32_t k = 0; k < 2 && !dst; k++) {
+        if (s_bufs[k].state == BUF_FREE) {
+            dst = &s_bufs[k];
+        }
+    }
+    if (!dst) {
+        s_drop_gpu++; /* both buffers are in the GPU, waiting for, or inside the encoder */
+        return;
+    }
+    s_enc_codec = s_win_codec[w];
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
+    GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &dst->surf, 0, 0);
+    dst->source_n = n;
+    dst->wait     = 0;
+    dst->state    = BUF_QUEUED;
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
-    if (s_copy_phase == COPY_QUEUED) {
-        /* The swap submitted the command buffer holding our copy; its timestamp tells us when it is done. */
-        s_copy_ts    = GX2GetLastSubmittedTimeStamp();
-        s_copy_phase = COPY_IN_FLIGHT;
+    for (uint32_t k = 0; k < 2; k++) {
+        if (s_bufs[k].state == BUF_QUEUED) {
+            /* The swap submitted the command buffer holding our copy; its timestamp tells us when it is done. */
+            s_bufs[k].ts    = GX2GetLastSubmittedTimeStamp();
+            s_bufs[k].state = BUF_GPU;
+        }
     }
     if (!s_hook_seen) {
         s_hook_seen = true;
@@ -660,9 +686,7 @@ static void capture_reset(void) {
     s_buffers_failed = false;
     s_cur            = NULL;
     s_prev           = NULL;
-    s_ab_pix         = NULL;
-    s_ab_out         = NULL;
-    s_copy_phase     = COPY_IDLE;
+    memset(s_bufs, 0, sizeof(s_bufs));
     s_enc_busy       = false;
     memset(s_ring, 0, sizeof(s_ring));
     s_enc_slot = s_wr_slot = 0;
