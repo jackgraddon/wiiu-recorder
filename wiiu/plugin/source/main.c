@@ -47,7 +47,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.0-menuprobe"
+#define WR_VERSION "v0.5.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -105,6 +105,7 @@ static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
 static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
+static bool s_cfg_home = false;      /* keep recording through the HOME Menu (experimental) */
 static uint32_t s_cfg_rec_save = 2;   /* save combo during a recording: 0 clip, 1 marker, 2 clip + marker */
 static volatile uint32_t s_replay_window_us = 0; /* active Replay window for the writer; 0 = keep no history */
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
@@ -151,6 +152,7 @@ static int index_of(const ConfigItemMultipleValuesPair *pairs, int count, uint32
 
 static void on_enabled_changed(ConfigItemBoolean *item, bool value) {
     if (strcmp(item->identifier, "prewarm") == 0) s_cfg_prewarm = value;
+    else if (strcmp(item->identifier, "home") == 0) s_cfg_home = value;
     else if (strcmp(item->identifier, "buttons") == 0) s_cfg_buttons = value;
     else s_cfg_enabled = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_BOOL, &value, sizeof(value));
@@ -217,6 +219,8 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "home", "Keep recording in the HOME Menu (experimental)", false,
+                                            s_cfg_home, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "buttons", "Record GamePad button presses", true, s_cfg_buttons,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Prepare SD card when a game starts", false,
@@ -253,6 +257,8 @@ static void config_closed(void) {
         WUPSButtonComboAPI_UpdateButtonCombo(s_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_save_combo,
                                              &save_status);
         s_cfg_buttons     = true;
+        s_cfg_home        = false;
+        WUPSStorageAPI_StoreItem(NULL, "home", WUPS_STORAGE_ITEM_BOOL, &s_cfg_home, sizeof(s_cfg_home));
         WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
         WUPSStorageAPI_StoreItem(NULL, "buttons", WUPS_STORAGE_ITEM_BOOL, &s_cfg_buttons, sizeof(s_cfg_buttons));
         WUPSStorageAPI_StoreItem(NULL, "gamepad_rate", WUPS_STORAGE_ITEM_U32, &s_cfg_gp_div, sizeof(s_cfg_gp_div));
@@ -566,10 +572,55 @@ static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, 
     }
 }
 
+/* ---------------------------------------------------------------------------------------------------------------
+ * HOME Menu frames (v0.5.1). While HOME is open the game is in the background, but its encoder and writer threads
+ * keep running, and plugin memory is shared between processes (v0.5.0 probe). The HOME Menu process (UPID 5) runs our
+ * GX2 hooks: it GPU-copies its own TV/GamePad image into buffers from its own heap, downscales on its CPU into an
+ * xframe here, and the game's encoders pick that up as a normal frame of the same recording.
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct {
+    volatile uint32_t state; /* 0 free, 1 filled by HOME, waiting for the encoder */
+    uint32_t w, h;
+    OSTime captured_at;
+    uint16_t pix[WR_MAX_PIXELS];
+} xframe_t;
+static xframe_t s_xf[2]; /* one per screen, ~450 KB each, in plugin memory (visible from both processes) */
+static volatile uint32_t s_xf_done[2], s_xf_dropped[2];
+
+static void encode_xframe(uint32_t idx, xframe_t *xf) {
+    const stream_t *st = &s_streams[idx];
+    OSLockMutex(&s_ring_mutex);
+    ring_slot_t *slot = &s_ring[s_enc_slot];
+    bool claimed      = slot->state == 0 && xf->w == st->out_w && xf->h == st->out_h;
+    if (claimed) {
+        slot->state = 2;
+        s_enc_slot  = (s_enc_slot + 1u) % WR_RING_SLOTS;
+    }
+    OSUnlockMutex(&s_ring_mutex);
+    if (!claimed) {
+        s_xf_dropped[idx]++;
+        __atomic_store_n(&xf->state, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    size_t n = codec_q565_encode((const uint8_t *) xf->pix, xf->h, xf->w, xf->w * 2u, slot->data + 32, WR_RING_CAP);
+    slot->seq      = __atomic_add_fetch(&s_encoded, 1u, __ATOMIC_RELAXED);
+    slot->time_us  = (uint32_t) OSTicksToMicroseconds(xf->captured_at - s_rec_start);
+    slot->flags    = 1u | (1u << 8) | (idx << 16);
+    slot->size     = (uint32_t) n;
+    slot->pad_hold = 0;
+    __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&xf->state, 0u, __ATOMIC_RELEASE);
+    s_xf_done[idx]++;
+}
+
 static int encoder_main(int argc, void *argv) {
     (void) argv;
     uint32_t idx = (uint32_t) argc; /* 0 TV, 1 GamePad */
     while (!s_stop_threads) {
+        if (__atomic_load_n(&s_xf[idx].state, __ATOMIC_ACQUIRE) == 1u) { /* a HOME Menu frame */
+            encode_xframe(idx, &s_xf[idx]);
+            continue;
+        }
         if (!__atomic_load_n(&s_enc_busy[idx], __ATOMIC_ACQUIRE)) {
             OSSleepTicks(OSMillisecondsToTicks(2));
             continue;
@@ -1569,6 +1620,79 @@ static bool update_recording_state(OSTime now) {
 /* ============================================================================================================
  * GX2 hooks (registered only in game processes)
  * ========================================================================================================== */
+/* HOME-process side (only ever runs inside the HOME Menu process). Its buffers come from the HOME Menu's own heap and
+ * are kept across HOME openings (the HOME Menu process stays resident). No logging here: WHB is set up for the game
+ * process, so results go into shared counters that the game logs when it gets the foreground back. */
+typedef struct {
+    GX2Surface surf;
+    int phase; /* 0 idle, 1 copy queued, 2 copy in flight */
+    OSTime ts, next, captured_at;
+    bool ready, failed;
+} hbuf_t;
+static hbuf_t s_hb[2];
+static volatile uint32_t s_hb_copies[2], s_hb_alloc_fail[2], s_hb_mismatch[2], s_hb_us_max;
+
+static void home_capture(uint32_t i, const GX2ColorBuffer *buffer) {
+    stream_t *st = &s_streams[i];
+    hbuf_t *hb   = &s_hb[i];
+    if (s_sess != 2 /* SESS_ON */ || !st->wanted) return;
+    const GX2Surface *src = &buffer->surface;
+    if (src->width != st->src_w || src->height != st->src_h || src->aa != GX2_AA_MODE1X ||
+        !(src->format == GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 || src->format == GX2_SURFACE_FORMAT_SRGB_R8_G8_B8_A8 ||
+          src->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2)) {
+        s_hb_mismatch[i]++;
+        return;
+    }
+    if (hb->ready && hb->surf.format != src->format) hb->ready = false; /* reallocate below */
+    if (!hb->ready) {
+        if (hb->failed) return;
+        memset(&hb->surf, 0, sizeof(hb->surf));
+        hb->surf.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
+        hb->surf.width     = src->width;
+        hb->surf.height    = src->height;
+        hb->surf.depth     = 1;
+        hb->surf.mipLevels = 1;
+        hb->surf.format    = src->format;
+        hb->surf.aa        = GX2_AA_MODE1X;
+        hb->surf.use       = GX2_SURFACE_USE_TEXTURE;
+        hb->surf.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
+        GX2CalcSurfaceSizeAndAlignment(&hb->surf);
+        hb->surf.image = mem2_alloc(hb->surf.imageSize, hb->surf.alignment);
+        if (!hb->surf.image) {
+            hb->failed = true;
+            s_hb_alloc_fail[i]++;
+            return;
+        }
+        hb->ready = true;
+        hb->phase = 0;
+    }
+    OSTime now = OSGetTime();
+    if (hb->phase == 2 && GX2GetRetiredTimeStamp() >= hb->ts) {
+        xframe_t *xf = &s_xf[i];
+        if (__atomic_load_n(&xf->state, __ATOMIC_ACQUIRE) == 0u) {
+            OSTime t0 = OSGetTime();
+            downscale(st, &hb->surf, xf->pix, 0xFFFFu);
+            xf->w           = st->out_w;
+            xf->h           = st->out_h;
+            xf->captured_at = hb->captured_at;
+            __atomic_store_n(&xf->state, 1u, __ATOMIC_RELEASE);
+            uint32_t us = (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
+            if (us > s_hb_us_max) s_hb_us_max = us;
+            s_hb_copies[i]++;
+        } else {
+            s_xf_dropped[i]++;
+        }
+        hb->phase = 0;
+    }
+    if (hb->phase != 0 || now < hb->next) return;
+    uint32_t interval = s_interval_us * (i == 1 && s_cfg_gp_div == 2u ? 2u : 1u);
+    hb->next          = now + OSMicrosecondsToTicks(interval);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, hb->surf.image, hb->surf.imageSize);
+    GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &hb->surf, 0, 0);
+    hb->captured_at = now;
+    hb->phase       = 1;
+}
+
 /* System-menu probe (v0.5.0). Our patches use FP_TARGET_PROCESS_ALL, so they may also run inside other processes
  * (HOME Menu overlay, etc.) while the game is in the background. Pointers to our buffers are only valid in the game
  * process, so anything else is only counted and described here, never captured. */
@@ -1585,6 +1709,7 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     if (!buffer || (target != GX2_SCAN_TARGET_TV && target != GX2_SCAN_TARGET_DRC)) return;
     if (foreign_process()) {
         uint32_t i = target == GX2_SCAN_TARGET_TV ? 0u : 1u;
+        if (s_cfg_home && OSGetUPID() == 5u) home_capture(i, buffer);
         s_foreign_copies[i]++;
         s_foreign_upid  = OSGetUPID();
         s_foreign_title = OSGetTitleID();
@@ -1650,6 +1775,12 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
     if (foreign_process()) {
         s_foreign_swaps++;
+        for (uint32_t i = 0; i < 2; i++) {
+            if (s_hb[i].phase == 1) { /* HOME Menu copy submitted with this swap */
+                s_hb[i].ts    = GX2GetLastSubmittedTimeStamp();
+                s_hb[i].phase = 2;
+            }
+        }
         return;
     }
     audio_probe_tick(OSGetTime());
@@ -1930,6 +2061,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("gamepad_rate", &s_cfg_gp_div);
     storage_get_bool("prewarm", &s_cfg_prewarm);
     storage_get_bool("buttons", &s_cfg_buttons);
+    storage_get_bool("home", &s_cfg_home);
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);
     storage_get_u32("clip_fresh", &s_cfg_clip_fresh);
@@ -2012,5 +2144,11 @@ ON_ACQUIRED_FOREGROUND() {
            s_foreign_fmt[0], s_foreign_aa[0], s_foreign_copies[1], s_foreign_w[1], s_foreign_h[1], s_foreign_fmt[1],
            s_foreign_aa[1], s_foreign_swaps);
     wr_log("menu probe: game threads while away: written=%u ring=%u session=%d", s_written, ring_used(), s_sess);
+    wr_log("home capture: frames tv=%u gp=%u encoded tv=%u gp=%u dropped tv=%u gp=%u alloc_fail=%u/%u mismatch=%u/%u "
+           "downscale_max_ms=%u",
+           s_hb_copies[0], s_hb_copies[1], s_xf_done[0], s_xf_done[1], s_xf_dropped[0], s_xf_dropped[1],
+           s_hb_alloc_fail[0], s_hb_alloc_fail[1], s_hb_mismatch[0], s_hb_mismatch[1], s_hb_us_max / 1000u);
+    s_hb_copies[0] = s_hb_copies[1] = s_xf_done[0] = s_xf_done[1] = s_xf_dropped[0] = s_xf_dropped[1] = 0;
+    s_hb_us_max = 0;
     s_foreign_copies[0] = s_foreign_copies[1] = s_foreign_swaps = 0;
 }

@@ -527,3 +527,12 @@ SM3DW loaded `snd_core.rpl` this time (the probe found `sndcore2` before), so re
 in channels 0/1 (2–5 peak 0). ~2.8 s of audio was dropped right after the session opened (1.2 s ring, SD still slow);
 v0.4.3 uses a 6 s ring in MEM2. FTP downloads ran at only ~0.26 MB/s this time (console wired, on the Wii U Menu).
 - User confirmed v0.4.2 audio is in sync with the picture.
+
+## v0.5.0-menuprobe: HOME Menu runs our hooks (2026-11-30)
+
+Four HOME open/close cycles during Replay in SM3DW, no freeze. While HOME was open, our GX2 hooks ran in the HOME
+Menu process: **UPID 5, title 000500301001010A**, TV 1280×720 RGBA8 (0x1A) and GamePad 854×480 RGBA8, both copied
+every frame (~50/s), no MSAA. The counters it updated were visible from the game process afterwards, so plugin
+memory is shared between processes. The game's writer kept running in the background (drained its ring). v0.4.3's
+audio ring: `dropped=0` for the whole session. Plan: a small HOME-process capture (its own GPU copy buffers from its
+own heap, CPU downscale into frames in plugin-shared memory) feeding the game process's encoders and writer.
