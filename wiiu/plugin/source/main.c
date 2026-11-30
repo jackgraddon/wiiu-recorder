@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.23-fsthrottle");
+WUPS_PLUGIN_VERSION("v0.0.24-isolate");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -350,59 +350,76 @@ static bool ensure_fs(void) {
     return true;
 }
 
-static void save_one_frame(uint32_t index) {
-    static const uint32_t chunk_for[] = {1024u * 1024u, 256u * 1024u, 64u * 1024u};
-    static const uint32_t pause_for[] = {0u, 8u, 8u};
-    uint32_t profile = (index - 1u) % 3u;
-    uint32_t chunk   = chunk_for[profile];
-    uint32_t pause   = pause_for[profile];
+/* v0.0.24: all three v0.0.23 pacing profiles stuttered, so pacing is not the trigger. Isolate the cause, one
+ * candidate per frame event (~30 s / ~40 s / ~50 s after the first drawn frame):
+ *   1: no I/O at all - read the whole 3.7 MB buffer and copy it into a second MEM2 buffer (memory bandwidth)
+ *   2: tiny I/O - open, write 64 KB, close (does any SD access stutter?)
+ *   3: full 3.7 MB write in 64 KB pieces with 30 ms pauses (~2 MB/s, spread over ~2 s) */
+static uint8_t *s_scratch = NULL;
 
+static void memory_only_pass(uint32_t index) {
+    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
+    if (!s_scratch) {
+        s_scratch = MEMAllocFromExpHeapEx(MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2), payload, 64);
+    }
+    if (!s_scratch) {
+        probe_log("isolate frame=%u memory scratch alloc failed", index);
+        return;
+    }
+    OSTime t0 = OSGetTime();
+    memcpy(s_scratch, s_linear.image, payload);
+    OSTime t1 = OSGetTime();
+    probe_log("isolate frame=%u mode=memory_only bytes=%u ms=%u", index, payload,
+              (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u));
+}
+
+static void write_frame(uint32_t index, uint32_t total, uint32_t chunk, uint32_t pause) {
     if (!ensure_fs()) {
         return;
     }
     uint32_t payload = s_linear.pitch * s_linear.height * 4u;
+    if (total > payload) {
+        total = payload;
+    }
     memset(s_fs_header, 0, 64);
     memcpy(s_fs_header, "WRF1", 4);
     put_be32(s_fs_header + 4, s_linear.width);
     put_be32(s_fs_header + 8, s_linear.height);
     put_be32(s_fs_header + 12, s_linear.pitch);
     put_be32(s_fs_header + 16, (uint32_t) s_linear.format);
-    put_be32(s_fs_header + 20, payload);
+    put_be32(s_fs_header + 20, total);
 
     char path[96];
     snprintf(path, sizeof(path), WR_SD_DIR_FS "/frame-%u.wrf", index);
-    OSTime t0 = OSGetTime();
+    OSTime t0       = OSGetTime();
     FSFileHandle fh = 0;
     FSStatus st     = FSOpenFile(s_fs_client, s_fs_block, path, "w", &fh, FS_ERROR_FLAG_ALL);
     if (st != FS_STATUS_OK) {
-        probe_log("sd_write frame=%u end=open status=%d", index, st);
+        probe_log("isolate frame=%u end=open status=%d", index, st);
         return;
     }
-    OSTime t1     = OSGetTime();
     int32_t wrote = FSWriteFile(s_fs_client, s_fs_block, s_fs_header, 1, 24, fh, 0, FS_ERROR_FLAG_ALL);
     bool ok       = wrote == 24;
-    uint32_t sleep_ms = 0;
-    for (uint32_t off = 0; ok && off < payload; off += chunk) {
-        uint32_t len = payload - off > chunk ? chunk : payload - off;
+    for (uint32_t off = 0; ok && off < total; off += chunk) {
+        uint32_t len = total - off > chunk ? chunk : total - off;
         wrote = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) s_linear.image + off, 1, len, fh, 0,
                             FS_ERROR_FLAG_ALL);
         ok    = wrote == (int32_t) len;
         if (pause) {
             OSSleepTicks(OSMillisecondsToTicks(pause));
-            sleep_ms += pause;
         }
     }
-    OSTime t2 = OSGetTime();
     FSStatus cst = FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
-    OSTime t3 = OSGetTime();
-    uint32_t write_ms = (uint32_t) (OSTicksToMicroseconds(t2 - t1) / 1000u);
-    uint32_t busy_ms  = write_ms > sleep_ms ? write_ms - sleep_ms : 1u;
-    probe_log("sd_write frame=%u profile=%u chunk=%u pause=%u end=%s last=%d open_ms=%u write_ms=%u "
-              "busy_ms=%u close_ms=%u close=%d kb_per_s=%u busy_kb_per_s=%u",
-              index, profile + 1u, chunk, pause, ok ? "ok" : "error", wrote,
-              (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u), write_ms, busy_ms,
-              (unsigned) (OSTicksToMicroseconds(t3 - t2) / 1000u), cst,
-              write_ms ? (unsigned) (payload / write_ms) : 0u, (unsigned) (payload / busy_ms));
+    probe_log("isolate frame=%u mode=sd bytes=%u chunk=%u pause=%u end=%s close=%d total_ms=%u", index, total,
+              chunk, pause, ok ? "ok" : "error", cst, (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u));
+}
+
+static void save_one_frame(uint32_t index) {
+    switch ((index - 1u) % 3u) {
+    case 0: memory_only_pass(index); break;
+    case 1: write_frame(index, 64u * 1024u, 64u * 1024u, 0u); break;
+    default: write_frame(index, 0xFFFFFFFFu, 64u * 1024u, 30u); break;
+    }
 }
 
 static int send_thread_main(int argc, void *argv) {
@@ -552,6 +569,7 @@ static void reset_title_patch(void) {
     s_fs_client        = NULL; /* FS client/cmd block lived in the previous process's heap */
     s_fs_block         = NULL;
     s_fs_header        = NULL;
+    s_scratch          = NULL;
 }
 
 static void install_title_patch(void) {
