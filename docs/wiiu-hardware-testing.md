@@ -452,3 +452,11 @@ SD writer 15.1–15.7 MB/s, encode 16–20 ms per picture.
   "preparing"), and 1002 of 1006 frames were written (TV 0 skipped, GamePad 3, 1 ring drop) at ~15 MB/s.
 - VPADRead hook worked: every frame carries GamePad buttons/sticks (A/B/D-pad/L/R/ZL/ZR and full stick range seen);
   `rwu2mp4.py --buttons` overlay: `screenshots/wiiu/v0.2.0-button-overlay.png`. No game issues from the hook.
+
+## v0.3.0: Replay (works, 2026-11-30)
+
+Replay 30 s, both screens at the same rate. "Replay on" came 11 s after the 15 s delay (warm-up). The save combo
+moved 10 parts into `…-replay/` instantly; the clip converts to 33.2 s TV + GamePad videos. `.work/` was empty after
+the game closed. Losses ~2.6% (GamePad 14 skipped, 10 ring drops) — segment rotation adds SD work every 5 s.
+Bug: 3 of the 10 parts were tiny (90–140 KB) because an unsigned time difference wrapped when a GamePad frame was
+slightly older than the segment start; fixed in v0.3.1.

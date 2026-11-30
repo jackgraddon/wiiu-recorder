@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.0"
+#define WR_VERSION "v0.3.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -891,7 +891,9 @@ static void session_close(void) {
 }
 
 static void write_slot(ring_slot_t *slot) {
-    if (s_seg_open && s_seg_has_frame && slot->time_us - s_seg_start_us >= WR_SEG_US) {
+    /* Signed: TV and GamePad frames arrive slightly out of time order, and an unsigned difference wrapped around
+     * (v0.3.0 made a tiny extra segment whenever a GamePad frame was a few ms older than the segment start). */
+    if (s_seg_open && s_seg_has_frame && (int32_t) (slot->time_us - s_seg_start_us) >= (int32_t) WR_SEG_US) {
         seg_close();
         prune_segments();
         if (!seg_open()) s_file_failed = true;
@@ -908,9 +910,9 @@ static void write_slot(ring_slot_t *slot) {
         memcpy(r + 24, slot->pad_sticks, 4);
     }
     if (s_seg_open && slot->size && stage_write(r, 32u + slot->size, false)) {
-        if (!s_seg_has_frame) s_seg_start_us = slot->time_us;
+        if (!s_seg_has_frame) s_seg_start_us = s_seg_end_us = slot->time_us;
         s_seg_has_frame = true;
-        s_seg_end_us    = slot->time_us;
+        if ((int32_t) (slot->time_us - s_seg_end_us) > 0) s_seg_end_us = slot->time_us;
         s_seg_frames++;
         s_written++;
         s_wr_bytes += 32u + slot->size;
