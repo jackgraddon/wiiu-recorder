@@ -468,3 +468,13 @@ at 14:04:29 (**0:14**, 3 parts) → recording stopped 14:04:41 (7 parts, convert
 Part sizes are normal now (13–30 MB; the v0.3.0 tiny-part bug is gone).
 The 0:14 clip is a design limitation, not a crash: saving *moves* parts, so a clip can only contain history that is
 newer than the previous clip and not already being kept by a running recording (here: 14:03:52 → 14:04:11).
+
+## v0.3.2: full-length clips, but copying stalled the recording (2026-11-30)
+
+- Clip during a recording: **0:32** (moved 2, copied 6 = 140 MB). Second clip right after: 0:33 (copied 89 MB).
+  Recording: 0:54, 10 parts. Clip after the recording: 0:33, all 7 parts moved (no copy).
+- But the copies ran on the writer thread: from ~14:20:28 to 14:20:48 nothing was written (`written` stuck at
+  1950–1975), the ring stayed full and ~320 frames were dropped — a ~20 s hole in the recording and Replay.
+- v0.3.3: copies run on a separate copier thread (own FS command block and buffer, core 0) and pause whenever the
+  ring holds more than 3 frames. "Replay saved" appears once the copies finish; stopping a recording waits for
+  copies that read its parts.

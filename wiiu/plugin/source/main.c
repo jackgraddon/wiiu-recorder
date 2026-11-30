@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.2"
+#define WR_VERSION "v0.3.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -807,30 +807,64 @@ static void remember_moved(uint32_t start_us, uint32_t end_us, const char *path)
     snprintf(m->path, sizeof(m->path), "%s", path);
 }
 
-/* Copy a file with the stage buffer (idle while segments are being moved). */
-static bool copy_file(const char *from, const char *to, uint64_t *bytes) {
+/* Background copier (v0.3.3). v0.3.2 copied on the writer thread: a 140 MB copy took ~20 s and the writer could
+ * not drain the ring meanwhile, so ~20 s of the running recording and Replay were lost. Copies now run on their
+ * own thread with their own FS command block and buffer, and back off whenever the ring starts to fill. */
+typedef struct {
+    char from[144], to[144];
+} copy_job_t;
+#define WR_MAX_COPIES 32u
+static copy_job_t s_copies[WR_MAX_COPIES];
+static volatile uint32_t s_copy_head = 0, s_copy_tail = 0; /* writer appends at tail, copier takes from head */
+static volatile uint32_t s_copy_bytes = 0;
+static volatile int s_copy_done_event = 0; /* pending "Replay saved" notification waiting for its copies */
+static volatile uint32_t s_copy_done_us = 0, s_copy_done_mb = 0, s_copy_event_tail = 0;
+static OSThread *s_copier = NULL;
+static FSCmdBlock *s_copy_block = NULL;
+static uint8_t *s_copy_buf = NULL;
+
+static bool copies_pending(void) {
+    return s_copy_head != s_copy_tail;
+}
+
+static void queue_copy(const char *from, const char *to) {
+    if (s_copy_tail - s_copy_head >= WR_MAX_COPIES) return; /* full: skip (clip will be shorter) */
+    copy_job_t *j = &s_copies[s_copy_tail % WR_MAX_COPIES];
+    snprintf(j->from, sizeof(j->from), "%s", from);
+    snprintf(j->to, sizeof(j->to), "%s", to);
+    __atomic_add_fetch(&s_copy_tail, 1u, __ATOMIC_RELEASE);
+}
+
+static void copy_one(const copy_job_t *j) {
     FSFileHandle in = 0, out = 0;
-    if (FSOpenFile(s_fs_client, s_fs_block, from, "r", &in, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) return false;
-    if (FSOpenFile(s_fs_client, s_fs_block, to, "w", &out, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
-        FSCloseFile(s_fs_client, s_fs_block, in, FS_ERROR_FLAG_ALL);
-        return false;
+    if (FSOpenFile(s_fs_client, s_copy_block, j->from, "r", &in, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) return;
+    if (FSOpenFile(s_fs_client, s_copy_block, j->to, "w", &out, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
+        FSCloseFile(s_fs_client, s_copy_block, in, FS_ERROR_FLAG_ALL);
+        return;
     }
-    bool ok = true;
     for (;;) {
-        int32_t n = FSReadFile(s_fs_client, s_fs_block, s_stage, 1, WR_IO_CHUNK, in, 0, FS_ERROR_FLAG_ALL);
-        if (n <= 0) {
-            ok = n == 0;
-            break;
-        }
-        if (FSWriteFile(s_fs_client, s_fs_block, s_stage, 1, (uint32_t) n, out, 0, FS_ERROR_FLAG_ALL) != n) {
-            ok = false;
-            break;
-        }
-        *bytes += (uint32_t) n;
+        while (ring_used() > 3 && !s_stop_threads) OSSleepTicks(OSMillisecondsToTicks(5)); /* recording first */
+        int32_t n = FSReadFile(s_fs_client, s_copy_block, s_copy_buf, 1, WR_IO_CHUNK, in, 0, FS_ERROR_FLAG_ALL);
+        if (n <= 0) break;
+        if (FSWriteFile(s_fs_client, s_copy_block, s_copy_buf, 1, (uint32_t) n, out, 0, FS_ERROR_FLAG_ALL) != n) break;
+        s_copy_bytes += (uint32_t) n;
     }
-    FSCloseFile(s_fs_client, s_fs_block, out, FS_ERROR_FLAG_ALL);
-    FSCloseFile(s_fs_client, s_fs_block, in, FS_ERROR_FLAG_ALL);
-    return ok;
+    FSCloseFile(s_fs_client, s_copy_block, out, FS_ERROR_FLAG_ALL);
+    FSCloseFile(s_fs_client, s_copy_block, in, FS_ERROR_FLAG_ALL);
+}
+
+static int copier_main(int argc, void *argv) {
+    (void) argc;
+    (void) argv;
+    while (!s_stop_threads) {
+        if (s_copy_head == s_copy_tail) {
+            OSSleepTicks(OSMillisecondsToTicks(10));
+            continue;
+        }
+        copy_one(&s_copies[s_copy_head % WR_MAX_COPIES]);
+        __atomic_add_fetch(&s_copy_head, 1u, __ATOMIC_RELEASE);
+    }
+    return 0;
 }
 
 static void make_clip_dir(char *dir, size_t n, const char *suffix) {
@@ -898,9 +932,12 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
             en_us = sg->end_us;
             seg_path(from, sizeof(from), sg->id);
             if (sg->keep) { /* belongs to the running recording */
-                uint64_t b = 0;
-                copy_file(from, to, &b);
-                copied++, copied_bytes += b, bytes += b;
+                FSStat fst;
+                if (FSGetStat(s_fs_client, s_fs_block, from, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+                    copied_bytes += fst.size, bytes += fst.size;
+                }
+                queue_copy(from, to);
+                copied++;
             } else {
                 FSStat fst;
                 if (FSGetStat(s_fs_client, s_fs_block, from, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) bytes += fst.size;
@@ -915,16 +952,19 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
             moved_t m = s_moved[pick_moved];
             st_us     = m.start_us;
             en_us     = m.end_us;
-            uint64_t b = 0;
-            copy_file(m.path, to, &b);
-            copied++, copied_bytes += b, bytes += b;
+            FSStat fst;
+            if (FSGetStat(s_fs_client, s_fs_block, m.path, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+                copied_bytes += fst.size, bytes += fst.size;
+            }
+            queue_copy(m.path, to);
+            copied++;
         }
         if (part == 1) first_us = st_us;
         last_us = en_us;
         cursor  = en_us;
     }
     *out_mb = (uint32_t) (bytes >> 20);
-    wr_log("replay: %u parts to %s (moved %u, copied %u = %u MB)", part, dir, moved, copied,
+    wr_log("replay: %u parts to %s (moved %u, copying %u = %u MB in the background)", part, dir, moved, copied,
            (unsigned) (copied_bytes >> 20));
     return part ? last_us - first_us : 0;
 }
@@ -1007,6 +1047,7 @@ static void finish_manual(void) {
 }
 
 static void session_close(void) {
+    for (int i = 0; i < 400 && copies_pending(); i++) OSSleepTicks(OSMillisecondsToTicks(10)); /* <= 4 s */
     seg_close();
     if (s_keeping) finish_manual();
     s_replay_window_us = 0;
@@ -1078,7 +1119,14 @@ static int writer_main(int argc, void *argv) {
             if (!seg_open()) s_file_failed = true;
             continue;
         }
-        if (s_file_open && s_unkeep_req) { /* manual recording stops, Replay continues */
+        if (s_copy_done_event && (int32_t) (s_copy_head - s_copy_event_tail) >= 0 && !s_saved_event) {
+            s_last_saved_us   = s_copy_done_us;
+            s_last_saved_mb   = s_copy_done_mb;
+            s_saved_event     = s_copy_done_event;
+            s_copy_done_event = 0;
+        }
+        /* Kept parts may be the source of a running copy, so they are only moved once copying has finished. */
+        if (s_file_open && s_unkeep_req && !copies_pending()) { /* manual recording stops, Replay continues */
             s_unkeep_req = false;
             seg_close();
             finish_manual();
@@ -1094,9 +1142,19 @@ static int writer_main(int argc, void *argv) {
             }
             uint32_t from   = newest > s_replay_window_us ? newest - s_replay_window_us : 0;
             uint32_t mb     = 0;
-            s_last_saved_us = save_replay_clip(from, &mb);
-            s_last_saved_mb = mb;
-            s_saved_event   = s_last_saved_us ? 2 : -1;
+            uint32_t us     = save_replay_clip(from, &mb);
+            if (!us) {
+                s_saved_event = -1;
+            } else if (copies_pending()) { /* announce once the background copies for this clip are done */
+                s_copy_done_us    = us;
+                s_copy_done_mb    = mb;
+                s_copy_event_tail = s_copy_tail;
+                s_copy_done_event = 2;
+            } else {
+                s_last_saved_us = us;
+                s_last_saved_mb = mb;
+                s_saved_event   = 2;
+            }
             if (!seg_open()) s_file_failed = true;
             continue;
         }
@@ -1147,8 +1205,13 @@ static bool s_seen_src[2] = {false, false};
 static bool ensure_writer(void) {
     if (s_writer) return true;
     s_stop_threads = false;
+    s_copy_block   = mem2_alloc(sizeof(FSCmdBlock), 64);
+    s_copy_buf     = mem2_alloc(WR_IO_CHUNK, 64);
+    if (!s_copy_block || !s_copy_buf) return false;
+    FSInitCmdBlock(s_copy_block);
     s_writer = start_thread("wiiu-recorder writer", writer_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU2);
-    return s_writer != NULL;
+    s_copier = start_thread("wiiu-recorder copier", copier_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
+    return s_writer != NULL && s_copier != NULL;
 }
 
 /* Retire GPU copies, free buffers each encoder finished, and hand each screen's oldest ready frame to its encoder. */
@@ -1452,7 +1515,11 @@ static void reset_for_new_process(void) {
     s_enc_busy[0] = s_enc_busy[1] = false;
     s_stop_threads = s_open_req = s_close_req = s_file_open = s_file_failed = false;
     s_warmed_up = false;
-    s_encoder[0] = s_encoder[1] = s_writer = NULL;
+    s_encoder[0] = s_encoder[1] = s_writer = s_copier = NULL;
+    s_copy_head = s_copy_tail = 0;
+    s_copy_done_event = 0;
+    s_copy_block = NULL;
+    s_copy_buf = NULL;
     s_sess = SESS_OFF;
     s_manual = s_replay_failed = false;
     s_keep_req = s_unkeep_req = s_save_req = s_keeping = false;
