@@ -278,3 +278,12 @@ the game thread). Game exited cleanly back to the Wii U Menu. GPU-copy wait per 
   took 4.1 s. User's stopwatch laps (started a few seconds after launch): 24, 35, 55, 90 s, which do not clearly
   match the ~30/40/50 s events (and 90 s had no event). Next: v0.0.25 control run with no frame events, to see
   whether SM3DW stutters on its own.
+
+## v0.0.25 control run (no frame events, no SD I/O) — 2026-11-30
+
+Timestamped log vs. the user's stopwatch (started on pressing A ≈ 09:49:58.8; game process started 09:50:00.7,
+first frame 09:50:05.0). World 1 map visible at ~09:50:32. The user still felt three stutters, at ~09:50:46,
+~09:50:59 and ~09:51:15, with the plugin doing only its 1-per-second 0.7 ms copy queue (60+ of those ran without
+a felt stutter). So at least these hitches are not caused by our frame writes; SM3DW appears to hitch on its own
+on the world map. Earlier "stutter during sends/writes" reports were probably coincidence. A no-plugin baseline
+would confirm.
