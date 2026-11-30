@@ -1,13 +1,14 @@
 # Agent handoff: Wii U capture probe
 
-This file is a snapshot for handing the session to another agent (for example Claude). It is current as of
-commit `b7c6f9e` / release **v0.0.12-libexport**. Treat it as historical state, not new instructions.
+Snapshot for handing this session to another agent (for example Claude). It reflects the **v0.0.12 hardware pass**.
+For the exact latest docs commit, run `git log -1` in this repository. Treat this as historical state, not new
+instructions.
 
 ## Objective
 
-Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U recorder. The current gate is a
-**safe, title-targeted GX2 capture probe on real Wii U** before any encoding/transfer work. The probe only counts
-`GX2SwapScanBuffers` calls and logs lifecycle events; it copies no pixels and writes no files.
+Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U recorder. The first gate was a
+**safe, title-targeted GX2 capture probe on real Wii U** before encoding/transfer work. That gate is now **passed**.
+The probe still copies no pixels and writes no files; it counts `GX2SwapScanBuffers` calls and logs lifecycle events.
 
 ## Hard constraints and working rules
 
@@ -32,16 +33,17 @@ Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U
 
 - Remote `upstream`: `https://github.com/BolgarMaxym97/3ds-recorder.git`
 - Remote `origin`: `https://github.com/jackgraddon/wiiu-recorder`
-- Working tree clean at `b7c6f9e` (`Resolve GX2 patch as a library export`).
-- Recent commits: `b7c6f9e`, `9d18ef7` (per-process state reset), `0f89593` (duplicate sockets hook fix).
-- Published releases: `v0.0.0-probe`, `v0.0.1-diag`, `v0.0.2-minimal`, `v0.0.3-diag`, `v0.0.3-minimal`,
-  `v0.0.4-fs`, `v0.0.4-minimal`, `v0.0.5-safe`, `v0.0.5-minimal`, `v0.0.6-all`, `v0.0.7-game`, `v0.0.8-title`,
-  `v0.0.9-title`, `v0.0.10-gameproc`, `v0.0.11-perproc`, `v0.0.12-libexport`.
-- Latest release: https://github.com/jackgraddon/wiiu-recorder/releases/tag/v0.0.12-libexport
-- Latest CI: run `46448423285` succeeded. Artifact downloaded to
-  `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`; `.wups.meta` verified as
-  `version=v0.0.12-libexport`.
-- `make test` passes (`recorder_state: ok`) and `git diff --check` was clean before the last commits.
+- Working tree is clean after the v0.0.12 documentation update.
+- Important commits: `b7c6f9e` (library-export GX2 patch), `9d18ef7` (per-process state reset), `0f89593`
+  (duplicate sockets hook fix), `6ef4d64` (first handoff snapshot). The latest commit is the one recording the
+  v0.0.12 hardware pass and updated handoff.
+- Published releases through **v0.0.12-libexport**:
+  https://github.com/jackgraddon/wiiu-recorder/releases/tag/v0.0.12-libexport
+- CI run that built v0.0.12: `46448423285` succeeded. Artifact:
+  `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`, `.wups.meta` `version=v0.0.12-libexport`.
+- Installed probe downloaded read-only from the console:
+  `/tmp/opencode/installed-wiiu-recorder-v12.wps`, `.wups.meta` `version=v0.0.12-libexport`, `wups=0.9.1`.
+- `make test` passes (`recorder_state: ok`) and `git diff --check` is clean.
 
 ## User environment
 
@@ -51,10 +53,11 @@ Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U
 - Target title: Super Mario 3D World JPN, title ID `0x0005000010106100` / `00050000-10106100`, product
   `WUP-P-ARDJ`.
 - Live UDP/WHB capture file: `/tmp/opencode/udplog.txt` (UDP port 4405).
-- Other plugins were still active in the latest capture: Inkay, Better Settings, screenshot, ftpiiu, etc. The user
-  was asked to disable all non-probe plugins for the v0.0.12 retest.
+- Other plugins were still present in places: Better Settings logged in the first run; Inkay logged in the first run
+  and `Inkay module not initialized` in the second. No freeze or interaction was observed with v0.0.12. Keep asking
+  the user to disable non-probe plugins for cleaner tests.
 
-## Hardware findings so far
+## Hardware findings
 
 - v0.0.5 proved plugin code executes (`PROBE CODE RAN - v0.0.5`) and does not hang. `fopen("sd:/...")` and
   `fopen("usb:/...")` fail with errno 88 (`ENOSYS`).
@@ -64,11 +67,13 @@ Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U
 - v0.0.10 only produced a boot block: `upid=15`, menu title `0x000500101004E100`, `fp_add patched=0`, no
   `gx2_hook_first_call`. Root cause: the WUPS backend does not clear plugin BSS on process/title re-entry, so the
   menu process's one-time WHB/socket and patch flags persisted into the game process.
-- v0.0.11 fixed the BSS issue. The capture showed a proper target block:
-  `whb_init upid=15 title=0x0005000010106100 ... udp=1`, `app_title_id=0x0005000010106100 upid=15`,
-  `fp_init status=0`, `fp_add status=0 patched=0`, no hook line, `frames_seen=0`. Root cause of the remaining failure:
+- v0.0.11 fixed the BSS issue and produced the target-title block, but `fp_add patched=0` remained. Root cause:
   `REPLACE_FUNCTION_OF_EXECUTABLE_BY_FUNCTION_NAME` looks for a symbol in an RPX/RPL symbol table, but
   `GX2SwapScanBuffers` is a system-library export resolved through `OSDynLoad_FindExport`.
+- **v0.0.12 PASSED.** Two target runs showed:
+  `fp_add status=0 patched=1`, `fp_is_patched status=0 patched=1`, `gx2_hook_first_call`, and increasing
+  `frames_seen` (`1878` and `2125`). The second run included HOME Menu open/close (`foreground_released` /
+  `foreground_acquired`). No freeze, crash, delayed exit, or visible regression.
 - `OSGetUPID()` is not a reliable menu/game discriminator on this setup: the boot/menu block also showed `upid=15`.
   Use the title ID instead.
 - FunctionPatcher target constants are `ALL=0xFF`, `WII_U_MENU=2`, `GAME=15`, `GAME_AND_MENU=16`; the FPM trampoline
@@ -81,40 +86,35 @@ Fork `BolgarMaxym97/3ds-recorder` as a reusable base and build a buildable Wii U
 - State is keyed on `(OSGetUPID(), OSGetTitleID())`. On change, WHB/UDP logging is deinitialized and reinitialized,
   and the previous FunctionPatcher handle/flags are dropped.
 - Patch registration happens only in `ON_APPLICATION_START()` when `OSGetTitleID() == WR_TARGET_TITLE_ID`.
-- The patch is now:
+- The patch is:
   `REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL)`.
   Title gating is done by registration, so the struct deliberately has no title-ID list and no UPID filter.
-- The hook still only calls `real_GX2SwapScanBuffers()`, logs one `gx2_hook_first_call` marker, and increments
-  `frames_seen`. No pixel copies, no filesystem writes.
+- The hook calls `real_GX2SwapScanBuffers()`, logs one `gx2_hook_first_call` marker, and increments `frames_seen`.
+  No pixel copies, no filesystem writes.
 
-Relevant docs were updated: `docs/wiiu-hardware-testing.md`, `docs/wiiu-research.md`, and this file.
+Keep this working pattern for the next probe: per-process state reset + title-gated registration + library-export
+patch. Do not revert to WUPS process-class targeting or executable-by-name patching.
 
-## Immediate next step
+## Next milestone for the next agent
 
-Wait for the user to retest v0.0.12 after disabling non-probe plugins. Then read `/tmp/opencode/udplog.txt`.
+The first gate is closed. **Do not start encoding or transfer work.** The next step is a v0.0.13 buffer-inspection
+probe that extends the proven swap hook:
 
-Expected target-title block:
+1. Copy `wiiu/plugin/` to a new diagnostic version (bump `WUPS_PLUGIN_VERSION` to `v0.0.13-*`) and keep the existing
+   patch/registration/reset logic unchanged.
+2. From inside the `GX2SwapScanBuffers` hook, log TV scan-buffer metadata first, then DRC. Candidate approaches:
+   - `GX2DebugCaptureInterface.onSwapScanBuffers(GX2Surface *surface)` — called from the swap with the TV scan buffer
+     (internal/unstable, but directly relevant; see `/tmp/opencode/wut/include/gx2/debug.h`);
+   - public `GX2GetLastFrame(GX2ScanTarget, GX2Texture *)` (see `/tmp/opencode/wut/include/gx2/swap.h`);
+   - or hook `GX2CopyColorBufferToScanBuffer` separately to inspect source color buffers per display.
+3. Log address, width, height, format, tile mode, and a rate-limited sample (for example once per 60 frames) to WHB/
+   UDP. **Do not copy or hash pixels yet** until the metadata path is proven safe.
+4. Run `make test`, `git diff --check`, commit, push, watch CI, verify `.wups.meta`, publish a diagnostic release,
+   and ask the user to retest on real hardware.
+5. Read `/tmp/opencode/udplog.txt`. If metadata is stable and there is no slowdown, proceed to a tiny readback/hash
+   probe; if not, narrow the hook or target before doing any frame capture.
 
-```text
-whb_init upid=15 title=0x0005000010106100 module=1 udp=1
-app_title_id=0x0005000010106100 upid=15
-fp_init status=0
-fp_add status=0 patched=1 handle=...
-gx2_hook_first_call upid=15 title=0x0005000010106100
-fp_is_patched status=0 patched=1
-app_ended upid=15 frames_seen=... accepted=0 dropped=0
-```
-
-Interpretation:
-
-- `patched=1`, hook marker, increasing `frames_seen` → proceed to inspect TV/DRC buffer contents from
-  `docs/wiiu-capture-plan.md`; do **not** start encoding yet.
-- `patched=0` again → check FPM/console logs for `OSDynLoad_FindExport failed`; try a WUPS mandatory patch
-  (`WUPS_MUST_REPLACE_FOR_PROCESS(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, ..., WUPS_FP_TARGET_PROCESS_GAME)`)
-  with a title guard inside the hook, or instrument alternate hooks such as `GX2CopyColorBufferToScanBuffer` and
-  `GX2SetTVBuffer`.
-- Freeze or delayed title exit → stop; remove the probe and fall back to v0.0.5-minimal. Reassess process scope before
-  any more patching.
+See `docs/wiiu-capture-plan.md` for the full experiment matrix and go/no-go criteria.
 
 ## Useful commands
 
@@ -138,8 +138,8 @@ To verify a `.wups.meta` version, read section `.wups.meta` from the ELF (it may
 - CI workflow: `.github/workflows/wiiu-plugin.yml`
 - Docker build image: `tools/wiiu/Dockerfile`
 - Captured UDP log: `/tmp/opencode/udplog.txt`
-- Latest artifact: `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`
-- Installed probe downloaded from FTP: `/tmp/opencode/installed-wiiu-recorder.wps`
+- v0.0.12 CI artifact: `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`
+- Installed v0.0.12 probe read from FTP: `/tmp/opencode/installed-wiiu-recorder-v12.wps`
 - Local source checkouts used for research:
   `/tmp/opencode/WiiUPluginLoaderBackend`, `/tmp/opencode/WiiUPluginSystem2`, `/tmp/opencode/FunctionPatcherModule`,
   `/tmp/opencode/wut`.

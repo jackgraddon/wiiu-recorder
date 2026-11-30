@@ -43,6 +43,10 @@ boot-marker and config-stub tests matter.
 - v0.0.12 keeps the title-gated registration but changes the patch to `REPLACE_FUNCTION_FOR_PROCESS` with
   `LIBRARY_GX2` and `FP_TARGET_PROCESS_ALL`. Because registration only happens in the target-title process, this
   does not patch the HOME Menu or other games even though the patch struct itself has no title-ID list.
+- Hardware confirmed v0.0.12: `fp_add patched=1`, `fp_is_patched patched=1`, a one-time `gx2_hook_first_call`, and
+  `frames_seen` increasing to 1878 and 2125 across two runs, including a HOME Menu open/close. No freeze or delayed
+  exit was observed. This establishes the working pattern: per-process state reset + title-gated registration +
+  library-export patch. The first gate is passed; buffer inspection is now the open question.
 - Hardware showed the boot lifecycle block has `app_title_id=0x000500101004E100` (Wii U Menu) and `upid=15`.
   `OSGetUPID()` is therefore not a reliable menu/game discriminator here; the title ID is. v0.0.8 conditioned
   registration on the target title and never registered, v0.0.9 registered only in the menu process, and v0.0.10

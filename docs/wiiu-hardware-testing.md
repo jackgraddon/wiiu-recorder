@@ -83,6 +83,29 @@ Diagnostics in v0.0.12-libexport:
 - No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
   console at boot; do not use v0.0.4 on hardware.
 
+### v0.0.12 hardware result: PASS
+
+Two target-title runs succeeded. Representative lines:
+
+```text
+whb_init upid=15 title=0x0005000010106100 module=1 udp=1
+app_title_id=0x0005000010106100 upid=15
+fp_init status=0
+fp_add status=0 patched=1 handle=10612032
+fp_is_patched status=0 patched=1
+gx2_hook_first_call upid=15 title=0x0005000010106100
+foreground_released upid=15 frames_seen=1628 accepted=0 dropped=0
+foreground_acquired upid=15 frames_seen=1686 accepted=0 dropped=0
+app_ended upid=15 frames_seen=1878 accepted=0 dropped=0
+```
+
+A second run reached `frames_seen=2125` after opening and closing the HOME Menu. The installed `.wps` read back from
+FTP had `.wups.meta` `version=v0.0.12-libexport`. No freeze, crash, delayed exit, or visible regression was reported.
+
+This closes the first gate: a title-targeted `GX2SwapScanBuffers` hook is safe on real hardware and gives a reliable
+per-frame trigger. It does **not** yet prove framebuffer capture; the next probe must inspect TV and DRC buffer
+metadata and pixel contents before any encoding or transfer work.
+
 ## Scenarios (highest value first)
 
 1. **Super Mario 3D World (JPN)** with the HOME Menu opened and closed once — do the counts increase before the
@@ -158,8 +181,9 @@ Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside 
 
 ## What this tells us
 
-- `fp_add patched=1`, `fp_is_patched patched=1`, and counts increasing in the target game → a title-scoped GX2
-  swap hook is a viable per-frame trigger; next step is to inspect the buffer contents (TV first, DRC second).
+- `fp_add patched=1`, `fp_is_patched patched=1`, and counts increasing in the target game → **confirmed on v0.0.12**:
+  a title-gated GX2 swap hook is a viable per-frame trigger. Next step is to inspect the buffer contents (TV first,
+  DRC second).
 - Counts staying at zero while `fp_is_patched patched=1` → the hook is applied but not called for this title; test
   a different GX2 function (e.g. `GX2SetTVBuffer`) before abandoning the approach.
 - No `app_started` block with the target title, or `whb_init udp=0` in that block → the plugin/UDP logger did not

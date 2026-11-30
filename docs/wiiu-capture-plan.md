@@ -1,9 +1,9 @@
 # Wii U capture feasibility plan
 
 This is the first technical gate for `wiiu-recorder`. Do not build the rest of the application until the
-capture path has been proven. The current plugin skeleton only counts GX2 swap calls and logs the counts to
-`sd:/wiiu-recorder-probe.log`; it copies no pixels. See [`wiiu-hardware-testing.md`](wiiu-hardware-testing.md)
-for the exact hardware request.
+capture path has been proven. The current probe only counts GX2 swap calls and logs lifecycle events through Aroma
+WHB (LoggingModule and UDP 4405); it copies no pixels and writes no files. See
+[`wiiu-hardware-testing.md`](wiiu-hardware-testing.md) for the exact hardware request.
 
 ## Questions to answer on hardware
 
@@ -22,6 +22,11 @@ for the exact hardware request.
 | `GX2SetTVBuffer` / `GX2SetDRCBuffer` | scan buffer address, size, render mode, surface format, buffering mode | good for discovery, not for per-frame capture |
 | `GX2GetLastFrame(GX2ScanTarget, GX2Texture *)` | documented wut readback of the last frame | verify availability and behaviour inside games and the HOME Menu; check whether it returns the composited scan buffer |
 | `GX2GetCurrentScanBuffer(GX2ScanTarget, GX2ColorBuffer *)` | current scan buffer descriptor | internal function used by Aroma's NotificationModule; not a stable public API, use only as a fallback |
+
+Status: `GX2SwapScanBuffers` is **proven** as a safe, title-gated per-frame trigger by v0.0.12 on real hardware
+(`frames_seen` > 1800 with a HOME Menu open/close, no freeze). Buffer contents are still unproven. Prefer extending
+this working hook to log scan-buffer metadata (`GX2DebugCaptureInterface.onSwapScanBuffers`,
+`GX2GetLastFrame`, or a `GX2CopyColorBufferToScanBuffer` probe) before changing the trigger.
 
 References: [wut GX2 swap/display docs](https://wut.devkitpro.org/group__gx2__swap.html),
 [wut GX2 display docs](https://wut.devkitpro.org/group__gx2__display.html),
