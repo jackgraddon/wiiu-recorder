@@ -17,13 +17,16 @@
 #include <whb/log_module.h>
 #include <whb/log_udp.h>
 
+#include <gx2/surface.h>
+#include <gx2/swap.h>
+
 #include <function_patcher/function_patching.h>
 
 #include "recorder_state.h"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.12-libexport");
+WUPS_PLUGIN_VERSION("v0.0.13-bufmeta");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -103,6 +106,20 @@ static void probe_log(const char *fmt, ...) {
 /* Probe only: count swap calls. Do not copy framebuffers here until the capture path has been measured. */
 static bool s_hook_seen = false;
 
+#define WR_META_LOG_INTERVAL 60u
+
+/* Metadata only: GX2GetLastFrame fills a texture descriptor for the last presented scan buffer. We log its
+ * address/size/format/tile mode and never touch the pixels. */
+static void log_scan_meta(const char *name, GX2ScanTarget target) {
+    GX2Texture tex;
+    memset(&tex, 0, sizeof(tex));
+    GX2GetLastFrame(target, &tex);
+    probe_log("scanbuf %s image=%p size=%u w=%u h=%u pitch=%u fmt=0x%X tile=%d dim=%d use=0x%X", name,
+              tex.surface.image, tex.surface.imageSize, tex.surface.width, tex.surface.height,
+              tex.surface.pitch, (unsigned) tex.surface.format, (int) tex.surface.tileMode,
+              (int) tex.surface.dim, (unsigned) tex.surface.use);
+}
+
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
     if (!s_hook_seen) {
@@ -111,6 +128,10 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
                   (unsigned long long) OSGetTitleID());
     }
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
+    if (s_state.frames_seen % WR_META_LOG_INTERVAL == 1) {
+        log_scan_meta("tv", GX2_SCAN_TARGET_TV);
+        log_scan_meta("drc", GX2_SCAN_TARGET_DRC);
+    }
 }
 
 /* GX2SwapScanBuffers is a system-library export, not a function in the game's RPX. The executable-by-name

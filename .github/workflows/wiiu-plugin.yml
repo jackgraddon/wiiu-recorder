@@ -1,8 +1,7 @@
 name: Wii U plugin
 
 on:
-  push:
-  pull_request:
+  # Manual only: builds are done locally and copied to the SD card.
   workflow_dispatch:
 
 permissions:
