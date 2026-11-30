@@ -4,7 +4,8 @@
 Protocol per TCP connection: b"WRF1", then width, height, pitch, GX2 surface format, payload byte count
 (big-endian u32 each), then the raw linear surface. Only R10G10B10A2_UNORM (format 0x19) is decoded.
 
-    python3 tools/wiiu/frame_receiver.py dist/frames
+    python3 tools/wiiu/frame_receiver.py dist/frames            # listen for frames
+    python3 tools/wiiu/frame_receiver.py frame-1.wrf [...]      # decode files saved to SD (v0.0.22+)
 """
 import socket
 import struct
@@ -54,7 +55,22 @@ def write_png(path, width, height, rgb_rows):
     path.write_bytes(png)
 
 
+def decode_file(path):
+    data = Path(path).read_bytes()
+    magic, w, h, pitch, fmt, size = struct.unpack(">4sIIIII", data[:24])
+    if magic != b"WRF1" or fmt != FMT_R10G10B10A2 or len(data) < 24 + size:
+        print(f"{path}: not a complete WRF1 R10G10B10A2 frame", flush=True)
+        return
+    out = Path(path).with_suffix(".png")
+    write_png(out, w, h, to_rgb8(data[24:24 + size], w, h, pitch))
+    print(f"{path}: {w}x{h} -> {out}", flush=True)
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1].endswith(".wrf"):
+        for path in sys.argv[1:]:
+            decode_file(path)
+        return
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "frames")
     out.mkdir(parents=True, exist_ok=True)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

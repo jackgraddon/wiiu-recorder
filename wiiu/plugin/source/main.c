@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <whb/log.h>
 #include <whb/log_module.h>
@@ -40,7 +41,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.21-nowait");
+WUPS_PLUGIN_VERSION("v0.0.22-sdwrite");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -275,7 +276,7 @@ static bool send_all(int fd, const uint8_t *p, uint32_t len) {
     return true;
 }
 
-static void send_one_frame(uint32_t index) {
+static __attribute__((unused)) void send_one_frame(uint32_t index) {
     uint32_t payload = s_linear.pitch * s_linear.height * 4u;
     uint8_t header[24];
     memcpy(header, "WRF1", 4);
@@ -307,6 +308,50 @@ static void send_one_frame(uint32_t index) {
     close(fd);
 }
 
+/* v0.0.22: network sends stuttered the game (v0.0.21: stutter only while a frame was sending). Test the real
+ * recorder path instead: write the same raw frames to the SD card from the worker thread, and time it. Files use
+ * the frame_receiver.py "WRF1" layout so they can be decoded on a PC. */
+#define WR_SD_DIR "fs:/vol/external01/wiiu-recorder"
+
+static void save_one_frame(uint32_t index) {
+    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
+    uint8_t header[24];
+    memcpy(header, "WRF1", 4);
+    put_be32(header + 4, s_linear.width);
+    put_be32(header + 8, s_linear.height);
+    put_be32(header + 12, s_linear.pitch);
+    put_be32(header + 16, (uint32_t) s_linear.format);
+    put_be32(header + 20, payload);
+
+    char path[96];
+    snprintf(path, sizeof(path), WR_SD_DIR "/frame-%u.wrf", index);
+    OSTime t0 = OSGetTime();
+    int mk    = mkdir(WR_SD_DIR, 0777);
+    int mk_errno = errno;
+    FILE *f   = fopen(path, "wb");
+    if (!f) {
+        probe_log("sd_write frame=%u end=fopen errno=%d mkdir=%d/%d path=%s", index, errno, mk, mk_errno, path);
+        return;
+    }
+    OSTime t1 = OSGetTime();
+    bool ok   = fwrite(header, 1, sizeof(header), f) == sizeof(header);
+    const uint8_t *p = (const uint8_t *) s_linear.image;
+    for (uint32_t off = 0; ok && off < payload; off += WR_SEND_CHUNK) {
+        uint32_t len = payload - off > WR_SEND_CHUNK ? WR_SEND_CHUNK : payload - off;
+        ok           = fwrite(p + off, 1, len, f) == len;
+    }
+    int werr  = errno;
+    OSTime t2 = OSGetTime();
+    ok        = (fclose(f) == 0) && ok;
+    OSTime t3 = OSGetTime();
+    uint32_t total_us = (uint32_t) OSTicksToMicroseconds(t3 - t0);
+    probe_log("sd_write frame=%u end=%s bytes=%u open_ms=%u write_ms=%u close_ms=%u kb_per_s=%u errno=%d", index,
+              ok ? "ok" : "error", payload + 24u, (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u),
+              (unsigned) (OSTicksToMicroseconds(t2 - t1) / 1000u),
+              (unsigned) (OSTicksToMicroseconds(t3 - t2) / 1000u),
+              total_us ? (unsigned) ((uint64_t) (payload + 24u) * 1000u / total_us) : 0u, ok ? 0 : werr);
+}
+
 static int send_thread_main(int argc, void *argv) {
     (void) argc;
     (void) argv;
@@ -315,7 +360,7 @@ static int send_thread_main(int argc, void *argv) {
         if (s_send_busy) {
             analyse_linear(s_job_n, s_job_wait);
             if (s_job_send) {
-                send_one_frame(++done);
+                save_one_frame(++done);
             }
             __atomic_store_n(&s_send_busy, false, __ATOMIC_RELEASE);
         } else {
