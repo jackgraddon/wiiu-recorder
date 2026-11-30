@@ -519,3 +519,10 @@ working (the probe unhooked on foreground release). Argument layout:
 `w0 = pointer to per-channel pointers (stride 0x240 = 144 int32)`, `w1 = 0x00060090` (6 channels × 144 samples),
 `w2 = 0x00010006` (1 device, 6 output channels), `w3/w4` a second 4-channel table. Samples are int32 in 16-bit range
 (peaks ~6000–9000). 144 × 333 ≈ 48 kHz. v0.4.2 records channels 0/1 as 16-bit stereo (AUDI records).
+
+## v0.4.2: first recording with sound (passed, 2026-11-30)
+
+SM3DW loaded `snd_core.rpl` this time (the probe found `sndcore2` before), so resolving either library matters.
+41.2 s recording with HOME pressed at the end: MP4 video 41.20 s, AAC audio 41.17 s, in sync. Audio content is only
+in channels 0/1 (2–5 peak 0). ~2.8 s of audio was dropped right after the session opened (1.2 s ring, SD still slow);
+v0.4.3 uses a 6 s ring in MEM2. FTP downloads ran at only ~0.26 MB/s this time (console wired, on the Wii U Menu).
