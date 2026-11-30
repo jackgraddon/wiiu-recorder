@@ -261,3 +261,11 @@ probe resets all of that on load, install by FTP to the SD card and do a full re
 Frames are sent from a detached worker thread (priority 28, core 2, stack/OSThread from game MEM2). All 3 frames
 arrived (9.2–10.9 s each, so throughput is unchanged at ~3 Mbit/s: the bottleneck is the Wii U network path, not
 the game thread). Game exited cleanly back to the Wii U Menu. GPU-copy wait per sample: 2.2–14.5 ms.
+
+## v0.0.21–v0.0.22 (2026-11-30)
+
+- v0.0.21: no `GX2DrawDone`. Queuing the copy costs the game thread ~0.7 ms; the GPU retires it within 1 frame
+  (`wait_frames=1` on all 32 samples). Stutter remained, but **only while frames were being sent**.
+- v0.0.22: frames written to SD (`fs:/vol/external01/wiiu-recorder/frame-N.wrf`) via newlib `fopen/fwrite` from
+  the worker. All 3 saved and decode correctly (World 1 map). Speed only 1.4–4.2 MB/s, and the game still stuttered
+  during writes. So heavy worker I/O (network or SD) disturbs the game, not the game-thread work.

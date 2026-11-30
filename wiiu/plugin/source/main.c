@@ -7,7 +7,9 @@
 #include <wups.h>
 
 #include <coreinit/cache.h>
+#include <coreinit/core.h>
 #include <coreinit/debug.h>
+#include <coreinit/filesystem.h>
 #include <coreinit/memexpheap.h>
 #include <coreinit/memheap.h>
 #include <coreinit/time.h>
@@ -41,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.22-sdwrite");
+WUPS_PLUGIN_VERSION("v0.0.23-fsthrottle");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -246,7 +248,7 @@ static void analyse_linear(uint32_t n, uint32_t wait_frames) {
 #define WR_FRAME_COUNT    3u
 #define WR_SEND_CHUNK     (64u * 1024u)
 #define WR_THREAD_STACK   (64u * 1024u)
-#define WR_THREAD_PRIO    28 /* lower priority than typical game threads (16) */
+#define WR_THREAD_PRIO    31 /* lowest application priority */
 
 static OSThread *s_send_thread    = NULL;
 static uint8_t *s_send_stack      = NULL;
@@ -308,48 +310,99 @@ static __attribute__((unused)) void send_one_frame(uint32_t index) {
     close(fd);
 }
 
-/* v0.0.22: network sends stuttered the game (v0.0.21: stutter only while a frame was sending). Test the real
- * recorder path instead: write the same raw frames to the SD card from the worker thread, and time it. Files use
- * the frame_receiver.py "WRF1" layout so they can be decoded on a PC. */
-#define WR_SD_DIR "fs:/vol/external01/wiiu-recorder"
+/* v0.0.23: v0.0.22 wrote via newlib fopen/fwrite at 1.4-4.2 MB/s and still stuttered. Write with coreinit FS
+ * directly (big aligned writes, no newlib layer) and try a different pacing for each of the three frames, so the
+ * user's "did frame N stutter?" tells us whether I/O rate is the trigger:
+ *   frame 1: 1 MB writes, no pause (max speed)
+ *   frame 2: 256 KB writes, 8 ms pause after each (~30 MB/s cap, spread out)
+ *   frame 3: 64 KB writes, 8 ms pause after each (~8 MB/s cap)
+ * The worker now runs at the lowest priority on core 0 (it was core 2). */
+#define WR_SD_DIR_FS "/vol/external01/wiiu-recorder"
+
+static FSClient *s_fs_client   = NULL;
+static FSCmdBlock *s_fs_block  = NULL;
+static uint8_t *s_fs_header    = NULL; /* 64-byte aligned copy of the 24-byte header */
+
+static bool ensure_fs(void) {
+    if (s_fs_client) {
+        return true;
+    }
+    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    FSClient *client   = MEMAllocFromExpHeapEx(mem2, sizeof(FSClient), 64);
+    FSCmdBlock *block  = MEMAllocFromExpHeapEx(mem2, sizeof(FSCmdBlock), 64);
+    uint8_t *hdr       = MEMAllocFromExpHeapEx(mem2, 64, 64);
+    if (!client || !block || !hdr) {
+        probe_log("fs alloc failed");
+        return false;
+    }
+    memset(client, 0, sizeof(FSClient));
+    FSStatus st = FSAddClient(client, FS_ERROR_FLAG_ALL);
+    if (st != FS_STATUS_OK) {
+        probe_log("fs add_client status=%d", st);
+        return false;
+    }
+    FSInitCmdBlock(block);
+    FSStatus mk = FSMakeDir(client, block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
+    probe_log("fs ready mkdir=%d core=%u", mk, OSGetCoreId());
+    s_fs_client = client;
+    s_fs_block  = block;
+    s_fs_header = hdr;
+    return true;
+}
 
 static void save_one_frame(uint32_t index) {
-    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
-    uint8_t header[24];
-    memcpy(header, "WRF1", 4);
-    put_be32(header + 4, s_linear.width);
-    put_be32(header + 8, s_linear.height);
-    put_be32(header + 12, s_linear.pitch);
-    put_be32(header + 16, (uint32_t) s_linear.format);
-    put_be32(header + 20, payload);
+    static const uint32_t chunk_for[] = {1024u * 1024u, 256u * 1024u, 64u * 1024u};
+    static const uint32_t pause_for[] = {0u, 8u, 8u};
+    uint32_t profile = (index - 1u) % 3u;
+    uint32_t chunk   = chunk_for[profile];
+    uint32_t pause   = pause_for[profile];
 
-    char path[96];
-    snprintf(path, sizeof(path), WR_SD_DIR "/frame-%u.wrf", index);
-    OSTime t0 = OSGetTime();
-    int mk    = mkdir(WR_SD_DIR, 0777);
-    int mk_errno = errno;
-    FILE *f   = fopen(path, "wb");
-    if (!f) {
-        probe_log("sd_write frame=%u end=fopen errno=%d mkdir=%d/%d path=%s", index, errno, mk, mk_errno, path);
+    if (!ensure_fs()) {
         return;
     }
-    OSTime t1 = OSGetTime();
-    bool ok   = fwrite(header, 1, sizeof(header), f) == sizeof(header);
-    const uint8_t *p = (const uint8_t *) s_linear.image;
-    for (uint32_t off = 0; ok && off < payload; off += WR_SEND_CHUNK) {
-        uint32_t len = payload - off > WR_SEND_CHUNK ? WR_SEND_CHUNK : payload - off;
-        ok           = fwrite(p + off, 1, len, f) == len;
+    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
+    memset(s_fs_header, 0, 64);
+    memcpy(s_fs_header, "WRF1", 4);
+    put_be32(s_fs_header + 4, s_linear.width);
+    put_be32(s_fs_header + 8, s_linear.height);
+    put_be32(s_fs_header + 12, s_linear.pitch);
+    put_be32(s_fs_header + 16, (uint32_t) s_linear.format);
+    put_be32(s_fs_header + 20, payload);
+
+    char path[96];
+    snprintf(path, sizeof(path), WR_SD_DIR_FS "/frame-%u.wrf", index);
+    OSTime t0 = OSGetTime();
+    FSFileHandle fh = 0;
+    FSStatus st     = FSOpenFile(s_fs_client, s_fs_block, path, "w", &fh, FS_ERROR_FLAG_ALL);
+    if (st != FS_STATUS_OK) {
+        probe_log("sd_write frame=%u end=open status=%d", index, st);
+        return;
     }
-    int werr  = errno;
+    OSTime t1     = OSGetTime();
+    int32_t wrote = FSWriteFile(s_fs_client, s_fs_block, s_fs_header, 1, 24, fh, 0, FS_ERROR_FLAG_ALL);
+    bool ok       = wrote == 24;
+    uint32_t sleep_ms = 0;
+    for (uint32_t off = 0; ok && off < payload; off += chunk) {
+        uint32_t len = payload - off > chunk ? chunk : payload - off;
+        wrote = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) s_linear.image + off, 1, len, fh, 0,
+                            FS_ERROR_FLAG_ALL);
+        ok    = wrote == (int32_t) len;
+        if (pause) {
+            OSSleepTicks(OSMillisecondsToTicks(pause));
+            sleep_ms += pause;
+        }
+    }
     OSTime t2 = OSGetTime();
-    ok        = (fclose(f) == 0) && ok;
+    FSStatus cst = FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
     OSTime t3 = OSGetTime();
-    uint32_t total_us = (uint32_t) OSTicksToMicroseconds(t3 - t0);
-    probe_log("sd_write frame=%u end=%s bytes=%u open_ms=%u write_ms=%u close_ms=%u kb_per_s=%u errno=%d", index,
-              ok ? "ok" : "error", payload + 24u, (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u),
-              (unsigned) (OSTicksToMicroseconds(t2 - t1) / 1000u),
-              (unsigned) (OSTicksToMicroseconds(t3 - t2) / 1000u),
-              total_us ? (unsigned) ((uint64_t) (payload + 24u) * 1000u / total_us) : 0u, ok ? 0 : werr);
+    uint32_t write_ms = (uint32_t) (OSTicksToMicroseconds(t2 - t1) / 1000u);
+    uint32_t busy_ms  = write_ms > sleep_ms ? write_ms - sleep_ms : 1u;
+    probe_log("sd_write frame=%u profile=%u chunk=%u pause=%u end=%s last=%d open_ms=%u write_ms=%u "
+              "busy_ms=%u close_ms=%u close=%d kb_per_s=%u busy_kb_per_s=%u",
+              index, profile + 1u, chunk, pause, ok ? "ok" : "error", wrote,
+              (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u), write_ms, busy_ms,
+              (unsigned) (OSTicksToMicroseconds(t3 - t2) / 1000u), cst,
+              write_ms ? (unsigned) (payload / write_ms) : 0u, (unsigned) (payload / busy_ms));
 }
 
 static int send_thread_main(int argc, void *argv) {
@@ -390,7 +443,7 @@ static bool ensure_send_thread(void) {
     s_send_stop = false;
     s_send_busy = false;
     if (!OSCreateThread(thread, send_thread_main, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK,
-                        WR_THREAD_PRIO, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
+                        WR_THREAD_PRIO, OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
         probe_log("send_thread create failed");
         MEMFreeToExpHeap(mem2, thread);
         MEMFreeToExpHeap(mem2, stack);
@@ -401,7 +454,7 @@ static bool ensure_send_thread(void) {
     OSResumeThread(thread);
     s_send_thread = thread;
     s_send_stack  = stack;
-    probe_log("send_thread started prio=%d core=2", WR_THREAD_PRIO);
+    probe_log("send_thread started prio=%d core=0 game_core=%u", WR_THREAD_PRIO, OSGetCoreId());
     return true;
 }
 
@@ -496,6 +549,9 @@ static void reset_title_patch(void) {
     s_send_stop        = false;
     s_frames_requested = 0;
     s_copy_phase       = COPY_IDLE;
+    s_fs_client        = NULL; /* FS client/cmd block lived in the previous process's heap */
+    s_fs_block         = NULL;
+    s_fs_header        = NULL;
 }
 
 static void install_title_patch(void) {
@@ -589,6 +645,10 @@ ON_ACQUIRED_FOREGROUND() {
 ON_APPLICATION_REQUESTS_EXIT() {
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
     s_send_stop = true; /* let the worker leave its loop before the process is torn down */
+    if (s_fs_client && !s_send_busy) {
+        FSDelClient(s_fs_client, FS_ERROR_FLAG_ALL);
+        s_fs_client = NULL;
+    }
 #endif
     wr_state_stop(&s_state);
     log_state("app_requests_exit");
