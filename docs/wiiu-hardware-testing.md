@@ -206,3 +206,12 @@ was stable on every sample:
 Both buffers are linear (not tiled) RGBA8, so readback needs no detiling. Only one address per display was ever
 reported. Next step: a rate-limited readback/hash probe (v0.0.14). Note: the UDP listener must accept every
 sender (not `nc -ul`), because each process re-inits WHB UDP from a new source port.
+
+## v0.0.14-hash (safe, but wrong buffer, 2026-11-30)
+
+Reads were safe and fast (213–348 µs for 8 rows, no skips, no freeze, 1931 frames with HOME Menu round-trip).
+But `GX2GetLastFrame` is **not the live scan buffer**: the TV hash stayed `19EE0D24` and DRC `9364071C` for all
+of gameplay (frames 1–1261), and changed exactly once, to a near-white frame (`centre=F2F2F2FF`), after the
+HOME Menu opened. It looks like the snapshot the system keeps for the HOME Menu / task switcher, not a per-frame
+buffer. Next: get the real per-frame source, e.g. hook `GX2CopyColorBufferToScanBuffer` (source color buffer per
+display) and/or `GX2SetTVBuffer`/`GX2SetDRCBuffer` (actual scan buffer addresses).
