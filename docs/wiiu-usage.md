@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.3.2)
+# Using wiiu-recorder (v0.3.5)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -20,7 +20,10 @@
 
 Set **Replay** to 15 s – 2 min. About 15 s after a game starts, the recorder begins capturing continuously into
 `sd:/wiiu-recorder/.work/` and keeps only the last Replay length (plus up to one 5 s part). Press **MINUS + left
-stick click** to save it as a clip folder ending in `-replay`. Saving is instant: the parts are renamed, not copied.
+stick click** to save it as a clip folder ending in `-replayN`. "Saving clip..." appears immediately and turns into
+"clip saved: last 0:30" when it is done. Every press is its own clip (presses within 1.5 s count as one), and each
+clip ends at the moment you pressed. Saving is instant unless footage overlaps an earlier clip or a running
+recording; that part is copied in the background, so the clip takes a little longer to confirm.
 
 - You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
 - A clip always covers the full Replay length, even if part of it is already in an earlier clip or in a running

@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.4"
+#define WR_VERSION "v0.3.5"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -724,7 +724,7 @@ static uint32_t s_seg_start_us = 0, s_seg_end_us = 0, s_seg_frames = 0;
 static bool s_seg_has_frame = false;
 
 /* writer requests (game thread sets, writer clears) and results */
-static volatile bool s_keep_req = false, s_unkeep_req = false, s_save_req = false;
+static volatile bool s_keep_req = false, s_unkeep_req = false;
 static volatile bool s_keeping = false;         /* writer: segments are being kept for a manual recording */
 static volatile bool s_keep_at_open = false;    /* the session starts with a manual recording */
 static volatile uint32_t s_last_saved_us = 0;   /* length of the last kept clip / recording */
@@ -813,12 +813,28 @@ static void remember_moved(uint32_t start_us, uint32_t end_us, const char *path)
 typedef struct {
     char from[144], to[144];
 } copy_job_t;
-#define WR_MAX_COPIES 32u
+#define WR_MAX_COPIES 64u
 static copy_job_t s_copies[WR_MAX_COPIES];
 static volatile uint32_t s_copy_head = 0, s_copy_tail = 0; /* writer appends at tail, copier takes from head */
 static volatile uint32_t s_copy_bytes = 0;
-static volatile int s_copy_done_event = 0; /* pending "Replay saved" notification waiting for its copies */
-static volatile uint32_t s_copy_done_us = 0, s_copy_done_mb = 0, s_copy_event_tail = 0;
+/* Clip saves (v0.3.5): every save-combo press is a clip (presses within WR_CLIP_DEBOUNCE are one press). The game
+ * thread queues requests with the press time; the writer saves them in order and posts results, which become
+ * "ready" once that clip's background copies are done. No locks or timeouts: a clip that can't be completed says so,
+ * and the next press always works. */
+#define WR_CLIP_Q 8u
+typedef struct {
+    uint32_t press_us; /* session time of the press: the clip ends here */
+    uint32_t note;     /* NotificationModuleHandle, 0 if none */
+} clip_req_t;
+typedef struct {
+    uint32_t note, us, mb, copy_tail;
+    int status; /* 2 saved, 3 saved partly, -1 nothing to save */
+} clip_res_t;
+static clip_req_t s_clip_req[WR_CLIP_Q];
+static clip_res_t s_clip_res[WR_CLIP_Q];
+static volatile uint32_t s_clip_req_head = 0, s_clip_req_tail = 0; /* game thread -> writer */
+static volatile uint32_t s_clip_res_head = 0, s_clip_res_tail = 0; /* writer -> game thread */
+static uint32_t s_clip_counter = 0;
 static OSThread *s_copier = NULL;
 static FSCmdBlock *s_copy_block = NULL;
 static uint8_t *s_copy_buf = NULL;
@@ -827,12 +843,13 @@ static bool copies_pending(void) {
     return s_copy_head != s_copy_tail;
 }
 
-static void queue_copy(const char *from, const char *to) {
-    if (s_copy_tail - s_copy_head >= WR_MAX_COPIES) return; /* full: skip (clip will be shorter) */
+static bool queue_copy(const char *from, const char *to) {
+    if (s_copy_tail - s_copy_head >= WR_MAX_COPIES) return false; /* full: skip (clip will be shorter) */
     copy_job_t *j = &s_copies[s_copy_tail % WR_MAX_COPIES];
     snprintf(j->from, sizeof(j->from), "%s", from);
     snprintf(j->to, sizeof(j->to), "%s", to);
     __atomic_add_fetch(&s_copy_tail, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 static void copy_one(const copy_job_t *j) {
@@ -904,9 +921,11 @@ static uint32_t move_kept_segments(uint32_t *out_mb) {
 
 /* Replay save: every part ending after `from_us`, in time order. Unkept parts in WR_WORK_DIR are moved (free);
  * parts held by a running recording, or already moved into an earlier clip/recording, are copied. */
-static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
-    char dir[112], from[144], to[144];
-    make_clip_dir(dir, sizeof(dir), "-replay");
+static uint32_t save_replay_clip(uint32_t from_us, uint32_t to_us, uint32_t *out_mb, bool *partial) {
+    char dir[112], from[144], to[144], suffix[24];
+    snprintf(suffix, sizeof(suffix), "-replay%u", ++s_clip_counter); /* unique even for two clips in one second */
+    make_clip_dir(dir, sizeof(dir), suffix);
+    *partial = false;
     uint32_t part = 0, first_us = 0, last_us = 0, moved = 0, copied = 0;
     uint64_t bytes = 0, copied_bytes = 0;
     uint32_t cursor = from_us; /* parts are picked in start-time order across both lists */
@@ -914,10 +933,13 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
         int pick_seg = -1, pick_moved = -1;
         uint32_t best = 0xFFFFFFFFu;
         for (uint32_t i = 0; i < s_seg_count; i++) {
-            if (s_segs[i].end_us > cursor && s_segs[i].start_us < best) best = s_segs[i].start_us, pick_seg = (int) i;
+            if (s_segs[i].end_us > cursor && s_segs[i].start_us < to_us && s_segs[i].start_us < best) {
+                best     = s_segs[i].start_us;
+                pick_seg = (int) i;
+            }
         }
         for (uint32_t i = 0; i < s_moved_count; i++) {
-            if (s_moved[i].end_us > cursor && s_moved[i].start_us < best) {
+            if (s_moved[i].end_us > cursor && s_moved[i].start_us < to_us && s_moved[i].start_us < best) {
                 best       = s_moved[i].start_us;
                 pick_moved = (int) i;
                 pick_seg   = -1;
@@ -936,7 +958,7 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
                 if (FSGetStat(s_fs_client, s_fs_block, from, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
                     copied_bytes += fst.size, bytes += fst.size;
                 }
-                queue_copy(from, to);
+                if (!queue_copy(from, to)) *partial = true;
                 copied++;
             } else {
                 FSStat fst;
@@ -956,7 +978,7 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
             if (FSGetStat(s_fs_client, s_fs_block, m.path, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
                 copied_bytes += fst.size, bytes += fst.size;
             }
-            queue_copy(m.path, to);
+            if (!queue_copy(m.path, to)) *partial = true;
             copied++;
         }
         if (part == 1) first_us = st_us;
@@ -1119,12 +1141,6 @@ static int writer_main(int argc, void *argv) {
             if (!seg_open()) s_file_failed = true;
             continue;
         }
-        if (s_copy_done_event && (int32_t) (s_copy_head - s_copy_event_tail) >= 0 && !s_saved_event) {
-            s_last_saved_us   = s_copy_done_us;
-            s_last_saved_mb   = s_copy_done_mb;
-            s_saved_event     = s_copy_done_event;
-            s_copy_done_event = 0;
-        }
         /* Kept parts may be the source of a running copy, so they are only moved once copying has finished. */
         if (s_file_open && s_unkeep_req && !copies_pending()) { /* manual recording stops, Replay continues */
             s_unkeep_req = false;
@@ -1133,28 +1149,22 @@ static int writer_main(int argc, void *argv) {
             if (!seg_open()) s_file_failed = true;
             continue;
         }
-        if (s_file_open && s_save_req) { /* save the Replay window as a clip */
-            s_save_req = false;
+        if (s_file_open && s_clip_req_head != s_clip_req_tail &&
+            s_clip_res_tail - s_clip_res_head < WR_CLIP_Q) { /* save the next queued clip */
+            clip_req_t rq = s_clip_req[s_clip_req_head % WR_CLIP_Q];
+            __atomic_add_fetch(&s_clip_req_head, 1u, __ATOMIC_RELEASE);
             seg_close();
-            uint32_t newest = s_seg_count ? s_segs[s_seg_count - 1].end_us : 0;
-            for (uint32_t i = 0; i < s_moved_count; i++) {
-                if ((int32_t) (s_moved[i].end_us - newest) > 0) newest = s_moved[i].end_us;
-            }
-            uint32_t from   = newest > s_replay_window_us ? newest - s_replay_window_us : 0;
-            uint32_t mb     = 0;
-            uint32_t us     = save_replay_clip(from, &mb);
-            if (!us) {
-                s_saved_event = -1;
-            } else if (copies_pending()) { /* announce once the background copies for this clip are done */
-                s_copy_done_us    = us;
-                s_copy_done_mb    = mb;
-                s_copy_event_tail = s_copy_tail;
-                s_copy_done_event = 2;
-            } else {
-                s_last_saved_us = us;
-                s_last_saved_mb = mb;
-                s_saved_event   = 2;
-            }
+            uint32_t from  = rq.press_us > s_replay_window_us ? rq.press_us - s_replay_window_us : 0;
+            uint32_t mb    = 0;
+            bool partial   = false;
+            uint32_t us    = save_replay_clip(from, rq.press_us + 1000000u, &mb, &partial);
+            clip_res_t *rs = &s_clip_res[s_clip_res_tail % WR_CLIP_Q];
+            rs->note       = rq.note;
+            rs->us         = us;
+            rs->mb         = mb;
+            rs->copy_tail  = s_copy_tail; /* ready once the copier has passed this point */
+            rs->status     = !us ? -1 : (partial ? 3 : 2);
+            __atomic_add_fetch(&s_clip_res_tail, 1u, __ATOMIC_RELEASE);
             if (!seg_open()) s_file_failed = true;
             continue;
         }
@@ -1252,9 +1262,8 @@ static OSTime s_manual_start = 0;
 static bool s_replay_failed = false;   /* don't retry Replay in this process after a failure */
 /* One Replay save at a time (v0.3.3: repeated presses while a slow save was copying queued several clips). The
  * dynamic notification appears immediately and turns into the result when the clip is done. */
-static bool s_saving_clip = false;
-static NotificationModuleHandle s_save_note = 0;
-static OSTime s_save_started = 0;
+static OSTime s_last_save_press = 0;
+#define WR_CLIP_DEBOUNCE_MS 1500u
 
 static bool start_session(bool manual) {
     bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
@@ -1342,32 +1351,51 @@ static bool update_recording_state(OSTime now) {
             wr_log("combo ignored (session %d)", s_sess);
         }
     }
-    if (s_saving_clip && OSTicksToSeconds(now - s_save_started) > 120) { /* never wedge the save combo */
-        wr_log("clip save timed out");
-        if (s_save_note) NotificationModule_FinishDynamicNotification(s_save_note, 0.5f);
-        s_save_note   = 0;
-        s_saving_clip = false;
-    }
     if (s_save_request) {
         s_save_request = false;
-        if (s_saving_clip) {
-            wr_log("save ignored: previous clip still saving");
-            if (!s_save_note) notify("wiiu-recorder: still saving the previous clip...");
+        if (s_last_save_press && OSTicksToMilliseconds(now - s_last_save_press) < WR_CLIP_DEBOUNCE_MS) {
+            wr_log("save press ignored (within %u ms of the previous one)", WR_CLIP_DEBOUNCE_MS);
         } else if (s_sess == SESS_ON && s_replay_window_us) {
-            s_save_req     = true;
-            s_saving_clip  = true;
-            s_save_started = now;
-            rumble(1, false);
-            s_save_note = 0;
-            if (!s_notify_ready ||
-                NotificationModule_AddDynamicNotification("wiiu-recorder: saving Replay...", &s_save_note) !=
-                    NOTIFICATION_MODULE_RESULT_SUCCESS) {
-                s_save_note = 0;
-                notify("wiiu-recorder: saving Replay...");
+            s_last_save_press = now;
+            if (s_clip_req_tail - s_clip_req_head >= WR_CLIP_Q) {
+                notify("wiiu-recorder: too many clips saving at once");
+                rumble(1, true);
+            } else {
+                NotificationModuleHandle note = 0;
+                if (!s_notify_ready ||
+                    NotificationModule_AddDynamicNotification("wiiu-recorder: saving clip...", &note) !=
+                        NOTIFICATION_MODULE_RESULT_SUCCESS) {
+                    note = 0;
+                }
+                clip_req_t *rq = &s_clip_req[s_clip_req_tail % WR_CLIP_Q];
+                rq->press_us   = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
+                rq->note       = note;
+                __atomic_add_fetch(&s_clip_req_tail, 1u, __ATOMIC_RELEASE);
+                wr_log("clip requested at %u ms", rq->press_us / 1000u);
+                rumble(1, false);
             }
         } else {
             notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
         }
+    }
+    /* Finished clips, in order, once their background copies are done. */
+    while (s_clip_res_head != s_clip_res_tail) {
+        clip_res_t *rs = &s_clip_res[s_clip_res_head % WR_CLIP_Q];
+        if ((int32_t) (s_copy_head - rs->copy_tail) < 0) break;
+        char text[96];
+        uint32_t secs = rs->us / 1000000u;
+        if (rs->status == 2) snprintf(text, sizeof(text), "wiiu-recorder: clip saved: last %u:%02u", secs / 60u, secs % 60u);
+        else if (rs->status == 3) snprintf(text, sizeof(text), "wiiu-recorder: clip saved partly: %u:%02u", secs / 60u, secs % 60u);
+        else snprintf(text, sizeof(text), "wiiu-recorder: nothing to save yet");
+        if (rs->note) {
+            NotificationModule_UpdateDynamicNotificationText(rs->note, text);
+            NotificationModule_FinishDynamicNotification(rs->note, 3.0f);
+            wr_log("notify: %s", text);
+        } else {
+            notify("%s", text);
+        }
+        rumble(rs->status > 0 ? 2 : 1, rs->status < 0);
+        __atomic_add_fetch(&s_clip_res_head, 1u, __ATOMIC_RELEASE);
     }
     int ev = s_saved_event;
     if (ev) {
@@ -1375,21 +1403,8 @@ static bool update_recording_state(OSTime now) {
         uint32_t secs = s_last_saved_us / 1000000u;
         if (ev == 1) {
             notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, s_last_saved_mb);
-        } else {
-            char text[96];
-            if (ev == 2) snprintf(text, sizeof(text), "wiiu-recorder: Replay saved: last %u:%02u", secs / 60u, secs % 60u);
-            else snprintf(text, sizeof(text), "wiiu-recorder: nothing to save yet");
-            if (s_save_note) {
-                NotificationModule_UpdateDynamicNotificationText(s_save_note, text);
-                NotificationModule_FinishDynamicNotification(s_save_note, 3.0f);
-                s_save_note = 0;
-                wr_log("notify: %s", text);
-            } else {
-                notify("%s", text);
-            }
-            s_saving_clip = false;
         }
-        rumble(ev > 0 ? 2 : 1, ev < 0);
+        rumble(2, false);
     }
 
     switch (s_sess) {
@@ -1428,11 +1443,14 @@ static bool update_recording_state(OSTime now) {
     case SESS_STOPPING:
         if (!s_file_open && !s_close_req) {
             s_sess = SESS_OFF;
-            if (s_save_note) { /* the game is closing before the clip finished */
-                NotificationModule_FinishDynamicNotification(s_save_note, 0.5f);
-                s_save_note = 0;
+            /* the game is closing: close any clip notifications that never finished */
+            for (uint32_t i = s_clip_req_head; i != s_clip_req_tail; i++) {
+                if (s_clip_req[i % WR_CLIP_Q].note) NotificationModule_FinishDynamicNotification(s_clip_req[i % WR_CLIP_Q].note, 0.5f);
             }
-            s_saving_clip = false;
+            for (uint32_t i = s_clip_res_head; i != s_clip_res_tail; i++) {
+                if (s_clip_res[i % WR_CLIP_Q].note) NotificationModule_FinishDynamicNotification(s_clip_res[i % WR_CLIP_Q].note, 0.5f);
+            }
+            s_clip_req_head = s_clip_req_tail = s_clip_res_head = s_clip_res_tail = 0;
         }
         return false;
     case SESS_ON:
@@ -1561,18 +1579,18 @@ static void reset_for_new_process(void) {
     s_warmed_up = false;
     s_encoder[0] = s_encoder[1] = s_writer = s_copier = NULL;
     s_copy_head = s_copy_tail = 0;
-    s_copy_done_event = 0;
+    s_clip_req_head = s_clip_req_tail = s_clip_res_head = s_clip_res_tail = 0;
+    s_last_save_press = 0;
     s_copy_block = NULL;
     s_copy_buf = NULL;
     s_sess = SESS_OFF;
     s_manual = s_replay_failed = false;
-    s_keep_req = s_unkeep_req = s_save_req = s_keeping = false;
+    s_keep_req = s_unkeep_req = s_keeping = false;
     s_seg_open = false;
     s_seg_count = 0;
     s_saved_event = 0;
     s_save_request = false;
-    s_saving_clip = false;
-    s_save_note = 0;
+
     s_fs_client = NULL;
     s_fs_block = NULL;
     s_fs_small = NULL;
