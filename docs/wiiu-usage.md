@@ -1,7 +1,7 @@
-# Using wiiu-recorder (v0.5.1)
+# Using wiiu-recorder (v0.5.3)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
-2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
+2. In any game, press **R + right stick click** to start recording. An on-screen notification confirms each
    start, stop (with length and size) and error, and the GamePad buzzes too (once on start, twice on stop, long on
    an error). The first recording after launching a game shows "preparing SD card..." for a few seconds; presses
    during that time are ignored.
@@ -19,8 +19,7 @@
 ## Replay
 
 Set **Replay** to 15 s – 2 min. About 15 s after a game starts, the recorder begins capturing continuously into
-`sd:/wiiu-recorder/.work/` and keeps only the last Replay length (plus up to one 5 s part). Press **MINUS + left
-stick click** to save it as a clip folder ending in `-replayN`. "Saving clip..." appears immediately and turns into
+`sd:/wiiu-recorder/.work/` and keeps only the last Replay length (plus up to one 5 s part). Press **L + right stick click** to save it as a clip folder ending in `-replayN`. "Saving clip..." appears immediately and turns into
 "clip saved: last 0:30" when it is done. Every press is its own clip (presses within 1.5 s count as one), and each
 clip ends at the moment you pressed. Saving is instant unless footage overlaps an earlier clip or a running
 recording; that part is copied in the background, so the clip takes a little longer to confirm.
@@ -41,13 +40,18 @@ recording; that part is copied in the background, so the clip takes a little lon
    A recording of both screens produces `...-tv.mp4` and `...-gamepad.mp4`. Add `--buttons` to draw the
    recorded GamePad buttons and sticks in the corner of the TV video.
 
+The GamePad and Pro Controller use the combos above; Wii Remotes (which have no stick to click) have their own
+hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble feedback.
+
 ## Settings (WUPS menu: L + DPAD-DOWN + MINUS → wiiu-recorder)
 
 | Setting | Options | Default |
 |---|---|---|
 | Recorder enabled | on / off | on |
 | Replay: keep the last | Off / 15 s / 30 s / 1 min / 2 min | Off |
-| Save Replay clip | any button combo | MINUS + left stick click |
+| Save Replay clip | any button combo | L + right stick click |
+| Wii Remote: start / stop recording | any combo, held 1 s | hold 1 + 2 + D-pad Down |
+| Wii Remote: save Replay clip | any combo, held 1 s | hold 1 + 2 |
 | Clips after a clip | Full length (may overlap) / Start after previous clip | Full length |
 | Save combo while recording | Save a clip / Add a marker / Clip + marker | Clip + marker |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
@@ -55,7 +59,7 @@ recording; that part is copied in the background, so the clip takes a little lon
 | Keep recording in the HOME Menu (experimental) | on / off: the HOME Menu is recorded into the same recording instead of a frozen gap | off |
 | Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |
 | Prepare SD card when a game starts | on / off: does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | off |
-| Start / stop recording | any button combo | MINUS + right stick click |
+| Start / stop recording | any button combo | R + right stick click |
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
 | Stop recording after | 5 / 10 / 15 min | 10 min |

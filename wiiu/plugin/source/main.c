@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sndcore2/core.h>
 #include <sndcore2/device.h>
+#include <padscore/wpad.h>
 #include <vpad/input.h>
 #include <whb/log.h>
 #include <whb/log_module.h>
@@ -47,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.2"
+#define WR_VERSION "v0.5.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -94,8 +95,13 @@ static void wr_log(const char *fmt, ...) {
 /* ============================================================================================================
  * Settings (WUPS storage + config menu)
  * ========================================================================================================== */
-#define DEFAULT_COMBO (WUPS_BUTTON_COMBO_BUTTON_MINUS | WUPS_BUTTON_COMBO_BUTTON_STICK_R)
-#define DEFAULT_SAVE_COMBO (WUPS_BUTTON_COMBO_BUTTON_MINUS | WUPS_BUTTON_COMBO_BUTTON_STICK_L)
+/* v0.5.3 defaults: MINUS opens a menu in many games, so the GamePad / Pro Controller combos use R or L + right stick
+ * click; Wii Remotes have no stick to click and get hold-to-trigger combos with 1 + 2. */
+#define DEFAULT_COMBO      (WUPS_BUTTON_COMBO_BUTTON_R | WUPS_BUTTON_COMBO_BUTTON_STICK_R)
+#define DEFAULT_SAVE_COMBO (WUPS_BUTTON_COMBO_BUTTON_L | WUPS_BUTTON_COMBO_BUTTON_STICK_R)
+#define DEFAULT_WM_COMBO      (WUPS_BUTTON_COMBO_BUTTON_1 | WUPS_BUTTON_COMBO_BUTTON_2 | WUPS_BUTTON_COMBO_BUTTON_DOWN)
+#define DEFAULT_WM_SAVE_COMBO (WUPS_BUTTON_COMBO_BUTTON_1 | WUPS_BUTTON_COMBO_BUTTON_2)
+#define WM_HOLD_MS            1000u
 
 static bool s_cfg_enabled      = true;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
@@ -103,6 +109,7 @@ static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 afte
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
+static uint32_t s_cfg_wm_combo = DEFAULT_WM_COMBO, s_cfg_wm_save_combo = DEFAULT_WM_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
 static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
 static bool s_cfg_home = false;      /* keep recording through the HOME Menu (experimental) */
@@ -114,6 +121,8 @@ static bool s_cfg_buttons    = true;  /* store GamePad buttons/sticks with each 
 static uint32_t s_cfg_gp_div   = 2;   /* GamePad frame rate = TV frame rate / this; half is the default (v0.1.6) */
 
 static WUPSButtonCombo_ComboHandle s_combo_handle = {0}, s_save_combo_handle = {0};
+static WUPSButtonCombo_ComboHandle s_wm_combo_handle = {0}, s_wm_save_combo_handle = {0};
+static volatile int s_fb_wpad = -1; /* Wii Remote channel that pressed the last combo, or -1 for the GamePad */
 static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
@@ -185,6 +194,8 @@ static void on_bench_changed(ConfigItemBoolean *item, bool value) {
 
 static void on_combo_changed(ConfigItemButtonCombo *item, uint32_t combo) {
     if (strcmp(item->identifier, "save_combo") == 0) s_cfg_save_combo = combo;
+    else if (strcmp(item->identifier, "wm_combo") == 0) s_cfg_wm_combo = combo;
+    else if (strcmp(item->identifier, "wm_save_combo") == 0) s_cfg_wm_save_combo = combo;
     else s_cfg_combo = combo;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &combo, sizeof(combo));
 }
@@ -199,6 +210,12 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemButtonCombo_AddToCategory(root, "save_combo", "Save Replay clip", DEFAULT_SAVE_COMBO,
                                                 s_save_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_combo", "Wii Remote: start / stop recording (hold 1 s)",
+                                                DEFAULT_WM_COMBO, s_wm_combo_handle,
+                                                on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_save_combo", "Wii Remote: save Replay clip (hold 1 s)",
+                                                DEFAULT_WM_SAVE_COMBO, s_wm_save_combo_handle,
+                                                on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "clip_fresh", "Clips after a clip", 0,
                                                    index_of(s_fresh_values, 2, s_cfg_clip_fresh), s_fresh_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -251,10 +268,18 @@ static void config_closed(void) {
         WUPSStorageAPI_StoreItem(NULL, "clip_fresh", WUPS_STORAGE_ITEM_U32, &s_cfg_clip_fresh, sizeof(s_cfg_clip_fresh));
         WUPSStorageAPI_StoreItem(NULL, "rec_save", WUPS_STORAGE_ITEM_U32, &s_cfg_rec_save, sizeof(s_cfg_rec_save));
         s_cfg_save_combo  = DEFAULT_SAVE_COMBO;
+        s_cfg_wm_combo      = DEFAULT_WM_COMBO;
+        s_cfg_wm_save_combo = DEFAULT_WM_SAVE_COMBO;
+        WUPSStorageAPI_StoreItem(NULL, "wm_combo", WUPS_STORAGE_ITEM_U32, &s_cfg_wm_combo, sizeof(s_cfg_wm_combo));
+        WUPSStorageAPI_StoreItem(NULL, "wm_save_combo", WUPS_STORAGE_ITEM_U32, &s_cfg_wm_save_combo,
+                                 sizeof(s_cfg_wm_save_combo));
         WUPSStorageAPI_StoreItem(NULL, "replay", WUPS_STORAGE_ITEM_U32, &s_cfg_replay_s, sizeof(s_cfg_replay_s));
         WUPSStorageAPI_StoreItem(NULL, "save_combo", WUPS_STORAGE_ITEM_U32, &s_cfg_save_combo, sizeof(s_cfg_save_combo));
         WUPSButtonCombo_ComboStatus save_status;
         WUPSButtonComboAPI_UpdateButtonCombo(s_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_save_combo,
+                                             &save_status);
+        WUPSButtonComboAPI_UpdateButtonCombo(s_wm_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_wm_combo, &save_status);
+        WUPSButtonComboAPI_UpdateButtonCombo(s_wm_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo,
                                              &save_status);
         s_cfg_buttons     = true;
         s_cfg_home        = false;
@@ -276,15 +301,22 @@ static void config_closed(void) {
     WUPSStorageAPI_SaveStorage(false);
 }
 
+static void note_controller(WUPSButtonCombo_ControllerTypes by) {
+    s_fb_wpad = -1;
+    for (int c = 0; c < 7; c++) {
+        if (by & (WUPS_BUTTON_COMBO_CONTROLLER_WPAD_0 << c)) s_fb_wpad = c;
+    }
+}
+
 static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_ComboHandle handle, void *ctx) {
-    (void) by;
+    note_controller(by);
     (void) handle;
     (void) ctx;
     s_toggle_request = true; /* acted on by the game thread in the GX2 hook */
 }
 
 static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_ComboHandle handle, void *ctx) {
-    (void) by;
+    note_controller(by);
     (void) handle;
     (void) ctx;
     s_save_request = true;
@@ -417,7 +449,39 @@ static uint8_t *s_fs_small = NULL;
 
 /* VPADControlMotor plays up to 120 bits; each set bit is one short motor tick. v0.1.0's pattern was too faint, so
  * use long solid runs with a clear gap between pulses. */
+/* Wii Remote rumble is on/off only: a small schedule of pulses, advanced from the game thread (wiimote_rumble_tick). */
+static OSTime s_wm_pulse[4];
+static int s_wm_pulses = 0, s_wm_chan = -1;
+
+static void wiimote_rumble_tick(OSTime now) {
+    if (s_wm_chan < 0 || s_wm_pulses == 0) return;
+    bool on = false, pending = false;
+    for (int i = 0; i < s_wm_pulses; i += 2) {
+        if (now >= s_wm_pulse[i] && now < s_wm_pulse[i + 1]) on = true;
+        if (now < s_wm_pulse[i + 1]) pending = true;
+    }
+    WPADControlMotor((WPADChan) s_wm_chan, on);
+    if (!pending) {
+        WPADControlMotor((WPADChan) s_wm_chan, FALSE);
+        s_wm_pulses = 0;
+    }
+}
+
+/* Feedback goes to the controller that pressed the combo: a Wii Remote, or the GamePad. VPADControlMotor plays up to
+ * 120 bits; each set bit is one short motor tick (v0.1.0's pattern was too faint, so long solid runs are used). */
 static void rumble(int pulses, bool long_pulse) {
+    if (s_fb_wpad >= 0) {
+        OSTime t        = OSGetTime();
+        OSTime on_len   = OSMillisecondsToTicks(long_pulse ? 600 : 150), gap = OSMillisecondsToTicks(150);
+        s_wm_chan       = s_fb_wpad;
+        s_wm_pulses     = 0;
+        for (int p = 0; p < pulses && p < 2; p++) {
+            s_wm_pulse[s_wm_pulses++] = t;
+            s_wm_pulse[s_wm_pulses++] = t + on_len;
+            t += on_len + gap;
+        }
+        return;
+    }
     static uint8_t pattern[15];
     uint32_t len = 0;
     uint32_t on  = long_pulse ? 14u : 5u; /* bytes of 0xFF per pulse */
@@ -1467,6 +1531,7 @@ static void manual_stop(const char *why) {
 /* Start/stop requests and session state; runs once per frame (on the first screen copied). Returns true while
  * frames should be captured. */
 static bool update_recording_state(OSTime now) {
+    wiimote_rumble_tick(now);
     if (s_toggle_request) {
         s_toggle_request = false;
         if (!s_cfg_enabled) {
@@ -2071,6 +2136,8 @@ INITIALIZE_PLUGIN() {
     storage_get_bool("home", &s_cfg_home);
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);
+    storage_get_u32("wm_combo", &s_cfg_wm_combo);
+    storage_get_u32("wm_save_combo", &s_cfg_wm_save_combo);
     storage_get_u32("clip_fresh", &s_cfg_clip_fresh);
     storage_get_u32("rec_save", &s_cfg_rec_save);
     WUPSStorageAPI_SaveStorage(false);
@@ -2084,13 +2151,23 @@ INITIALIZE_PLUGIN() {
     WUPSButtonCombo_Error be2 = WUPSButtonComboAPI_AddButtonComboPressDown(
         "wiiu-recorder: save replay", (WUPSButtonCombo_Buttons) s_cfg_save_combo, on_save_combo, NULL,
         &s_save_combo_handle, &status2);
-    wr_log("%s loaded config=%d combo=%d/%d status=%d/%d replay_s=%u", WR_VERSION, cs, be, be2, status, status2,
-           s_cfg_replay_s);
+    WUPSButtonCombo_ComboStatus st3 = WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS, st4 = st3;
+    WUPSButtonCombo_Error be3 = WUPSButtonComboAPI_AddButtonComboHoldEx(
+        "wiiu-recorder: record (Wii Remote)", WUPS_BUTTON_COMBO_CONTROLLER_WPAD, (WUPSButtonCombo_Buttons) s_cfg_wm_combo,
+        WM_HOLD_MS, on_record_combo, NULL, false, &s_wm_combo_handle, &st3);
+    WUPSButtonCombo_Error be4 = WUPSButtonComboAPI_AddButtonComboHoldEx(
+        "wiiu-recorder: save clip (Wii Remote)", WUPS_BUTTON_COMBO_CONTROLLER_WPAD,
+        (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo, WM_HOLD_MS, on_save_combo, NULL, false, &s_wm_save_combo_handle,
+        &st4);
+    wr_log("%s loaded config=%d combos=%d/%d/%d/%d status=%d/%d/%d/%d replay_s=%u", WR_VERSION, cs, be, be2, be3, be4,
+           status, status2, st3, st4, s_cfg_replay_s);
 }
 
 DEINITIALIZE_PLUGIN() {
     WUPSButtonComboAPI_RemoveButtonCombo(s_combo_handle);
     WUPSButtonComboAPI_RemoveButtonCombo(s_save_combo_handle);
+    WUPSButtonComboAPI_RemoveButtonCombo(s_wm_combo_handle);
+    WUPSButtonComboAPI_RemoveButtonCombo(s_wm_save_combo_handle);
 }
 
 ON_APPLICATION_START() {
