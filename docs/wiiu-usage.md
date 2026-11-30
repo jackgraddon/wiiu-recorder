@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.3.5)
+# Using wiiu-recorder (v0.3.6)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -26,6 +26,11 @@ clip ends at the moment you pressed. Saving is instant unless footage overlaps a
 recording; that part is copied in the background, so the clip takes a little longer to confirm.
 
 - You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
+- **Save combo during a recording** (setting): *Save a clip*, *Add a marker*, or *Clip + marker* (default). With
+  Replay off, the save combo always adds a marker during a recording. Markers cost nothing on the console; convert
+  with `--markers` (or `--markers=20` for 20 s) to also cut a clip ending 2 s after each marker.
+- **Clips after a clip** (setting): *Full length* lets a clip overlap the previous one (the overlap is copied);
+  *Start after previous clip* begins each clip where the last one ended, so nothing is ever copied.
 - A clip always covers the full Replay length, even if part of it is already in an earlier clip or in a running
   recording: those parts are copied (only then does saving cause extra SD writes, up to ~150 MB for 30 s of both
   screens), everything else is moved instantly.
@@ -43,6 +48,8 @@ recording; that part is copied in the background, so the clip takes a little lon
 | Recorder enabled | on / off | on |
 | Replay: keep the last | Off / 15 s / 30 s / 1 min / 2 min | Off |
 | Save Replay clip | any button combo | MINUS + left stick click |
+| Clips after a clip | Full length (may overlap) / Start after previous clip | Full length |
+| Save combo while recording | Save a clip / Add a marker / Clip + marker | Clip + marker |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
 | GamePad frame rate | Same as TV / Half | Half |
 | Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |

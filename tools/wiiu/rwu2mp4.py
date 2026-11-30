@@ -5,6 +5,8 @@
     python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX/ [--buttons]   # v0.3.0+ recording / Replay folder
 
 --buttons draws the recorded GamePad buttons and sticks onto the TV video (recordings from v0.2.0 on).
+--markers[=SECONDS] also cuts a clip around each marker added while recording (v0.3.6+): the SECONDS before the
+marker (default 30) plus 2 s after, as <name>-tv-mark1.mp4, ... Marker times are always printed.
 
 Builds tools/wiiu/rwu2raw.c (with the upstream codec) into dist/rwu2raw on first use, decodes the recording to
 raw RGB565 frames, and pipes them to ffmpeg (H.264, CRF 18). See rwu2raw.c for the .rwu layout.
@@ -51,19 +53,31 @@ def streams(src):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--buttons"]
+    args = [a for a in sys.argv[1:] if a != "--buttons" and not a.startswith("--markers")]
     buttons = "--buttons" in sys.argv
+    cut = next((a for a in sys.argv if a.startswith("--markers")), None)
+    cut_s = float(cut.split("=", 1)[1]) if cut and "=" in cut else (30.0 if cut else 0.0)
     src = Path(args[0])
     ensure_tool()
     rc = 0
     stem = src.name if src.is_dir() else src.stem
     for stream, suffix in streams(src):
         out = Path(args[1]) if len(args) > 1 and suffix == "" else src.parent / (stem + suffix + ".mp4")
-        rc = convert(src, stream, out, buttons and stream == 0) or rc
+        marks = []
+        rc = convert(src, stream, out, buttons and stream == 0, marks) or rc
+        if marks and stream == 0 or (marks and suffix == "-gamepad"):
+            print(f"  markers at: {', '.join(f'{m:.1f} s' for m in marks)}")
+        for i, t in enumerate(marks if cut_s else [], 1):
+            clip = out.with_name(f"{out.stem}-mark{i}.mp4")
+            start = max(0.0, t - cut_s)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.2f}", "-i", str(out),
+                            "-t", f"{t + 2 - start:.2f}", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                            str(clip)], check=True)
+            print(f"  wrote {clip}")
     return rc
 
 
-def convert(src, stream, out, buttons=False):
+def convert(src, stream, out, buttons=False, marks=None):
     cmd = [str(TOOL), "-s", str(stream)] + (["-b"] if buttons else []) + [str(p) for p in parts(src)]
     dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
@@ -72,7 +86,10 @@ def convert(src, stream, out, buttons=False):
          "-r", fps, "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", str(out)],
         stdin=dec.stdout)
     dec.stdout.close()
-    summary = dec.stderr.read().decode().strip()
+    lines = dec.stderr.read().decode().strip().splitlines()
+    if marks is not None:
+        marks.extend(float(l.split()[1]) for l in lines if l.startswith("MARK "))
+    summary = "; ".join(l for l in lines if not l.startswith("MARK "))
     dec.wait()
     ff.wait()
     print(f"{src.name}: {w}x{h} @ {fps} fps; {summary}; wrote {out}")

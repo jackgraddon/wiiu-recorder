@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.5"
+#define WR_VERSION "v0.3.6"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -101,6 +101,8 @@ static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
+static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
+static uint32_t s_cfg_rec_save = 2;   /* save combo during a recording: 0 clip, 1 marker, 2 clip + marker */
 static volatile uint32_t s_replay_window_us = 0; /* active Replay window for the writer; 0 = keep no history */
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
 static bool s_cfg_prewarm    = false; /* warm the SD up ~15 s after a game starts */
@@ -115,6 +117,8 @@ static ConfigItemMultipleValuesPair s_quality_values[] = {{0, "Lossless"}, {1, "
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
 static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (saves SD bandwidth)"}};
 static ConfigItemMultipleValuesPair s_replay_values[] = {{0, "Off"}, {15, "15 s"}, {30, "30 s"}, {60, "1 min"}, {120, "2 min"}};
+static ConfigItemMultipleValuesPair s_fresh_values[] = {{0, "Full length (may overlap)"}, {1, "Start after previous clip"}};
+static ConfigItemMultipleValuesPair s_recsave_values[] = {{0, "Save a clip"}, {1, "Add a marker"}, {2, "Clip + marker"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -156,6 +160,8 @@ static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     else if (strcmp(item->identifier, "screens") == 0) s_cfg_screens = value;
     else if (strcmp(item->identifier, "gamepad_rate") == 0) s_cfg_gp_div = value;
     else if (strcmp(item->identifier, "replay") == 0) s_cfg_replay_s = value;
+    else if (strcmp(item->identifier, "clip_fresh") == 0) s_cfg_clip_fresh = value;
+    else if (strcmp(item->identifier, "rec_save") == 0) s_cfg_rec_save = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &value, sizeof(value));
 }
 
@@ -188,6 +194,12 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemButtonCombo_AddToCategory(root, "save_combo", "Save Replay clip", DEFAULT_SAVE_COMBO,
                                                 s_save_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "clip_fresh", "Clips after a clip", 0,
+                                                   index_of(s_fresh_values, 2, s_cfg_clip_fresh), s_fresh_values, 2,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "rec_save", "Save combo while recording", 2,
+                                                   index_of(s_recsave_values, 3, s_cfg_rec_save), s_recsave_values, 3,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
                                                    index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -227,6 +239,10 @@ static void config_closed(void) {
         s_cfg_gp_div      = 2;
         s_cfg_prewarm     = false;
         s_cfg_replay_s    = 0;
+        s_cfg_clip_fresh  = 0;
+        s_cfg_rec_save    = 2;
+        WUPSStorageAPI_StoreItem(NULL, "clip_fresh", WUPS_STORAGE_ITEM_U32, &s_cfg_clip_fresh, sizeof(s_cfg_clip_fresh));
+        WUPSStorageAPI_StoreItem(NULL, "rec_save", WUPS_STORAGE_ITEM_U32, &s_cfg_rec_save, sizeof(s_cfg_rec_save));
         s_cfg_save_combo  = DEFAULT_SAVE_COMBO;
         WUPSStorageAPI_StoreItem(NULL, "replay", WUPS_STORAGE_ITEM_U32, &s_cfg_replay_s, sizeof(s_cfg_replay_s));
         WUPSStorageAPI_StoreItem(NULL, "save_combo", WUPS_STORAGE_ITEM_U32, &s_cfg_save_combo, sizeof(s_cfg_save_combo));
@@ -835,6 +851,11 @@ static clip_res_t s_clip_res[WR_CLIP_Q];
 static volatile uint32_t s_clip_req_head = 0, s_clip_req_tail = 0; /* game thread -> writer */
 static volatile uint32_t s_clip_res_head = 0, s_clip_res_tail = 0; /* writer -> game thread */
 static uint32_t s_clip_counter = 0;
+static uint32_t s_last_clip_us = 0; /* writer: press time of the previous clip ("start after previous clip") */
+/* Markers (v0.3.6): the save combo during a recording can add a MARK record (time of the press) to the recording;
+ * the converter lists them and can cut clips around them later, with no extra SD writes on the console. */
+static volatile uint32_t s_mark_q[8];
+static volatile uint32_t s_mark_head = 0, s_mark_tail = 0;
 static OSThread *s_copier = NULL;
 static FSCmdBlock *s_copy_block = NULL;
 static uint8_t *s_copy_buf = NULL;
@@ -939,7 +960,8 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t to_us, uint32_t *out
             }
         }
         for (uint32_t i = 0; i < s_moved_count; i++) {
-            if (s_moved[i].end_us > cursor && s_moved[i].start_us < to_us && s_moved[i].start_us < best) {
+            if (s_moved[i].end_us > cursor && s_moved[i].start_us < to_us && s_moved[i].start_us < best &&
+                !(s_cfg_clip_fresh && s_moved[i].start_us < from_us)) {
                 best       = s_moved[i].start_us;
                 pick_moved = (int) i;
                 pick_seg   = -1;
@@ -1048,8 +1070,9 @@ static void session_open(void) {
     }
     s_fs_bytes = s_fs_us = 0;
     clean_work_dir();
-    s_seg_count   = 0;
-    s_moved_count = 0;
+    s_seg_count    = 0;
+    s_moved_count  = 0;
+    s_last_clip_us = 0;
     s_keeping   = s_keep_at_open;
     if (!seg_open()) {
         s_file_failed = true;
@@ -1126,6 +1149,15 @@ static int writer_main(int argc, void *argv) {
             if (fs_ready()) sd_warmup();
             continue;
         }
+        if (s_file_open && s_seg_open && s_mark_head != s_mark_tail) {
+            uint8_t *m = s_fs_small;
+            memset(m, 0, 64);
+            memcpy(m, "MARK", 4);
+            put_be32(m + 4, s_mark_q[s_mark_head % 8u]); /* time of the press, like frame times */
+            stage_write(m, 16, false);
+            __atomic_add_fetch(&s_mark_head, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
             write_slot(slot);
@@ -1155,6 +1187,8 @@ static int writer_main(int argc, void *argv) {
             __atomic_add_fetch(&s_clip_req_head, 1u, __ATOMIC_RELEASE);
             seg_close();
             uint32_t from  = rq.press_us > s_replay_window_us ? rq.press_us - s_replay_window_us : 0;
+            if (s_cfg_clip_fresh && s_last_clip_us > from) from = s_last_clip_us; /* no overlap: no copies */
+            s_last_clip_us = rq.press_us;
             uint32_t mb    = 0;
             bool partial   = false;
             uint32_t us    = save_replay_clip(from, rq.press_us + 1000000u, &mb, &partial);
@@ -1353,14 +1387,27 @@ static bool update_recording_state(OSTime now) {
     }
     if (s_save_request) {
         s_save_request = false;
+        bool recording = s_sess == SESS_ON && s_manual;
+        bool want_mark = recording && (s_cfg_rec_save != 0u || !s_replay_window_us); /* always a marker w/o Replay */
+        bool want_clip = s_sess == SESS_ON && s_replay_window_us && (!recording || s_cfg_rec_save != 1u);
         if (s_last_save_press && OSTicksToMilliseconds(now - s_last_save_press) < WR_CLIP_DEBOUNCE_MS) {
             wr_log("save press ignored (within %u ms of the previous one)", WR_CLIP_DEBOUNCE_MS);
-        } else if (s_sess == SESS_ON && s_replay_window_us) {
+        } else if (!want_mark && !want_clip) {
+            notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
+        } else {
             s_last_save_press = now;
-            if (s_clip_req_tail - s_clip_req_head >= WR_CLIP_Q) {
+            rumble(1, false);
+            if (want_mark) {
+                if (s_mark_tail - s_mark_head < 8u) {
+                    s_mark_q[s_mark_tail % 8u] = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
+                    __atomic_add_fetch(&s_mark_tail, 1u, __ATOMIC_RELEASE);
+                }
+                uint32_t secs = (uint32_t) OSTicksToSeconds(now - s_manual_start);
+                notify("wiiu-recorder: marker added at %u:%02u", secs / 60u, secs % 60u);
+            }
+            if (want_clip && s_clip_req_tail - s_clip_req_head >= WR_CLIP_Q) {
                 notify("wiiu-recorder: too many clips saving at once");
-                rumble(1, true);
-            } else {
+            } else if (want_clip) {
                 NotificationModuleHandle note = 0;
                 if (!s_notify_ready ||
                     NotificationModule_AddDynamicNotification("wiiu-recorder: saving clip...", &note) !=
@@ -1372,10 +1419,7 @@ static bool update_recording_state(OSTime now) {
                 rq->note       = note;
                 __atomic_add_fetch(&s_clip_req_tail, 1u, __ATOMIC_RELEASE);
                 wr_log("clip requested at %u ms", rq->press_us / 1000u);
-                rumble(1, false);
             }
-        } else {
-            notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
         }
     }
     /* Finished clips, in order, once their background copies are done. */
@@ -1620,6 +1664,8 @@ INITIALIZE_PLUGIN() {
     storage_get_bool("buttons", &s_cfg_buttons);
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);
+    storage_get_u32("clip_fresh", &s_cfg_clip_fresh);
+    storage_get_u32("rec_save", &s_cfg_rec_save);
     WUPSStorageAPI_SaveStorage(false);
 
     WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};

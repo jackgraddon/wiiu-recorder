@@ -485,3 +485,8 @@ Recording during Replay (0:38, 9 parts), then a Replay save that needed 7 of tho
 ran in the background for ~30 s while Replay kept writing normally (`written` kept rising, ring ≤ 2, 3 ring drops in
 that window). "Replay saved: last 0:33" appeared when the copies finished. v0.3.4 adds an immediate "saving Replay..."
 notification (updated in place with the result), a buzz on press, and ignores extra presses until the clip is done.
+
+## v0.3.5: two clips ~15 s apart (passed, 2026-11-30)
+
+Clip 1 at 41.9 s: 7 parts moved, "clip saved: last 0:31". Clip 2 at 57.8 s: saved in full (user-confirmed; its log
+lines were lost over UDP), overlapping footage copied in the background.

@@ -16,6 +16,9 @@
  *   dist/rwu2raw -b rec.rwu | ...                     # TV with a GamePad button overlay (flags bit 24)
  *   dist/rwu2raw -s 0 dir/part-0001.rwu dir/part-0002.rwu ...   # a v0.3.0+ recording folder, parts in order
  *
+ * MARK records (v0.3.6+, 16 bytes: "MARK", time in microseconds, 0, 0) are markers added while recording; they are
+ * printed to stderr as "MARK <seconds into the video>" before the summary.
+ *
  * Flags bit 24 (v0.2.0+): record bytes +20..+23 hold the VPAD button mask, +24..+27 the sticks (LX LY RX RY, int8).
  */
 #include <stdint.h>
@@ -131,6 +134,7 @@ int main(int argc, char **argv) {
     int have = 0, has_end = 0;
     uint32_t first = 0, decoded = 0, slots = 0, codecs[3] = {0};
     uint32_t v1_interval = 1;
+    uint32_t marks[256], mark_count = 0;
 
     for (int fi = first_file; fi < argc; fi++) {
         long len;
@@ -161,7 +165,13 @@ int main(int argc, char **argv) {
             out   = calloc(n, 2);
         }
         long pos = 32;
-        while (pos + 32 <= len && memcmp(d + pos, "FRAM", 4) == 0) {
+        for (;;) {
+            if (pos + 16 <= len && memcmp(d + pos, "MARK", 4) == 0) {
+                if (mark_count < 256) marks[mark_count++] = be32(d + pos + 4);
+                pos += 16;
+                continue;
+            }
+            if (!(pos + 32 <= len && memcmp(d + pos, "FRAM", 4) == 0)) break;
             uint32_t src_n = be32(d + pos + 8), flags = be32(d + pos + 12), size = be32(d + pos + 16);
             if (pos + 32 + (long) size > len) {
                 fprintf(stderr, "%s: truncated frame at offset %ld\n", argv[fi], pos);
@@ -211,6 +221,9 @@ int main(int argc, char **argv) {
         }
         has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
         free(d);
+    }
+    for (uint32_t i = 0; i < mark_count; i++) {
+        fprintf(stderr, "MARK %.2f\n", have && marks[i] > first ? (marks[i] - first) / 1e6 : 0.0);
     }
     fprintf(stderr, "decoded %u frames from %d file(s) (xrle %u, q565 %u, q565-q1 %u, %u with buttons) into %u "
             "slots (%.1f s); end record %s\n",

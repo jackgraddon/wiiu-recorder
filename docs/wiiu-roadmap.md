@@ -4,15 +4,12 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
 
 ## Next
 
-- **Replay clips** (v0.3.0, needs hardware testing): keep the last N seconds in rolling segment files; a second hotkey saves
-  them as a clip.
+- **Replay clips**: done (v0.3.0–v0.3.6), including overlapping clips, markers and clip options.
 - **Audio**: hook the console's audio output (AX) and store it alongside video.
 - **HOME Menu / Wii U Menu capture**: separate rendering path; needs care (v0.0.6 froze when hooking menus).
 
 ## Later / polish
 
-- **Bookmarks:** pressing the clip combo during a long recording could also store a marker in the recording, so the
-  converter can cut highlight clips later without extra SD writes.
 - **Controller overlay polish + themes.** The v0.2.0 `--buttons` overlay works but looks rough. Make it look good,
   and let people make their own themes (e.g. a theme file with a background image, button positions/shapes and
   colors), applied by the converter. Also cover Pro Controller / Wii Remote input (KPAD), not just the GamePad.
