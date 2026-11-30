@@ -544,3 +544,4 @@ copy buffers fit), downscale ≤ 10 ms. **GamePad: every HOME frame recorded** (
 **TV: only the first HOME frame per visit** (then 69, 58, 64, 35 dropped): the TV encoder thread (core 0, priority
 31) stopped consuming while the game was in the background, while the core-2 GamePad encoder kept going. v0.5.2 lets
 either encoder take either screen's HOME frame. Session closed cleanly on game exit from HOME.
+- The v0.5.1 GamePad video shows the HOME Menu ("Suspended Software", Friend List, Miiverse, …) in the middle of the recording: `screenshots/wiiu/v0.5.1-home-menu-gamepad.png`.
