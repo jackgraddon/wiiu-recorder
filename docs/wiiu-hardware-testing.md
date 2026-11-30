@@ -445,3 +445,10 @@ Encode 19–21 ms per picture. v0.1.9 raises the warm-up from 4 MB to 20 MB.
 
 20 MB warm-up (10.6 s), then 45 s of TV + GamePad at the same rate: 1355 of 1356 frames written (1 GamePad skip),
 SD writer 15.1–15.7 MB/s, encode 16–20 ms per picture.
+
+## v0.2.0: SD prewarm at game start + button capture (passed, 2026-11-30)
+
+- Prewarm ran 15 s after launch (11.7 s, in the background). Recording 34 s later started immediately (no
+  "preparing"), and 1002 of 1006 frames were written (TV 0 skipped, GamePad 3, 1 ring drop) at ~15 MB/s.
+- VPADRead hook worked: every frame carries GamePad buttons/sticks (A/B/D-pad/L/R/ZL/ZR and full stick range seen);
+  `rwu2mp4.py --buttons` overlay: `screenshots/wiiu/v0.2.0-button-overlay.png`. No game issues from the hook.
