@@ -511,3 +511,11 @@ The probe never logged "installed" (AXIsInit from sndcore2 stayed false the whol
 SM3DW crashed the console. The only new active code was the `AXRegisterDeviceFinalMixCallback` function patch
 (LIBRARY_SNDCORE2). v0.4.1 removes that patch, resolves the AX library the game actually loaded (sndcore2.rpl or
 snd_core.rpl) with OSDynLoad_IsModuleLoaded/FindExport, and removes its callback on foreground release and exit.
+
+## v0.4.1-audioprobe: final-mix layout found (2026-11-30)
+
+SM3DW loads `sndcore2.rpl`; the TV final-mix callback ran ~333 times/s with the game's sound audible and HOME
+working (the probe unhooked on foreground release). Argument layout:
+`w0 = pointer to per-channel pointers (stride 0x240 = 144 int32)`, `w1 = 0x00060090` (6 channels × 144 samples),
+`w2 = 0x00010006` (1 device, 6 output channels), `w3/w4` a second 4-channel table. Samples are int32 in 16-bit range
+(peaks ~6000–9000). 144 × 333 ≈ 48 kHz. v0.4.2 records channels 0/1 as 16-bit stereo (AUDI records).

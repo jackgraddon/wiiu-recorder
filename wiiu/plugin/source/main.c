@@ -47,7 +47,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.4.1-audioprobe"
+#define WR_VERSION "v0.4.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -391,6 +391,11 @@ static volatile uint32_t s_drop_ring, s_too_big, s_encoded, s_enc_us_sum, s_writ
 static volatile uint64_t s_wr_bytes;
 static volatile uint64_t s_fs_bytes, s_fs_us; /* bytes and time inside FSWriteFile, for SD capacity */
 static OSTime s_last_stats = 0;
+
+/* Audio capture state (defined with the audio code further down; tentative definitions here for the writer). */
+static volatile uint32_t s_aud_w, s_aud_r;
+static volatile bool s_aud_on;
+static bool s_ax_installed;
 
 static FSClient *s_fs_client = NULL;
 static FSCmdBlock *s_fs_block = NULL;
@@ -783,8 +788,12 @@ static bool seg_open(void) {
     return stage_write(h, 32, false);
 }
 
+static bool audio_flush(bool all);
+
 static void seg_close(void) {
     if (!s_seg_open) return;
+    while (audio_flush(true)) { /* audio up to now belongs to this part */
+    }
     uint8_t *e = s_fs_small;
     memset(e, 0, 64);
     memcpy(e, "END!", 4);
@@ -1165,6 +1174,7 @@ static int writer_main(int argc, void *argv) {
             __atomic_add_fetch(&s_mark_head, 1u, __ATOMIC_RELEASE);
             continue;
         }
+        if (s_file_open && s_seg_open && audio_flush(false)) continue;
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
             write_slot(slot);
@@ -1361,6 +1371,7 @@ static bool start_session(bool manual) {
 }
 
 static void stop_session(const char *why) {
+    s_aud_on    = false;
     s_close_req = true;
     s_sess      = SESS_STOPPING;
     wr_log("session stop (%s)", why);
@@ -1504,6 +1515,8 @@ static bool update_recording_state(OSTime now) {
         } else if (s_file_open) {
             s_sess                    = SESS_ON;
             s_rec_start               = now;
+            s_aud_r                   = s_aud_w; /* audio starts with the session */
+            s_aud_on                  = s_ax_installed;
             s_manual_start            = now;
             s_streams[0].next_capture = now;
             s_streams[1].next_capture = now;
@@ -1650,40 +1663,96 @@ static volatile bool s_ax_bg = false;
 static AXDeviceFinalMixCallback s_ax_prev = NULL;
 static bool s_ax_installed = false;
 static volatile uint32_t s_ax_calls = 0;
-static volatile uint32_t s_ax_snap[8];
-static volatile uint32_t s_ax_ptr_snap[8];
-static volatile uint32_t s_ax_ptr2_snap[8];
-static volatile int32_t s_ax_peak1 = 0, s_ax_peak2 = 0;
 static OSTime s_ax_last_log = 0;
+
+/* Audio capture (v0.4.2). Layout of the final-mix argument, from the v0.4.1 probe in SM3DW (sndcore2, 48 kHz,
+ * ~333 calls/s): word 0 = pointer to an array of per-channel pointers, each to 144 int32 samples (16-bit range);
+ * word 1 = channels << 16 | samples (0x00060090: 6 channels x 144); word 2 = devices << 16 | output channels.
+ * Channels 0 and 1 (front left/right) are kept as 16-bit stereo in a ring that the writer drains into AUDI records. */
+#define WR_AUD_BLOCK   144u
+#define WR_AUD_BLOCKS  400u                          /* ~1.2 s of audio */
+#define WR_AUD_FRAMES  (WR_AUD_BLOCK * WR_AUD_BLOCKS)
+#define WR_AUD_FLUSH   (WR_AUD_BLOCK * 32u)          /* write in ~96 ms chunks */
+static int16_t s_aud_ring[WR_AUD_FRAMES * 2];
+static OSTime s_aud_time[WR_AUD_BLOCKS];             /* capture time of each 144-frame block */
+static volatile uint32_t s_aud_w = 0, s_aud_r = 0;   /* frames written by the callback / read by the writer */
+static volatile bool s_aud_on = false;
+static volatile uint32_t s_aud_dropped = 0, s_aud_bad = 0;
+static volatile int32_t s_aud_peak[6];
 
 static bool plausible_ptr(uint32_t a) {
     return (a >= 0x10000000u && a < 0x50000000u) || (a >= 0xF4000000u && a < 0xF6000000u);
+}
+
+static inline int16_t sat16(int32_t v) {
+    return (int16_t) (v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
 
 static void ax_tv_cb(void *arg) {
     if (s_ax_prev) s_ax_prev(arg); /* the game's own processing first */
     s_ax_calls++;
     const uint32_t *w = (const uint32_t *) arg;
-    if (!w || s_ax_bg) return;
-    for (int i = 0; i < 8; i++) s_ax_snap[i] = w[i];
-    if (!plausible_ptr(w[0])) return;
-    const int32_t *p = (const int32_t *) (uintptr_t) w[0];
-    int32_t pk       = 0;
-    for (int i = 0; i < 8; i++) s_ax_ptr_snap[i] = (uint32_t) p[i];
-    for (int i = 0; i < 144; i++) {
-        int32_t v = p[i] < 0 ? -p[i] : p[i];
-        if (v > pk) pk = v;
+    if (!w || s_ax_bg || !plausible_ptr(w[0])) return;
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
+        s_aud_bad++;
+        return;
     }
-    if (pk > s_ax_peak1) s_ax_peak1 = pk;
-    if (!plausible_ptr((uint32_t) p[0])) return;
-    const int32_t *q = (const int32_t *) (uintptr_t) (uint32_t) p[0];
-    int32_t pk2      = 0;
-    for (int i = 0; i < 8; i++) s_ax_ptr2_snap[i] = (uint32_t) q[i];
-    for (int i = 0; i < 144; i++) {
-        int32_t v = q[i] < 0 ? -q[i] : q[i];
-        if (v > pk2) pk2 = v;
+    for (uint32_t c = 0; c < nch && c < 6; c++) { /* diagnostics: per-channel peaks, every 8th sample */
+        if (!plausible_ptr(chs[c])) continue;
+        const int32_t *x = (const int32_t *) (uintptr_t) chs[c];
+        int32_t pk       = s_aud_peak[c];
+        for (uint32_t i = 0; i < nsmp; i += 8) {
+            int32_t v = x[i] < 0 ? -x[i] : x[i];
+            if (v > pk) pk = v;
+        }
+        s_aud_peak[c] = pk;
     }
-    if (pk2 > s_ax_peak2) s_ax_peak2 = pk2;
+    if (!s_aud_on) return;
+    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
+    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
+    uint32_t wpos    = s_aud_w;
+    int16_t *dst     = &s_aud_ring[(wpos % WR_AUD_FRAMES) * 2];
+    for (uint32_t i = 0; i < nsmp; i++) {
+        dst[i * 2]     = sat16(l[i]);
+        dst[i * 2 + 1] = sat16(r[i]);
+    }
+    s_aud_time[(wpos / WR_AUD_BLOCK) % WR_AUD_BLOCKS] = OSGetTime();
+    __atomic_store_n(&s_aud_w, wpos + nsmp, __ATOMIC_RELEASE);
+}
+
+/* Writer: append buffered audio to the open part as AUDI records: "AUDI", capture time of the first sample (us,
+ * session-relative like frame times), frame count, channel count (2), then frames x 2 big-endian int16 (48 kHz).
+ * Writes at least WR_AUD_FLUSH frames unless `all`. Returns true if it wrote something. */
+static bool audio_flush(bool all) {
+    if (!s_seg_open) return false;
+    uint32_t w = __atomic_load_n(&s_aud_w, __ATOMIC_ACQUIRE), r = s_aud_r;
+    if (w - r > WR_AUD_FRAMES - WR_AUD_BLOCK * 4u) { /* the writer fell behind: skip to the newer half */
+        uint32_t nr = w - WR_AUD_FRAMES / 2u;
+        nr -= nr % WR_AUD_BLOCK;
+        s_aud_dropped += nr - r;
+        r = nr;
+    }
+    uint32_t avail = w - r;
+    if (avail > WR_AUD_FLUSH) avail = WR_AUD_FLUSH;
+    if (avail == 0 || (!all && avail < WR_AUD_FLUSH)) {
+        s_aud_r = r;
+        return false;
+    }
+    uint8_t *h = s_fs_small;
+    memset(h, 0, 64);
+    memcpy(h, "AUDI", 4);
+    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(s_aud_time[(r / WR_AUD_BLOCK) % WR_AUD_BLOCKS] - s_rec_start));
+    put_be32(h + 8, avail);
+    put_be32(h + 12, 2);
+    stage_write(h, 16, false);
+    uint32_t start = r % WR_AUD_FRAMES, first = avail;
+    if (start + first > WR_AUD_FRAMES) first = WR_AUD_FRAMES - start;
+    stage_write((const uint8_t *) &s_aud_ring[start * 2], first * 4u, false);
+    if (first < avail) stage_write((const uint8_t *) &s_aud_ring[0], (avail - first) * 4u, false);
+    s_aud_r = r + avail;
+    return true;
 }
 
 static bool ax_resolve(void) {
@@ -1742,17 +1811,11 @@ static void audio_probe_tick(OSTime now) {
         s_ax_regcb(AX_DEVICE_TYPE_TV, ax_tv_cb);
         wr_log("audio: re-chained game callback %p", (void *) cur);
     }
-    wr_log("audio: calls/s=%u arg=%08X %08X %08X %08X %08X %08X %08X %08X", s_ax_calls / (secs ? secs : 1),
-           s_ax_snap[0], s_ax_snap[1], s_ax_snap[2], s_ax_snap[3], s_ax_snap[4], s_ax_snap[5], s_ax_snap[6],
-           s_ax_snap[7]);
-    wr_log("audio: *w0=%08X %08X %08X %08X %08X %08X %08X %08X peak=%d", s_ax_ptr_snap[0], s_ax_ptr_snap[1],
-           s_ax_ptr_snap[2], s_ax_ptr_snap[3], s_ax_ptr_snap[4], s_ax_ptr_snap[5], s_ax_ptr_snap[6], s_ax_ptr_snap[7],
-           s_ax_peak1);
-    wr_log("audio: **w0=%08X %08X %08X %08X %08X %08X %08X %08X peak=%d", s_ax_ptr2_snap[0], s_ax_ptr2_snap[1],
-           s_ax_ptr2_snap[2], s_ax_ptr2_snap[3], s_ax_ptr2_snap[4], s_ax_ptr2_snap[5], s_ax_ptr2_snap[6],
-           s_ax_ptr2_snap[7], s_ax_peak2);
+    wr_log("audio: calls/s=%u bad=%u captured=%u dropped=%u peaks=%d %d %d %d %d %d", s_ax_calls / (secs ? secs : 1),
+           s_aud_bad, s_aud_w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
+           s_aud_peak[4], s_aud_peak[5]);
+    for (int c = 0; c < 6; c++) s_aud_peak[c] = 0;
     s_ax_calls = 0;
-    s_ax_peak1 = s_ax_peak2 = 0;
 }
 
 /* Library exports, so use the library-export patch type (executable-by-name does not resolve them). */
@@ -1807,6 +1870,8 @@ static void reset_for_new_process(void) {
     s_pad_hold = 0;
     s_ax_installed = false;
     s_ax_prev = NULL;
+    s_aud_on = false;
+    s_aud_w = s_aud_r = 0;
     s_ax_lib = NULL;
     s_ax_bg = false;
 }

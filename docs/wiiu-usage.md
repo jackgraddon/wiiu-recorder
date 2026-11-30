@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.3.6)
+# Using wiiu-recorder (v0.4.2)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -71,7 +71,8 @@ recording; that part is copied in the background, so the clip takes a little lon
 
 ## Current limits
 
-- No audio yet.
+- Audio: the TV mix, front left/right only (48 kHz 16-bit stereo, ~0.2 MB/s). The GamePad speaker is not recorded.
+  Converted MP4s get an AAC track automatically.
 - Button overlay covers the GamePad only (not Pro Controllers or Wii Remotes).
 - If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
   smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.

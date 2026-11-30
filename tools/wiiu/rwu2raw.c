@@ -16,6 +16,10 @@
  *   dist/rwu2raw -b rec.rwu | ...                     # TV with a GamePad button overlay (flags bit 24)
  *   dist/rwu2raw -s 0 dir/part-0001.rwu dir/part-0002.rwu ...   # a v0.3.0+ recording folder, parts in order
  *
+ * AUDI records (v0.4.2+): "AUDI", capture time (us), frames, channels (2), then frames x 2 big-endian int16 at
+ * 48 kHz. With -a, the tool writes the audio instead of video: raw s16be stereo PCM aligned to the first video frame
+ * of the chosen stream (gaps become silence), for muxing with that stream's video.
+ *
  * MARK records (v0.3.6+, 16 bytes: "MARK", time in microseconds, 0, 0) are markers added while recording; they are
  * printed to stderr as "MARK <seconds into the video>" before the summary.
  *
@@ -108,10 +112,11 @@ static uint8_t *read_file(const char *path, long *len) {
 /* usage: rwu2raw [-s stream] [-b] file.rwu [more parts...]   (parts of one recording, in order) */
 int main(int argc, char **argv) {
     uint32_t want_stream = 0;
-    int buttons = 0, first_file = 1;
+    int buttons = 0, first_file = 1, audio_mode = 0;
     while (first_file < argc && argv[first_file][0] == '-') {
         if (strcmp(argv[first_file], "-s") == 0 && first_file + 1 < argc) want_stream = (uint32_t) atoi(argv[++first_file]);
         else if (strcmp(argv[first_file], "-b") == 0) buttons = 1;
+        else if (strcmp(argv[first_file], "-a") == 0) audio_mode = 1;
         first_file++;
     }
     /* legacy form: rwu2raw file [stream] [buttons] */
@@ -135,7 +140,31 @@ int main(int argc, char **argv) {
     uint32_t first = 0, decoded = 0, slots = 0, codecs[3] = {0};
     uint32_t v1_interval = 1;
     uint32_t marks[256], mark_count = 0;
+    uint64_t audio_out = 0, audio_frames_in = 0;
+    static const uint8_t silence[4 * 1024] = {0};
 
+    if (audio_mode) { /* the time base is the first video frame of the stream, wherever the audio starts */
+        for (int fi = first_file; fi < argc && !have; fi++) {
+            long len;
+            uint8_t *d = read_file(argv[fi], &len);
+            for (long pos = 32; d && pos + 16 <= len && !have;) {
+                if (memcmp(d + pos, "FRAM", 4) == 0 && pos + 32 <= len) {
+                    if (((be32(d + pos + 12) >> 16) & 0xFF) == want_stream) {
+                        first = be32(d + pos + 8);
+                        have  = 1;
+                    }
+                    pos += 32 + be32(d + pos + 16);
+                } else if (memcmp(d + pos, "AUDI", 4) == 0) {
+                    pos += 16 + (long) be32(d + pos + 8) * be32(d + pos + 12) * 2;
+                } else if (memcmp(d + pos, "MARK", 4) == 0) {
+                    pos += 16;
+                } else {
+                    break;
+                }
+            }
+            free(d);
+        }
+    }
     for (int fi = first_file; fi < argc; fi++) {
         long len;
         uint8_t *d = read_file(argv[fi], &len);
@@ -166,6 +195,27 @@ int main(int argc, char **argv) {
         }
         long pos = 32;
         for (;;) {
+            if (pos + 16 <= len && memcmp(d + pos, "AUDI", 4) == 0) {
+                uint32_t t = be32(d + pos + 4), frames = be32(d + pos + 8), ch = be32(d + pos + 12);
+                long bytes = (long) frames * ch * 2;
+                if (pos + 16 + bytes > len) break;
+                if (audio_mode && have && ch == 2 && t >= first) {
+                    uint64_t at = (uint64_t) ((t - first) * 48000.0 / 1e6 + 0.5);
+                    while (audio_out < at) { /* gap before this chunk: silence */
+                        uint64_t n = at - audio_out > 1024 ? 1024 : at - audio_out;
+                        fwrite(silence, 4, (size_t) n, stdout);
+                        audio_out += n;
+                    }
+                    uint64_t skip = audio_out > at ? audio_out - at : 0; /* overlap with what was written */
+                    if (skip < frames) {
+                        fwrite(d + pos + 16 + skip * 4, 4, (size_t) (frames - skip), stdout);
+                        audio_out += frames - skip;
+                    }
+                }
+                audio_frames_in += frames;
+                pos += 16 + bytes;
+                continue;
+            }
             if (pos + 16 <= len && memcmp(d + pos, "MARK", 4) == 0) {
                 if (mark_count < 256) marks[mark_count++] = be32(d + pos + 4);
                 pos += 16;
@@ -181,6 +231,12 @@ int main(int argc, char **argv) {
             const uint8_t *rec     = d + pos;
             pos += 32 + size;
             if (((flags >> 16) & 0xFF) != want_stream) continue;
+            if (audio_mode) { /* audio only: just establish the video's time base */
+                if (!have) first = src_n;
+                have = 1;
+                decoded++;
+                continue;
+            }
             uint32_t codec = (flags >> 8) & 0xFF;
             int key        = flags & 1;
             int rc;
@@ -221,6 +277,11 @@ int main(int argc, char **argv) {
         }
         has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
         free(d);
+    }
+    if (audio_mode) {
+        fprintf(stderr, "audio: %llu frames in records, %llu written (%.1f s)\n", (unsigned long long) audio_frames_in,
+                (unsigned long long) audio_out, audio_out / 48000.0);
+        return 0;
     }
     for (uint32_t i = 0; i < mark_count; i++) {
         fprintf(stderr, "MARK %.2f\n", have && marks[i] > first ? (marks[i] - first) / 1e6 : 0.0);
