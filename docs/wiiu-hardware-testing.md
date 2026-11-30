@@ -504,3 +504,10 @@ and shows "stopping recording..." immediately, updated to "recording saved …".
 Recording 14:59:12.5 → marker + clip at 0:18 (4 moved, 4 copied = 90 MB) → stop 0.9 s later at 14:59:31.9. The
 recording is **19.3 s** (matches the press; v0.3.6 would have run on until the copy finished), marker at 18.1 s.
 Its parts were moved into the folder after the clip's copies finished ("clip saved: last 0:34" at 14:59:47).
+
+## v0.4.0-audioprobe: HOME crash (2026-11-30)
+
+The probe never logged "installed" (AXIsInit from sndcore2 stayed false the whole session), and pressing HOME in
+SM3DW crashed the console. The only new active code was the `AXRegisterDeviceFinalMixCallback` function patch
+(LIBRARY_SNDCORE2). v0.4.1 removes that patch, resolves the AX library the game actually loaded (sndcore2.rpl or
+snd_core.rpl) with OSDynLoad_IsModuleLoaded/FindExport, and removes its callback on foreground release and exit.
