@@ -434,3 +434,9 @@ v0.1.7 makes GamePad "Half" the default, adds a sustained SD test (128 MB at 512
   priority) fell behind. Earlier "SD-limited" readings (v0.1.4, v0.1.6) were likely this too.
 - v0.1.8: one encoder thread per screen (TV on core 0, GamePad on core 2 with the writer), and the downscaler
   invalidates only the rows it samples.
+
+## v0.1.8: per-screen encoders (2026-11-30)
+
+Both screens, same rate, 35 s: TV **0 skipped** of 533; GamePad 30 skipped, 26 ring drops — all within the first
+10 s (none after), while the SD was still ramping up (writer 9.7 MB/s in the first 10 s, 12.4–13.5 MB/s after).
+Encode 19–21 ms per picture. v0.1.9 raises the warm-up from 4 MB to 20 MB.

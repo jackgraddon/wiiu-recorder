@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.8"
+#define WR_VERSION "v0.1.9"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -261,7 +261,9 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
  * (~100-250 KB) written one by one ran at ~5 MB/s, so the writer batches them into WR_IO_CHUNK-sized writes. */
 #define WR_STAGE_CAP      (1024u * 1024u)
 #define WR_RING_RESERVE   3u /* GamePad captures are skipped when fewer free slots remain, to protect the TV */
-#define WR_WARMUP_BYTES   (4u * 1024u * 1024u)
+/* The SD ramps up over the first ~20 MB written in a session (v0.1.7: 0.6 MB/s for the first 4 MB, 5.6 MB/s for the
+ * next 16 MB, then 12-17 MB/s); v0.1.8 still lost frames in the first 10 s after a 4 MB warm-up. */
+#define WR_WARMUP_BYTES   (20u * 1024u * 1024u)
 #define WR_MAX_FILE_BYTES (3900u * 1024u * 1024u) /* FAT32 limit is 4 GiB */
 #define WR_COPY_TIMEOUT   120u
 #define WR_SD_DIR         "/vol/external01/wiiu-recorder"
