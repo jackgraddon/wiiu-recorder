@@ -498,3 +498,9 @@ Recording started 14:51:58; save combo at 0:14 → "marker added at 0:14" + clip
 14:52:19 waited for the clip's copies before ending the recording, so the recording kept going ~9 s longer (30.1 s
 instead of ~21 s) with no on-screen response. v0.3.7 ends the recording at the press (only the folder move waits)
 and shows "stopping recording..." immediately, updated to "recording saved …".
+
+## v0.3.7: stop during a clip copy (passed, 2026-11-30)
+
+Recording 14:59:12.5 → marker + clip at 0:18 (4 moved, 4 copied = 90 MB) → stop 0.9 s later at 14:59:31.9. The
+recording is **19.3 s** (matches the press; v0.3.6 would have run on until the copy finished), marker at 18.1 s.
+Its parts were moved into the folder after the clip's copies finished ("clip saved: last 0:34" at 14:59:47).
