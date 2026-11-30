@@ -12,8 +12,9 @@
  * capture time in microseconds since the recording started. Header v3 (v0.1.3+): TV size at +8/+12, GamePad size
  * at +24/+28 (0 = not recorded); frame flags bits 16-23 = stream (0 TV, 1 GamePad). Pass the stream to decode:
  *
- *   dist/rwu2raw rec.rwu 1 | ffmpeg ...     # GamePad
- *   dist/rwu2raw rec.rwu 0 buttons | ...    # TV with a GamePad button overlay (frames with flags bit 24)
+ *   dist/rwu2raw -s 1 rec.rwu | ffmpeg ...           # GamePad
+ *   dist/rwu2raw -b rec.rwu | ...                     # TV with a GamePad button overlay (flags bit 24)
+ *   dist/rwu2raw -s 0 dir/part-0001.rwu dir/part-0002.rwu ...   # a v0.3.0+ recording folder, parts in order
  *
  * Flags bit 24 (v0.2.0+): record bytes +20..+23 hold the VPAD button mask, +24..+27 the sticks (LX LY RX RY, int8).
  */
@@ -82,99 +83,138 @@ static void draw_buttons(uint16_t *fb, uint32_t w, uint32_t h, uint32_t hold, co
 #undef C
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s rec.rwu [stream: 0 TV, 1 GamePad] > out.raw\n", argv[0]);
-        return 1;
-    }
-    FILE *f = fopen(argv[1], "rb");
+static uint8_t *read_file(const char *path, long *len) {
+    FILE *f = fopen(path, "rb");
     if (!f) {
-        perror(argv[1]);
-        return 1;
+        perror(path);
+        return NULL;
     }
     fseek(f, 0, SEEK_END);
-    long len = ftell(f);
+    *len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint8_t *d = malloc((size_t) len);
-    if (fread(d, 1, (size_t) len, f) != (size_t) len) return 1;
+    uint8_t *d = malloc((size_t) *len);
+    if (!d || fread(d, 1, (size_t) *len, f) != (size_t) *len) {
+        fclose(f);
+        free(d);
+        return NULL;
+    }
     fclose(f);
-    uint32_t version = len >= 32 ? be32(d + 4) : 0;
-    if (len < 32 || memcmp(d, "RWU1", 4) != 0 || (version < 1 || version > 3) || be32(d + 16) != 8) {
-        fprintf(stderr, "%s: not a v1-v3 RGB565 .rwu file\n", argv[1]);
+    return d;
+}
+
+/* usage: rwu2raw [-s stream] [-b] file.rwu [more parts...]   (parts of one recording, in order) */
+int main(int argc, char **argv) {
+    uint32_t want_stream = 0;
+    int buttons = 0, first_file = 1;
+    while (first_file < argc && argv[first_file][0] == '-') {
+        if (strcmp(argv[first_file], "-s") == 0 && first_file + 1 < argc) want_stream = (uint32_t) atoi(argv[++first_file]);
+        else if (strcmp(argv[first_file], "-b") == 0) buttons = 1;
+        first_file++;
+    }
+    /* legacy form: rwu2raw file [stream] [buttons] */
+    if (first_file == 1 && argc >= 3 && argv[2][0] >= '0' && argv[2][0] <= '9' && argv[2][1] == 0) {
+        want_stream = (uint32_t) atoi(argv[2]);
+        buttons     = argc > 3 && strcmp(argv[3], "buttons") == 0;
+        argc        = 2;
+    }
+    if (first_file >= argc) {
+        fprintf(stderr, "usage: %s [-s 0|1] [-b] rec.rwu [part2.rwu ...] > out.raw\n", argv[0]);
         return 1;
     }
-    uint32_t want_stream = argc > 2 ? (uint32_t) atoi(argv[2]) : 0;
-    uint32_t w = be32(d + 8), h = be32(d + 12);
-    if (version >= 3 && want_stream == 1) {
-        w = be32(d + 24);
-        h = be32(d + 28);
-    }
-    if (w == 0 || h == 0) {
-        fprintf(stderr, "stream %u was not recorded\n", want_stream);
-        return 2;
-    }
-    double fps = version == 1 ? be32(d + 20) / 1000.0 / be32(d + 24) : (double) be32(d + 20);
-    size_t n = (size_t) w * h;
-    fprintf(stderr, "%u %u %g\n", w, h, fps);
 
-    int buttons = argc > 3 && strcmp(argv[3], "buttons") == 0;
-    uint16_t *frame = calloc(n, 2), *out = calloc(n, 2);
+    uint32_t w = 0, h = 0, version = 0;
+    double fps = 0;
+    size_t n = 0;
+    uint16_t *frame = NULL, *out = NULL;
     uint32_t pad_hold = 0, pad_frames = 0;
     int8_t pad_sticks[4] = {0};
-    int have = 0;
+    int have = 0, has_end = 0;
     uint32_t first = 0, decoded = 0, slots = 0, codecs[3] = {0};
-    long pos = 32;
-    while (pos + 32 <= len && memcmp(d + pos, "FRAM", 4) == 0) {
-        uint32_t src_n = be32(d + pos + 8), flags = be32(d + pos + 12), size = be32(d + pos + 16);
-        if (pos + 32 + (long) size > len) {
-            fprintf(stderr, "truncated frame at offset %ld\n", pos);
-            break;
+    uint32_t v1_interval = 1;
+
+    for (int fi = first_file; fi < argc; fi++) {
+        long len;
+        uint8_t *d = read_file(argv[fi], &len);
+        if (!d) return 1;
+        uint32_t ver = len >= 32 ? be32(d + 4) : 0;
+        if (len < 32 || memcmp(d, "RWU1", 4) != 0 || ver < 1 || ver > 3 || be32(d + 16) != 8) {
+            fprintf(stderr, "%s: not a v1-v3 RGB565 .rwu file\n", argv[fi]);
+            return 1;
         }
-        const uint8_t *payload = d + pos + 32;
-        const uint8_t *rec     = d + pos;
-        pos += 32 + size;
-        if (((flags >> 16) & 0xFF) != want_stream) continue;
-        uint32_t codec = (flags >> 8) & 0xFF;
-        int key        = flags & 1;
-        int rc;
-        if (codec == 0) {
-            if (!have && !key) continue;
-            rc = codec_xrle_decode(payload, size, frame, n, key);
-        } else if (codec <= 2) {
-            rc = codec_q565_decode(payload, size, frame, n);
-        } else {
-            fprintf(stderr, "unknown codec %u\n", codec);
-            break;
+        if (!frame) {
+            version = ver;
+            w = be32(d + 8);
+            h = be32(d + 12);
+            if (version >= 3 && want_stream == 1) {
+                w = be32(d + 24);
+                h = be32(d + 28);
+            }
+            if (w == 0 || h == 0) {
+                fprintf(stderr, "stream %u was not recorded\n", want_stream);
+                return 2;
+            }
+            fps = version == 1 ? be32(d + 20) / 1000.0 / be32(d + 24) : (double) be32(d + 20);
+            if (version == 1) v1_interval = be32(d + 24);
+            n = (size_t) w * h;
+            fprintf(stderr, "%u %u %g\n", w, h, fps);
+            frame = calloc(n, 2);
+            out   = calloc(n, 2);
         }
-        if (rc != 0) {
-            fprintf(stderr, "decode error at source frame %u\n", src_n);
-            break;
+        long pos = 32;
+        while (pos + 32 <= len && memcmp(d + pos, "FRAM", 4) == 0) {
+            uint32_t src_n = be32(d + pos + 8), flags = be32(d + pos + 12), size = be32(d + pos + 16);
+            if (pos + 32 + (long) size > len) {
+                fprintf(stderr, "%s: truncated frame at offset %ld\n", argv[fi], pos);
+                break;
+            }
+            const uint8_t *payload = d + pos + 32;
+            const uint8_t *rec     = d + pos;
+            pos += 32 + size;
+            if (((flags >> 16) & 0xFF) != want_stream) continue;
+            uint32_t codec = (flags >> 8) & 0xFF;
+            int key        = flags & 1;
+            int rc;
+            if (codec == 0) {
+                if (!have && !key) continue;
+                rc = codec_xrle_decode(payload, size, frame, n, key);
+            } else if (codec <= 2) {
+                rc = codec_q565_decode(payload, size, frame, n);
+            } else {
+                fprintf(stderr, "unknown codec %u\n", codec);
+                break;
+            }
+            if (rc != 0) {
+                fprintf(stderr, "decode error at source frame %u\n", src_n);
+                break;
+            }
+            if (flags & (1u << 24)) {
+                pad_hold = be32(rec + 20);
+                memcpy(pad_sticks, rec + 24, 4);
+                pad_frames++;
+            }
+            if (!have) first = src_n;
+            have = 1;
+            decoded++;
+            codecs[codec]++;
+            uint32_t slot = version == 1 ? (src_n - first) / v1_interval
+                                         : (uint32_t) ((src_n - first) * fps / 1e6 + 0.5);
+            const uint16_t *emit = frame;
+            if (buttons) {
+                memcpy(out, frame, n * 2); /* never draw into `frame`: XOR-RLE deltas need the clean frame */
+                draw_buttons(out, w, h, pad_hold, pad_sticks);
+                emit = out;
+            }
+            while (slots <= slot) {
+                fwrite(emit, 2, n, stdout); /* host is little-endian: rgb565le */
+                slots++;
+            }
         }
-        if (flags & (1u << 24)) {
-            pad_hold = be32(rec + 20);
-            memcpy(pad_sticks, rec + 24, 4);
-            pad_frames++;
-        }
-        if (!have) first = src_n;
-        have = 1;
-        decoded++;
-        codecs[codec]++;
-        uint32_t slot = version == 1 ? (uint32_t) ((src_n - first) / (be32(d + 20) / 1000.0 / fps) + 0.5)
-                                     : (uint32_t) ((src_n - first) * fps / 1e6 + 0.5);
-        const uint16_t *emit = frame;
-        if (buttons) {
-            memcpy(out, frame, n * 2); /* never draw into `frame`: XOR-RLE deltas need the clean previous frame */
-            draw_buttons(out, w, h, pad_hold, pad_sticks);
-            emit = out;
-        }
-        while (slots <= slot) {
-            fwrite(emit, 2, n, stdout); /* host is little-endian: rgb565le */
-            slots++;
-        }
+        has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
+        free(d);
     }
-    int has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
-    fprintf(stderr, "decoded %u frames (xrle %u, q565 %u, q565-q1 %u, %u with buttons) into %u slots (%.1f s); "
-            "end record %s\n",
-            decoded, codecs[0], codecs[1], codecs[2], pad_frames, slots, slots / fps, has_end ? "present" : "missing");
+    fprintf(stderr, "decoded %u frames from %d file(s) (xrle %u, q565 %u, q565-q1 %u, %u with buttons) into %u "
+            "slots (%.1f s); end record %s\n",
+            decoded, argc - first_file, codecs[0], codecs[1], codecs[2], pad_frames, slots, fps ? slots / fps : 0.0,
+            has_end ? "present" : "missing");
     return 0;
 }

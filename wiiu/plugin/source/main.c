@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.2.0"
+#define WR_VERSION "v0.3.0"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -92,24 +92,29 @@ static void wr_log(const char *fmt, ...) {
  * Settings (WUPS storage + config menu)
  * ========================================================================================================== */
 #define DEFAULT_COMBO (WUPS_BUTTON_COMBO_BUTTON_MINUS | WUPS_BUTTON_COMBO_BUTTON_STICK_R)
+#define DEFAULT_SAVE_COMBO (WUPS_BUTTON_COMBO_BUTTON_MINUS | WUPS_BUTTON_COMBO_BUTTON_STICK_L)
 
 static bool s_cfg_enabled      = true;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
 static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 after dropping 1 low bit/channel) */
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
+static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
+static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
+static volatile uint32_t s_replay_window_us = 0; /* active Replay window for the writer; 0 = keep no history */
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
 static bool s_cfg_prewarm    = false; /* warm the SD up ~15 s after a game starts */
 static bool s_cfg_buttons    = true;  /* store GamePad buttons/sticks with each frame */
 static uint32_t s_cfg_gp_div   = 2;   /* GamePad frame rate = TV frame rate / this; half is the default (v0.1.6) */
 
-static WUPSButtonCombo_ComboHandle s_combo_handle = {0};
-static volatile bool s_toggle_request = false;
+static WUPSButtonCombo_ComboHandle s_combo_handle = {0}, s_save_combo_handle = {0};
+static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {{0, "Lossless"}, {1, "Smaller (slightly lossy)"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
 static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (saves SD bandwidth)"}};
+static ConfigItemMultipleValuesPair s_replay_values[] = {{0, "Off"}, {15, "15 s"}, {30, "30 s"}, {60, "1 min"}, {120, "2 min"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -150,6 +155,7 @@ static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     else if (strcmp(item->identifier, "max_minutes") == 0) s_cfg_max_min = value;
     else if (strcmp(item->identifier, "screens") == 0) s_cfg_screens = value;
     else if (strcmp(item->identifier, "gamepad_rate") == 0) s_cfg_gp_div = value;
+    else if (strcmp(item->identifier, "replay") == 0) s_cfg_replay_s = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &value, sizeof(value));
 }
 
@@ -167,9 +173,9 @@ static void on_bench_changed(ConfigItemBoolean *item, bool value) {
 }
 
 static void on_combo_changed(ConfigItemButtonCombo *item, uint32_t combo) {
-    (void) item;
-    s_cfg_combo = combo;
-    WUPSStorageAPI_StoreItem(NULL, "combo", WUPS_STORAGE_ITEM_U32, &combo, sizeof(combo));
+    if (strcmp(item->identifier, "save_combo") == 0) s_cfg_save_combo = combo;
+    else s_cfg_combo = combo;
+    WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &combo, sizeof(combo));
 }
 
 static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) {
@@ -177,6 +183,11 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemButtonCombo_AddToCategory(root, "combo", "Start / stop recording", DEFAULT_COMBO,
                                                 s_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "replay", "Replay: keep the last (always records)", 0,
+                                                   index_of(s_replay_values, 5, s_cfg_replay_s), s_replay_values, 5,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemButtonCombo_AddToCategory(root, "save_combo", "Save Replay clip", DEFAULT_SAVE_COMBO,
+                                                s_save_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
                                                    index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -215,6 +226,13 @@ static void config_closed(void) {
         s_cfg_screens     = 2;
         s_cfg_gp_div      = 2;
         s_cfg_prewarm     = false;
+        s_cfg_replay_s    = 0;
+        s_cfg_save_combo  = DEFAULT_SAVE_COMBO;
+        WUPSStorageAPI_StoreItem(NULL, "replay", WUPS_STORAGE_ITEM_U32, &s_cfg_replay_s, sizeof(s_cfg_replay_s));
+        WUPSStorageAPI_StoreItem(NULL, "save_combo", WUPS_STORAGE_ITEM_U32, &s_cfg_save_combo, sizeof(s_cfg_save_combo));
+        WUPSButtonCombo_ComboStatus save_status;
+        WUPSButtonComboAPI_UpdateButtonCombo(s_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_save_combo,
+                                             &save_status);
         s_cfg_buttons     = true;
         WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
         WUPSStorageAPI_StoreItem(NULL, "buttons", WUPS_STORAGE_ITEM_BOOL, &s_cfg_buttons, sizeof(s_cfg_buttons));
@@ -229,6 +247,7 @@ static void config_closed(void) {
         WUPSButtonComboAPI_UpdateButtonCombo(s_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_combo, &status);
         wr_log("settings reset to defaults (combo status %d)", status);
     }
+    s_replay_window_us = s_cfg_replay_s * 1000000u; /* takes effect for a running session too */
     WUPSStorageAPI_SaveStorage(false);
 }
 
@@ -237,6 +256,13 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
     (void) handle;
     (void) ctx;
     s_toggle_request = true; /* acted on by the game thread in the GX2 hook */
+}
+
+static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_ComboHandle handle, void *ctx) {
+    (void) by;
+    (void) handle;
+    (void) ctx;
+    s_save_request = true;
 }
 
 /* ============================================================================================================
@@ -298,7 +324,6 @@ typedef struct {
     uint8_t *data; /* first 32 bytes reserved for the record header */
 } ring_slot_t;
 
-typedef enum { REC_IDLE, REC_STARTING, REC_RECORDING, REC_STOPPING } rec_state_t;
 
 static bool s_patched_game = false;
 #define WR_PATCHES 3u
@@ -338,8 +363,7 @@ static volatile bool s_file_open = false, s_file_failed = false;
 static bool s_warmed_up = false;
 static OSThread *s_encoder[2] = {NULL, NULL}, *s_writer = NULL;
 
-static rec_state_t s_rec = REC_IDLE;
-static OSTime s_rec_start = 0, s_rec_end = 0;
+static OSTime s_rec_start = 0;
 static uint32_t s_interval_us = 66666;
 static uint32_t s_rec_codec = 1;
 
@@ -674,25 +698,50 @@ static void sd_warmup(void) {
     wr_log("sd warmup ms=%u", (unsigned) (OSTicksToMicroseconds(OSGetTime() - w0) / 1000u));
 }
 
-static void writer_open(void) {
-    if (!fs_ready()) {
-        s_file_failed = true;
-        return;
-    }
-    sd_warmup();
-    if (s_bench_requested) {
-        s_bench_requested = false;
-        notify("wiiu-recorder: testing SD speed (~1 min, 192 MB)...");
-        run_sd_bench();
-    }
-    s_fs_bytes = s_fs_us = 0; /* measure only the recording itself */
-    char path[112];
-    snprintf(path, sizeof(path), WR_SD_DIR "/%016llX-%08X.rwu", (unsigned long long) OSGetTitleID(),
-             (unsigned) (OSTicksToSeconds(OSGetTime()) & 0xFFFFFFFFu));
+/* ---------------------------------------------------------------------------------------------------------------
+ * Writer (v0.3.0): everything is written as rolling 5 s segment files in WR_WORK_DIR. A "session" is a period of
+ * continuous capture (a manual recording, Replay, or both). Segments are moved (FSRename: no copying, no extra SD
+ * writes) into a folder when they are kept:
+ *   - manual recording: every segment from the start to the stop -> <title>-<time>/part-NNNN.rwu
+ *   - Replay save:      the newest segments covering the Replay length -> <title>-<time>-replay/part-NNNN.rwu
+ * Segments nobody keeps are deleted once they are older than the Replay length.
+ * Each segment is a complete .rwu (header, frames, END!); frame times are relative to the session start, so the
+ * converter joins a folder's parts in order.
+ * ------------------------------------------------------------------------------------------------------------- */
+#define WR_WORK_DIR  WR_SD_DIR "/.work"
+#define WR_SEG_US    5000000u
+#define WR_MAX_SEGS  64u
+
+typedef struct {
+    uint32_t id, start_us, end_us;
+    bool keep;
+} seg_t;
+
+static seg_t s_segs[WR_MAX_SEGS]; /* closed segments still in WR_WORK_DIR, oldest first */
+static uint32_t s_seg_count = 0, s_seg_next_id = 1, s_seg_id = 0;
+static bool s_seg_open = false, s_seg_keep = false;
+static uint32_t s_seg_start_us = 0, s_seg_end_us = 0, s_seg_frames = 0;
+static bool s_seg_has_frame = false;
+
+/* writer requests (game thread sets, writer clears) and results */
+static volatile bool s_keep_req = false, s_unkeep_req = false, s_save_req = false;
+static volatile bool s_keeping = false;         /* writer: segments are being kept for a manual recording */
+static volatile bool s_keep_at_open = false;    /* the session starts with a manual recording */
+static volatile uint32_t s_last_saved_us = 0;   /* length of the last kept clip / recording */
+static volatile uint32_t s_last_saved_mb = 0;
+static volatile int s_saved_event = 0;          /* 1 manual recording saved, 2 replay saved, -1 save failed */
+
+static void seg_path(char *out, size_t n, uint32_t id) {
+    snprintf(out, n, WR_WORK_DIR "/seg-%06u.rwu", id);
+}
+
+static bool seg_open(void) {
+    char path[96];
+    s_seg_id = s_seg_next_id++;
+    seg_path(path, sizeof(path), s_seg_id);
     if (FSOpenFile(s_fs_client, s_fs_block, path, "w", &s_fs_file, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
         wr_log("open failed %s", path);
-        s_file_failed = true;
-        return;
+        return false;
     }
     uint8_t *h = s_fs_small;
     memset(h, 0, 64);
@@ -705,26 +754,171 @@ static void writer_open(void) {
     put_be32(h + 24, s_streams[1].wanted ? s_streams[1].out_w : 0);
     put_be32(h + 28, s_streams[1].wanted ? s_streams[1].out_h : 0);
     s_stage_len = 0;
-    if (!stage_write(h, 32, false)) {
+    s_seg_open       = true;
+    s_seg_keep       = s_keeping;
+    s_seg_has_frame  = false;
+    s_seg_frames     = 0;
+    return stage_write(h, 32, false);
+}
+
+static void seg_close(void) {
+    if (!s_seg_open) return;
+    uint8_t *e = s_fs_small;
+    memset(e, 0, 64);
+    memcpy(e, "END!", 4);
+    put_be32(e + 4, s_seg_frames);
+    stage_write(e, 20, true);
+    FSCloseFile(s_fs_client, s_fs_block, s_fs_file, FS_ERROR_FLAG_ALL);
+    s_seg_open = false;
+    char path[96];
+    seg_path(path, sizeof(path), s_seg_id);
+    if (!s_seg_has_frame) { /* nothing in it */
+        FSRemove(s_fs_client, s_fs_block, path, FS_ERROR_FLAG_ALL);
+        return;
+    }
+    if (s_seg_count == WR_MAX_SEGS) { /* should not happen; drop the oldest to stay bounded */
+        seg_path(path, sizeof(path), s_segs[0].id);
+        FSRemove(s_fs_client, s_fs_block, path, FS_ERROR_FLAG_ALL);
+        memmove(s_segs, s_segs + 1, sizeof(seg_t) * (WR_MAX_SEGS - 1));
+        s_seg_count--;
+    }
+    s_segs[s_seg_count++] = (seg_t) {s_seg_id, s_seg_start_us, s_seg_end_us, s_seg_keep};
+}
+
+/* Move the selected closed segments into a new folder. Returns the covered length in microseconds. */
+static uint32_t move_segments(bool keep_flag, uint32_t from_us, const char *suffix, uint32_t *out_mb) {
+    char dir[112], from[96], to[144];
+    snprintf(dir, sizeof(dir), WR_SD_DIR "/%016llX-%08X%s", (unsigned long long) OSGetTitleID(),
+             (unsigned) (OSTicksToSeconds(OSGetTime()) & 0xFFFFFFFFu), suffix);
+    FSMakeDir(s_fs_client, s_fs_block, dir, FS_ERROR_FLAG_ALL);
+    uint32_t part = 0, first_us = 0, last_us = 0, kept = 0;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < s_seg_count;) {
+        seg_t *sg = &s_segs[i];
+        bool take = keep_flag ? sg->keep : (!sg->keep && sg->end_us > from_us);
+        if (!take) {
+            i++;
+            continue;
+        }
+        seg_path(from, sizeof(from), sg->id);
+        snprintf(to, sizeof(to), "%s/part-%04u.rwu", dir, ++part);
+        FSStat st;
+        if (FSGetStat(s_fs_client, s_fs_block, from, &st, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) bytes += st.size;
+        FSRename(s_fs_client, s_fs_block, from, to, FS_ERROR_FLAG_ALL);
+        if (kept++ == 0) first_us = sg->start_us;
+        last_us = sg->end_us;
+        memmove(sg, sg + 1, sizeof(seg_t) * (s_seg_count - i - 1));
+        s_seg_count--;
+    }
+    if (out_mb) *out_mb = (uint32_t) (bytes >> 20);
+    wr_log("moved %u segments to %s", kept, dir);
+    return kept ? last_us - first_us : 0;
+}
+
+/* Delete segments that nobody keeps once they are older than the Replay window. */
+static void prune_segments(void) {
+    char path[96];
+    uint32_t newest = s_seg_count ? s_segs[s_seg_count - 1].end_us : 0;
+    for (uint32_t i = 0; i < s_seg_count;) {
+        seg_t *sg = &s_segs[i];
+        if (!sg->keep && (s_replay_window_us == 0 || newest - sg->end_us > s_replay_window_us)) {
+            seg_path(path, sizeof(path), sg->id);
+            FSRemove(s_fs_client, s_fs_block, path, FS_ERROR_FLAG_ALL);
+            memmove(sg, sg + 1, sizeof(seg_t) * (s_seg_count - i - 1));
+            s_seg_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+/* Remove leftovers from a previous session that ended abruptly (console power-off, crash). */
+static void clean_work_dir(void) {
+    FSMakeDir(s_fs_client, s_fs_block, WR_WORK_DIR, FS_ERROR_FLAG_ALL);
+    FSDirectoryHandle dh;
+    if (FSOpenDir(s_fs_client, s_fs_block, WR_WORK_DIR, &dh, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) return;
+    FSDirectoryEntry *ent = (FSDirectoryEntry *) s_stage; /* stage is idle here; FSDirectoryEntry is 356 bytes */
+    char path[320];
+    uint32_t removed = 0;
+    while (FSReadDir(s_fs_client, s_fs_block, dh, ent, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+        snprintf(path, sizeof(path), WR_WORK_DIR "/%s", ent->name);
+        if (FSRemove(s_fs_client, s_fs_block, path, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) removed++;
+    }
+    FSCloseDir(s_fs_client, s_fs_block, dh, FS_ERROR_FLAG_ALL);
+    if (removed) wr_log("removed %u leftover segments", removed);
+}
+
+static void session_open(void) {
+    if (!fs_ready()) {
+        s_file_failed = true;
+        return;
+    }
+    sd_warmup();
+    if (s_bench_requested) {
+        s_bench_requested = false;
+        notify("wiiu-recorder: testing SD speed (~1 min, 192 MB)...");
+        run_sd_bench();
+    }
+    s_fs_bytes = s_fs_us = 0;
+    clean_work_dir();
+    s_seg_count = 0;
+    s_keeping   = s_keep_at_open;
+    if (!seg_open()) {
         s_file_failed = true;
         return;
     }
     s_wr_bytes = 32;
     __atomic_store_n(&s_file_open, true, __ATOMIC_RELEASE);
-    wr_log("recording to %s", path);
+    wr_log("session open keep=%d replay_s=%u", s_keeping, s_replay_window_us / 1000000u);
 }
 
-static void writer_close(void) {
-    uint8_t *e = s_fs_small;
-    memset(e, 0, 64);
-    memcpy(e, "END!", 4);
-    put_be32(e + 4, s_written);
-    put_be32(e + 8, s_streams[0].drop_busy + s_streams[1].drop_busy + s_drop_ring + s_too_big);
-    stage_write(e, 20, true);
-    FSCloseFile(s_fs_client, s_fs_block, s_fs_file, FS_ERROR_FLAG_ALL);
+static void finish_manual(void) {
+    uint32_t mb = 0;
+    s_last_saved_us = move_segments(true, 0, "", &mb);
+    s_last_saved_mb = mb;
+    s_keeping       = false;
+    s_saved_event   = 1;
+}
+
+static void session_close(void) {
+    seg_close();
+    if (s_keeping) finish_manual();
+    s_replay_window_us = 0;
+    prune_segments(); /* window 0: removes every unkept segment */
     s_close_req = false;
     __atomic_store_n(&s_file_open, false, __ATOMIC_RELEASE);
-    wr_log("closed frames=%u bytes=%llu", s_written, (unsigned long long) s_wr_bytes);
+    wr_log("session closed frames=%u bytes=%llu", s_written, (unsigned long long) s_wr_bytes);
+}
+
+static void write_slot(ring_slot_t *slot) {
+    if (s_seg_open && s_seg_has_frame && slot->time_us - s_seg_start_us >= WR_SEG_US) {
+        seg_close();
+        prune_segments();
+        if (!seg_open()) s_file_failed = true;
+    }
+    uint8_t *r = slot->data;
+    memcpy(r, "FRAM", 4);
+    put_be32(r + 4, slot->seq);
+    put_be32(r + 8, slot->time_us);
+    put_be32(r + 12, slot->flags);
+    put_be32(r + 16, slot->size);
+    memset(r + 20, 0, 12);
+    if (slot->flags & (1u << 24)) { /* bit 24: +20 GamePad buttons (VPAD hold), +24 sticks LX LY RX RY */
+        put_be32(r + 20, slot->pad_hold);
+        memcpy(r + 24, slot->pad_sticks, 4);
+    }
+    if (s_seg_open && slot->size && stage_write(r, 32u + slot->size, false)) {
+        if (!s_seg_has_frame) s_seg_start_us = slot->time_us;
+        s_seg_has_frame = true;
+        s_seg_end_us    = slot->time_us;
+        s_seg_frames++;
+        s_written++;
+        s_wr_bytes += 32u + slot->size;
+    }
+}
+
+static bool pipeline_idle(void) {
+    return ring_used() == 0 && !s_enc_busy[0] && !s_enc_busy[1];
 }
 
 static int writer_main(int argc, void *argv) {
@@ -733,37 +927,50 @@ static int writer_main(int argc, void *argv) {
     while (!s_stop_threads) {
         if (s_open_req && !s_file_open) {
             s_open_req = false;
-            writer_open();
+            session_open();
             continue;
         }
         if (s_warm_req) {
             s_warm_req = false;
-            sd_warmup();
+            if (fs_ready()) sd_warmup();
             continue;
         }
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
-            uint8_t *r = slot->data;
-            memcpy(r, "FRAM", 4);
-            put_be32(r + 4, slot->seq);
-            put_be32(r + 8, slot->time_us);
-            put_be32(r + 12, slot->flags);
-            put_be32(r + 16, slot->size);
-            memset(r + 20, 0, 12);
-            if (slot->flags & (1u << 24)) { /* bit 24: +20 GamePad buttons (VPAD hold), +24 sticks LX LY RX RY */
-                put_be32(r + 20, slot->pad_hold);
-                memcpy(r + 24, slot->pad_sticks, 4);
-            }
-            if (slot->size && stage_write(r, 32u + slot->size, false)) {
-                s_written++;
-                s_wr_bytes += 32u + slot->size;
-            }
+            write_slot(slot);
             __atomic_store_n(&slot->state, 0u, __ATOMIC_RELEASE);
             s_wr_slot = (s_wr_slot + 1u) % WR_RING_SLOTS;
             continue;
         }
-        if (s_close_req && s_file_open && ring_used() == 0 && !s_enc_busy[0] && !s_enc_busy[1]) {
-            writer_close();
+        if (s_file_open && s_keep_req) { /* manual recording starts during Replay: keep from a fresh segment */
+            s_keep_req = false;
+            seg_close();
+            prune_segments();
+            s_keeping = true;
+            if (!seg_open()) s_file_failed = true;
+            continue;
+        }
+        if (s_file_open && s_unkeep_req) { /* manual recording stops, Replay continues */
+            s_unkeep_req = false;
+            seg_close();
+            finish_manual();
+            if (!seg_open()) s_file_failed = true;
+            continue;
+        }
+        if (s_file_open && s_save_req) { /* save the Replay window as a clip */
+            s_save_req = false;
+            seg_close();
+            uint32_t newest = s_seg_count ? s_segs[s_seg_count - 1].end_us : 0;
+            uint32_t from   = newest > s_replay_window_us ? newest - s_replay_window_us : 0;
+            uint32_t mb     = 0;
+            s_last_saved_us = move_segments(false, from, "-replay", &mb);
+            s_last_saved_mb = mb;
+            s_saved_event   = s_last_saved_us ? 2 : -1;
+            if (!seg_open()) s_file_failed = true;
+            continue;
+        }
+        if (s_close_req && s_file_open && pipeline_idle()) {
+            session_close();
             continue;
         }
         OSSleepTicks(OSMillisecondsToTicks(2));
@@ -813,59 +1020,6 @@ static bool ensure_writer(void) {
     return s_writer != NULL;
 }
 
-/* Game thread: start a recording (allocates on first use), or stop one. */
-static void begin_recording(void) {
-    bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
-    bool any     = false;
-    if (!ensure_shared()) {
-        notify("wiiu-recorder: couldn't start (not enough memory)");
-        rumble(1, true);
-        return;
-    }
-    for (uint32_t i = 0; i < 2; i++) {
-        s_streams[i].wanted = want[i] && s_seen_src[i] && ensure_stream(i, &s_last_src[i]);
-        if (want[i] && !s_streams[i].wanted) {
-            notify("wiiu-recorder: %s screen can't be recorded in this game", s_stream_name[i]);
-        }
-        any = any || s_streams[i].wanted;
-    }
-    if (!any) {
-        rumble(1, true);
-        return;
-    }
-    if (!ensure_writer() || !s_encoder[0]) {
-        /* TV encoder on core 0, GamePad encoder + writer on core 2 (the game renders on core 1). */
-        if (!s_encoder[0]) {
-            s_encoder[0] = start_thread("wiiu-recorder tv encoder", encoder_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
-            s_encoder[1] = start_thread("wiiu-recorder gamepad encoder", encoder_main, 1, OS_THREAD_ATTRIB_AFFINITY_CPU2);
-        }
-        if (!s_encoder[0] || !s_encoder[1] || !s_writer) {
-            notify("wiiu-recorder: couldn't start (not enough memory)");
-            rumble(1, true);
-            return;
-        }
-    }
-    for (uint32_t i = 0; i < 2; i++) s_streams[i].slots = s_streams[i].drop_busy = 0;
-    s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
-    s_fs_bytes = s_fs_us = 0;
-    s_rec_codec   = s_cfg_quality ? 2u : 1u;
-    s_interval_us = 1000000u / (s_cfg_fps ? s_cfg_fps : 15u);
-    s_file_failed = false;
-    s_open_req    = true;
-    s_rec         = REC_STARTING;
-    wr_log("start requested fps=%u quality=%u tv=%d gamepad=%d", s_cfg_fps, s_cfg_quality, s_streams[0].wanted,
-           s_streams[1].wanted);
-    if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
-}
-
-static void end_recording(const char *why) {
-    s_rec_end   = OSGetTime();
-    s_close_req = true;
-    s_rec       = REC_STOPPING;
-    wr_log("stop (%s)", why);
-    log_stats("final");
-}
-
 /* Retire GPU copies, free buffers each encoder finished, and hand each screen's oldest ready frame to its encoder. */
 static void advance_pipeline(void) {
     OSTime retired = GX2GetRetiredTimeStamp();
@@ -895,62 +1049,165 @@ static void advance_pipeline(void) {
     }
 }
 
-/* Start/stop requests and recording state; runs once per frame (on the first screen copied). */
+/* Game-thread side of sessions (v0.3.0). A session captures continuously; a manual recording keeps its segments,
+ * Replay keeps a rolling window that the save combo turns into a clip. */
+typedef enum { SESS_OFF, SESS_STARTING, SESS_ON, SESS_STOPPING } sess_t;
+static sess_t s_sess = SESS_OFF;
+static bool s_manual = false;          /* a manual recording is (being) kept */
+static OSTime s_manual_start = 0;
+static bool s_replay_failed = false;   /* don't retry Replay in this process after a failure */
+
+static bool start_session(bool manual) {
+    bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
+    bool any     = false;
+    if (!ensure_shared()) {
+        notify("wiiu-recorder: couldn't start (not enough memory)");
+        rumble(1, true);
+        return false;
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        s_streams[i].wanted = want[i] && s_seen_src[i] && ensure_stream(i, &s_last_src[i]);
+        if (want[i] && !s_streams[i].wanted && s_seen_src[i]) {
+            notify("wiiu-recorder: %s screen can't be recorded in this game", s_stream_name[i]);
+        }
+        any = any || s_streams[i].wanted;
+    }
+    if (!any) {
+        rumble(1, true);
+        return false;
+    }
+    if (!ensure_writer() || !s_encoder[0]) {
+        /* TV encoder on core 0, GamePad encoder + writer on core 2 (the game renders on core 1). */
+        if (!s_encoder[0]) {
+            s_encoder[0] = start_thread("wiiu-recorder tv encoder", encoder_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
+            s_encoder[1] = start_thread("wiiu-recorder gamepad encoder", encoder_main, 1, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+        }
+        if (!s_encoder[0] || !s_encoder[1] || !s_writer) {
+            notify("wiiu-recorder: couldn't start (not enough memory)");
+            rumble(1, true);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < 2; i++) s_streams[i].slots = s_streams[i].drop_busy = 0;
+    s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
+    s_rec_codec        = s_cfg_quality ? 2u : 1u;
+    s_interval_us      = 1000000u / (s_cfg_fps ? s_cfg_fps : 15u);
+    s_replay_window_us = s_cfg_replay_s * 1000000u;
+    s_keep_at_open     = manual;
+    s_manual           = manual;
+    s_file_failed      = false;
+    s_saved_event      = 0;
+    s_open_req         = true;
+    s_sess             = SESS_STARTING;
+    wr_log("session start manual=%d replay_s=%u fps=%u quality=%u tv=%d gamepad=%d", manual, s_cfg_replay_s,
+           s_cfg_fps, s_cfg_quality, s_streams[0].wanted, s_streams[1].wanted);
+    if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
+    return true;
+}
+
+static void stop_session(const char *why) {
+    s_close_req = true;
+    s_sess      = SESS_STOPPING;
+    wr_log("session stop (%s)", why);
+    log_stats("final");
+}
+
+static void manual_stop(const char *why) {
+    wr_log("recording stop (%s)", why);
+    if (s_replay_window_us) {
+        s_unkeep_req = true; /* Replay keeps running */
+        s_manual     = false;
+    } else {
+        stop_session(why);
+    }
+}
+
+/* Start/stop requests and session state; runs once per frame (on the first screen copied). Returns true while
+ * frames should be captured. */
 static bool update_recording_state(OSTime now) {
     if (s_toggle_request) {
         s_toggle_request = false;
-        if (s_cfg_enabled && s_rec == REC_IDLE) {
-            begin_recording();
-        } else if (s_rec == REC_RECORDING) {
-            end_recording("button");
+        if (!s_cfg_enabled) {
+            /* ignore */
+        } else if (s_sess == SESS_OFF) {
+            start_session(true);
+        } else if (s_sess == SESS_ON && !s_manual && !s_keep_req) {
+            s_keep_req     = true;
+            s_manual       = true;
+            s_manual_start = now;
+            notify("wiiu-recorder: recording started");
+            rumble(1, false);
+        } else if (s_sess == SESS_ON && s_manual) {
+            manual_stop("button");
         } else {
-            wr_log("combo ignored while %s", s_rec == REC_STARTING ? "starting" : "stopping");
+            wr_log("combo ignored (session %d)", s_sess);
         }
     }
-    switch (s_rec) {
-    case REC_IDLE:
-        if (s_cfg_enabled && s_cfg_prewarm && !s_prewarm_started && !s_warmed_up &&
-            OSTicksToSeconds(now - s_app_start) >= 15) {
-            s_prewarm_started = true; /* only the writer thread and a 512 KB buffer; no recording buffers */
-            if (ensure_writer()) s_warm_req = true;
-            wr_log("prewarm requested");
+    if (s_save_request) {
+        s_save_request = false;
+        if (s_sess == SESS_ON && s_replay_window_us) {
+            s_save_req = true;
+        } else {
+            notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
+        }
+    }
+    int ev = s_saved_event;
+    if (ev) {
+        s_saved_event = 0;
+        uint32_t secs = s_last_saved_us / 1000000u;
+        if (ev == 1) notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, s_last_saved_mb);
+        else if (ev == 2) notify("wiiu-recorder: Replay saved: last %u:%02u", secs / 60u, secs % 60u);
+        else notify("wiiu-recorder: nothing to save yet");
+        rumble(ev > 0 ? 2 : 1, ev < 0);
+    }
+
+    switch (s_sess) {
+    case SESS_OFF:
+        if (s_cfg_enabled && OSTicksToSeconds(now - s_app_start) >= 15) {
+            if (s_cfg_replay_s && !s_replay_failed) {
+                if (!start_session(false)) s_replay_failed = true;
+            } else if (s_cfg_prewarm && !s_prewarm_started && !s_warmed_up) {
+                s_prewarm_started = true; /* only the writer thread and a 512 KB buffer; no recording buffers */
+                if (ensure_writer()) s_warm_req = true;
+                wr_log("prewarm requested");
+            }
         }
         return false;
-    case REC_STARTING:
+    case SESS_STARTING:
         if (s_file_failed) {
-            s_rec = REC_IDLE;
+            s_sess = SESS_OFF;
+            if (!s_manual) s_replay_failed = true;
             notify("wiiu-recorder: couldn't create a file on the SD card");
             rumble(1, true);
         } else if (s_file_open) {
-            s_rec                      = REC_RECORDING;
-            s_rec_start                = now;
-            s_streams[0].next_capture  = now;
-            s_streams[1].next_capture  = now;
-            s_last_stats               = now;
-            notify("wiiu-recorder: recording started");
-            rumble(1, false);
+            s_sess                    = SESS_ON;
+            s_rec_start               = now;
+            s_manual_start            = now;
+            s_streams[0].next_capture = now;
+            s_streams[1].next_capture = now;
+            s_last_stats              = now;
+            if (s_manual) {
+                notify("wiiu-recorder: recording started");
+                rumble(1, false);
+            } else {
+                notify("wiiu-recorder: Replay on (last %u s)", s_cfg_replay_s);
+            }
         }
         return false;
-    case REC_STOPPING:
-        if (!s_file_open && !s_close_req) {
-            s_rec = REC_IDLE;
-            uint32_t secs = (uint32_t) OSTicksToSeconds(s_rec_end - s_rec_start);
-            notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, (unsigned) (s_wr_bytes >> 20));
-            rumble(2, false);
-        }
+    case SESS_STOPPING:
+        if (!s_file_open && !s_close_req) s_sess = SESS_OFF;
         return false;
-    case REC_RECORDING:
+    case SESS_ON:
         break;
     }
-    if (OSTicksToSeconds(now - s_rec_start) >= (OSTime) s_cfg_max_min * 60 || s_wr_bytes >= WR_MAX_FILE_BYTES) {
-        end_recording("limit");
-        return false;
-    }
+    if (s_manual && OSTicksToSeconds(now - s_manual_start) >= (OSTime) s_cfg_max_min * 60) manual_stop("limit");
+    if (!s_manual && !s_replay_window_us) stop_session("replay turned off");
+    if (s_file_failed) stop_session("write error");
     if (OSTicksToSeconds(now - s_last_stats) >= 10) {
         s_last_stats = now;
-        log_stats("rec");
+        log_stats(s_manual ? "rec" : "replay");
     }
-    return true;
+    return s_sess == SESS_ON;
 }
 
 /* ============================================================================================================
@@ -967,7 +1224,7 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     /* State changes once per frame: on the TV copy, or on the GamePad copy when only the GamePad is recorded or
      * the game never copies to the TV. */
     if ((idx == 0 || !s_seen_src[0] || s_cfg_screens == 1u) && !update_recording_state(now)) return;
-    if (s_rec != REC_RECORDING) return;
+    if (s_sess != SESS_ON) return;
 
     stream_t *st = &s_streams[idx];
     if (!st->wanted || now < st->next_capture) return;
@@ -980,7 +1237,7 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
         return;
     }
     if (!ensure_stream(idx, &buffer->surface)) {
-        end_recording("source changed");
+        stop_session("source changed");
         return;
     }
     copy_buf_t *dst = NULL;
@@ -1065,7 +1322,13 @@ static void reset_for_new_process(void) {
     s_stop_threads = s_open_req = s_close_req = s_file_open = s_file_failed = false;
     s_warmed_up = false;
     s_encoder[0] = s_encoder[1] = s_writer = NULL;
-    s_rec = REC_IDLE;
+    s_sess = SESS_OFF;
+    s_manual = s_replay_failed = false;
+    s_keep_req = s_unkeep_req = s_save_req = s_keeping = false;
+    s_seg_open = false;
+    s_seg_count = 0;
+    s_saved_event = 0;
+    s_save_request = false;
     s_fs_client = NULL;
     s_fs_block = NULL;
     s_fs_small = NULL;
@@ -1093,6 +1356,8 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("gamepad_rate", &s_cfg_gp_div);
     storage_get_bool("prewarm", &s_cfg_prewarm);
     storage_get_bool("buttons", &s_cfg_buttons);
+    storage_get_u32("replay", &s_cfg_replay_s);
+    storage_get_u32("save_combo", &s_cfg_save_combo);
     WUPSStorageAPI_SaveStorage(false);
 
     WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};
@@ -1100,11 +1365,17 @@ INITIALIZE_PLUGIN() {
     WUPSButtonCombo_ComboStatus status = WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS;
     WUPSButtonCombo_Error be = WUPSButtonComboAPI_AddButtonComboPressDown(
         "wiiu-recorder: record", (WUPSButtonCombo_Buttons) s_cfg_combo, on_record_combo, NULL, &s_combo_handle, &status);
-    wr_log("%s loaded config=%d combo=%d status=%d buttons=0x%X", WR_VERSION, cs, be, status, s_cfg_combo);
+    WUPSButtonCombo_ComboStatus status2 = WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS;
+    WUPSButtonCombo_Error be2 = WUPSButtonComboAPI_AddButtonComboPressDown(
+        "wiiu-recorder: save replay", (WUPSButtonCombo_Buttons) s_cfg_save_combo, on_save_combo, NULL,
+        &s_save_combo_handle, &status2);
+    wr_log("%s loaded config=%d combo=%d/%d status=%d/%d replay_s=%u", WR_VERSION, cs, be, be2, status, status2,
+           s_cfg_replay_s);
 }
 
 DEINITIALIZE_PLUGIN() {
     WUPSButtonComboAPI_RemoveButtonCombo(s_combo_handle);
+    WUPSButtonComboAPI_RemoveButtonCombo(s_save_combo_handle);
 }
 
 ON_APPLICATION_START() {
@@ -1131,8 +1402,8 @@ ON_APPLICATION_START() {
 }
 
 ON_APPLICATION_REQUESTS_EXIT() {
-    if (s_rec == REC_RECORDING || s_rec == REC_STARTING) {
-        end_recording("game exit");
+    if (s_sess == SESS_ON || s_sess == SESS_STARTING) {
+        stop_session("game exit"); /* a manual recording is moved into its folder; Replay segments are deleted */
     }
     /* Give the writer up to ~3 s to drain the ring and close the file, so the recording stays complete. */
     for (int i = 0; i < 150 && (s_file_open || s_close_req); i++) {

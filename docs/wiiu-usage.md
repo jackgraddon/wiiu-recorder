@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.2.0)
+# Using wiiu-recorder (v0.3.0)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -7,12 +7,25 @@
    during that time are ignored.
 3. Press the combo again to stop. Recordings also stop automatically after the configured length, before a file
    reaches the FAT32 size limit, or when you close the game (the file is finished first).
-4. Recordings are saved to `sd:/wiiu-recorder/<title id>-<time>.rwu`. Convert one on a PC (needs `cc` and
-   `ffmpeg`):
+4. Recordings are saved as folders: `sd:/wiiu-recorder/<title id>-<time>/part-0001.rwu, part-0002.rwu, ...`
+   (5-second parts). Convert a folder on a PC (needs `cc` and `ffmpeg`):
 
    ```sh
-   python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX.rwu
+   python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX
    ```
+
+   Older single `.rwu` files still convert the same way.
+
+## Replay
+
+Set **Replay** to 15 s – 2 min. About 15 s after a game starts, the recorder begins capturing continuously into
+`sd:/wiiu-recorder/.work/` and keeps only the last Replay length (plus up to one 5 s part). Press **MINUS + left
+stick click** to save it as a clip folder ending in `-replay`. Saving is instant: the parts are renamed, not copied.
+
+- You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
+- Replay writes to the SD card the whole time it is on (~5 MB/s for both screens at 15 fps, ~18 GB an hour), so it
+  is off by default. "Half" GamePad rate or TV-only cuts that.
+- Replay needs the recorder's game memory (~15 MB) from 15 s after launch, not just when you record.
 
    A recording of both screens produces `...-tv.mp4` and `...-gamepad.mp4`. Add `--buttons` to draw the
    recorded GamePad buttons and sticks in the corner of the TV video.
@@ -22,6 +35,8 @@
 | Setting | Options | Default |
 |---|---|---|
 | Recorder enabled | on / off | on |
+| Replay: keep the last | Off / 15 s / 30 s / 1 min / 2 min | Off |
+| Save Replay clip | any button combo | MINUS + left stick click |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
 | GamePad frame rate | Same as TV / Half | Half |
 | Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |

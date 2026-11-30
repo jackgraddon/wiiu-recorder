@@ -2,6 +2,7 @@
 """Convert a wiiu-recorder .rwu recording to MP4. Needs a C compiler (cc) and ffmpeg on PATH.
 
     python3 tools/wiiu/rwu2mp4.py recording.rwu [out.mp4] [--buttons]
+    python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX/ [--buttons]   # v0.3.0+ recording / Replay folder
 
 --buttons draws the recorded GamePad buttons and sticks onto the TV video (recordings from v0.2.0 on).
 
@@ -25,9 +26,19 @@ def ensure_tool():
                    check=True)
 
 
+def parts(src):
+    """A .rwu file, or a v0.3.0+ folder of part-NNNN.rwu segments (in order)."""
+    if src.is_dir():
+        found = sorted(src.glob("part-*.rwu"))
+        if not found:
+            sys.exit(f"{src}: no part-*.rwu files")
+        return found
+    return [src]
+
+
 def streams(src):
     """(stream id, output suffix) pairs present in the file; v1/v2 files hold the TV only."""
-    head = src.read_bytes()[:32]
+    head = parts(src)[0].read_bytes()[:32]
     version = int.from_bytes(head[4:8], "big")
     if version < 3:
         return [(0, "")]
@@ -45,14 +56,15 @@ def main():
     src = Path(args[0])
     ensure_tool()
     rc = 0
+    stem = src.name if src.is_dir() else src.stem
     for stream, suffix in streams(src):
-        out = Path(args[1]) if len(args) > 1 and suffix == "" else src.with_name(src.stem + suffix + ".mp4")
+        out = Path(args[1]) if len(args) > 1 and suffix == "" else src.parent / (stem + suffix + ".mp4")
         rc = convert(src, stream, out, buttons and stream == 0) or rc
     return rc
 
 
 def convert(src, stream, out, buttons=False):
-    cmd = [str(TOOL), str(src), str(stream)] + (["buttons"] if buttons else [])
+    cmd = [str(TOOL), "-s", str(stream)] + (["-b"] if buttons else []) + [str(p) for p in parts(src)]
     dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
     ff = subprocess.Popen(
