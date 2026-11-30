@@ -215,3 +215,14 @@ of gameplay (frames 1–1261), and changed exactly once, to a near-white frame (
 HOME Menu opened. It looks like the snapshot the system keeps for the HOME Menu / task switcher, not a per-frame
 buffer. Next: get the real per-frame source, e.g. hook `GX2CopyColorBufferToScanBuffer` (source color buffer per
 display) and/or `GX2SetTVBuffer`/`GX2SetDRCBuffer` (actual scan buffer addresses).
+
+## v0.0.15-copyhook (passed, 2026-11-30)
+
+Both patches `patched=1` all session; 5265 frames incl. two HOME Menu round-trips, no freeze. `GX2CopyColorBufferToScanBuffer`
+fires exactly once per frame per display (`copies_tv == copies_drc ≈ frames_seen`). The source buffers never changed:
+
+- TV: `image=0xf5800800 1280x720 pitch=1280 size=3686400 fmt=0x19 (R10_G10_B10_A2_UNORM) tile=4 (2D_TILED_THIN1) aa=0`
+- DRC: `image=0xf5d55800 854x480 pitch=864 size=1658880 fmt=0x19 tile=4 aa=0`
+
+So SM3DW renders each screen into one fixed, tiled 10-bit color buffer. Reading it needs detiling: the cheap path is
+a GPU copy into our own linear surface of the same format (`GX2CopySurface`), then convert/encode on the CPU.
