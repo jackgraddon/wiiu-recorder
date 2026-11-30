@@ -43,7 +43,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.1"
+#define WR_VERSION "v0.1.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -647,8 +647,7 @@ static void end_recording(const char *why) {
 /* ============================================================================================================
  * GX2 hooks (registered only in game processes)
  * ========================================================================================================== */
-DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
-    real_GX2CopyColorBufferToScanBuffer(buffer, target);
+static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     if (target != GX2_SCAN_TARGET_TV || !buffer) return;
     OSTime now = OSGetTime();
 
@@ -743,6 +742,14 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     dst->captured_at = now;
     dst->wait        = 0;
     dst->state       = BUF_QUEUED;
+}
+
+/* Our copy is queued BEFORE calling the rest of the chain: overlays drawn by other hooks of this function (Aroma's
+ * NotificationModule, other plugins) land in the color buffer after our copy, so they stay out of recordings
+ * (v0.1.1 recorded its own "recording started" notification). */
+DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
+    capture_tick(buffer, target);
+    real_GX2CopyColorBufferToScanBuffer(buffer, target);
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {

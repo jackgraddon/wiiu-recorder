@@ -370,3 +370,15 @@ Lossless q565, 640×360, 15 fps, 30 s, with two GPU copy buffers overlapping cop
   converts to a smooth 30.0 s MP4.
 - Encode 30 ms avg / 36 ms max per frame (19 ms downscale + ~11 ms q565) — ~45% of one core at 15 fps.
 - SD sustained 5.9–6.7 MB/s after the 4 MB warm-up. Game ran normally and exited cleanly.
+
+## v0.1.0–v0.1.1: usable recorder on hardware (2026-11-30)
+
+- Button combo API, WUPS config menu and storage all work on the user's Aroma (combo status 1, reset-to-defaults
+  re-registered the combo).
+- SM3DW: 19.5 s recording, 293 slots / 291+ written, 0 busy/ring drops, encode 31 ms avg.
+- **Mario Kart 8 (`000500001010EC00`) records too** (1280×720 R10G10B10A2, same pipeline): 14.9 s, 224 frames.
+  Ended by quitting the game: the exit hook drained and closed the file (END! present).
+  `screenshots/wiiu/v0.1.1-mario-kart-8.png`.
+- v0.1.0 rumble was too weak to notice; v0.1.1 added NotificationModule messages and longer pulses.
+- The "recording started" notification appeared in the recording: our copy ran after the rest of the
+  `GX2CopyColorBufferToScanBuffer` chain. v0.1.2 queues our copy before calling the chain.
