@@ -226,3 +226,14 @@ fires exactly once per frame per display (`copies_tv == copies_drc ≈ frames_se
 
 So SM3DW renders each screen into one fixed, tiled 10-bit color buffer. Reading it needs detiling: the cheap path is
 a GPU copy into our own linear surface of the same format (`GX2CopySurface`), then convert/encode on the CPU.
+
+## v0.0.16–v0.0.18: first real frame readback (passed, 2026-11-30)
+
+- v0.0.16 crashed at the first sample and v0.0.17 froze in `GX2DrawDone`. Cause: inside a WUPS plugin,
+  `MEMAllocFromDefaultHeapEx` returns Aroma mapped memory (`0x80ba1200`), which the GPU cannot write.
+- v0.0.18 allocates the linear target from the game's MEM2 exp heap (`MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2)`,
+  got `0x49901800`) and refuses anything outside `0x10000000–0x50000000`. It worked: `GX2CopySurface` from the
+  tiled TV color buffer into the linear R10G10B10A2 surface, then CPU hash.
+- 29 samples, 27 distinct hashes; centre pixel colours track gameplay (oranges/blues/black fades).
+- Cost per sample: `GX2DrawDone` wait 2.2–14.3 ms (usually ~13 ms, because it also waits for the game's own queued
+  GPU work), CPU hash of 8 rows ~0.9 ms. That is up to about one frame of stall per sample.
