@@ -248,3 +248,10 @@ decode to correct images (World 3 map, HUD, Japanese UI) with correct colours. S
 - The user noticed stutter while frames were sending (the `send()` calls run on the game thread); the GPU copy
   itself was ~2.2 ms in this run. Raw frames over the network are far too slow for video: recording needs a
   worker thread plus reduced resolution/frame rate and/or compression.
+
+## wiiload hot-reload (does not work for this probe, 2026-11-30)
+
+Sending the `.wps` with `wiiload` (port 4299, Aroma wiiload plugin) was accepted and restarted the Wii U Menu,
+but the reloaded probe logged nothing, and launching SM3DW afterwards crashed the console. Likely cause: the
+probe's static state (WHB/patch flags, FunctionPatcher handles) is not valid in the reloaded instance. Until the
+probe resets all of that on load, install by FTP to the SD card and do a full reboot.
