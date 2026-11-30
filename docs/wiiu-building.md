@@ -55,3 +55,11 @@ GitHub Actions builds the probe artifact on every push; download it from the wor
 The original `app/`, `plugin/` and `sysmod/` targets still build with devkitARM, but they are **reference code
 for this fork** and produce the original 3DS artifacts (`3ds-recorder.cia`, `rec3ds.cxi`, `rec3ds-launch.3gx`).
 See [`building.md`](building.md) for those commands.
+
+## Local build on macOS (preferred over CI)
+
+Install devkitPro's pacman package, then `sudo dkp-pacman -S wiiu-dev`. WUPS, libfunctionpatcher and wums are
+not in that repo: clone `wiiu-env/WiiUModuleSystem`, `wiiu-env/libfunctionpatcher` and
+`wiiu-env/WiiUPluginSystem` and run `sudo make install` in each (in that order) with `DEVKITPRO=/opt/devkitpro`
+and `DEVKITPPC` set. Then `make wiiu-plugin CAPTURE_HOOK=1` and copy the `.wps` to the SD card. The GitHub
+workflow is manual-only.

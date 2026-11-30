@@ -19,6 +19,7 @@
 
 #include <gx2/surface.h>
 #include <gx2/swap.h>
+#include <gx2/texture.h>
 
 #include <function_patcher/function_patching.h>
 
