@@ -361,3 +361,12 @@ Every captured frame was encoded both ways; only lossless was written. 30 s wind
 
 Decision: **lossless q565 is the default** (better quality, only ~15% bigger, faster to encode, and 15 fps lossless
 ≈ 3.6 MB/s is well within the SD's ~6.5 MB/s). Lossy stays a later option for higher frame rates/resolutions.
+
+## v0.0.31-pipeline: zero-drop recording (passed, 2026-11-30)
+
+Lossless q565, 640×360, 15 fps, 30 s, with two GPU copy buffers overlapping copy and encode.
+
+- **450 of 450 frames written, 0 drops of any kind**, ring peak 3 of 8. File 113 MB (~3.8 MB/s), END! present,
+  converts to a smooth 30.0 s MP4.
+- Encode 30 ms avg / 36 ms max per frame (19 ms downscale + ~11 ms q565) — ~45% of one core at 15 fps.
+- SD sustained 5.9–6.7 MB/s after the 4 MB warm-up. Game ran normally and exited cleanly.
