@@ -36,7 +36,7 @@ export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR := $(CURDIR)/$(BUILD)
 
 CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-export LD   := $(CC)
+export LD   := $(CXX) # libwups config items are C++
 export OFILES_SRC := $(CFILES:.c=.o)
 export OFILES := $(OFILES_SRC)
 

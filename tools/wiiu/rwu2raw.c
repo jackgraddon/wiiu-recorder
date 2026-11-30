@@ -6,6 +6,10 @@
  *
  * Frame flags: bit 0 keyframe, bits 8-15 codec (0 XOR-RLE vs previous frame, 1 q565, 2 q565 of a frame with
  * 1 low bit dropped per channel; 1 and 2 decode the same way). Prints "W H FPS" and a summary to stderr.
+ *
+ * Header v1 (probe builds): fps x1000 at +20, capture interval in source frames at +24; frame field +8 is the
+ * source frame number. Header v2 (v0.1.0+): target fps at +20, source size at +24/+28; frame field +8 is the
+ * capture time in microseconds since the recording started.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -32,13 +36,15 @@ int main(int argc, char **argv) {
     uint8_t *d = malloc((size_t) len);
     if (fread(d, 1, (size_t) len, f) != (size_t) len) return 1;
     fclose(f);
-    if (len < 32 || memcmp(d, "RWU1", 4) != 0 || be32(d + 4) != 1 || be32(d + 16) != 8) {
-        fprintf(stderr, "%s: not a v1 RGB565 .rwu file\n", argv[1]);
+    uint32_t version = len >= 32 ? be32(d + 4) : 0;
+    if (len < 32 || memcmp(d, "RWU1", 4) != 0 || (version != 1 && version != 2) || be32(d + 16) != 8) {
+        fprintf(stderr, "%s: not a v1/v2 RGB565 .rwu file\n", argv[1]);
         return 1;
     }
-    uint32_t w = be32(d + 8), h = be32(d + 12), fps_milli = be32(d + 20), interval = be32(d + 24);
+    uint32_t w = be32(d + 8), h = be32(d + 12);
+    double fps = version == 1 ? be32(d + 20) / 1000.0 / be32(d + 24) : (double) be32(d + 20);
     size_t n = (size_t) w * h;
-    fprintf(stderr, "%u %u %g\n", w, h, fps_milli / 1000.0 / interval);
+    fprintf(stderr, "%u %u %g\n", w, h, fps);
 
     uint16_t *frame = calloc(n, 2);
     int have = 0;
@@ -72,7 +78,8 @@ int main(int argc, char **argv) {
         have = 1;
         decoded++;
         codecs[codec]++;
-        uint32_t slot = (src_n - first) / interval;
+        uint32_t slot = version == 1 ? (uint32_t) ((src_n - first) / (be32(d + 20) / 1000.0 / fps) + 0.5)
+                                     : (uint32_t) ((src_n - first) * fps / 1e6 + 0.5);
         while (slots <= slot) {
             fwrite(frame, 2, n, stdout); /* host is little-endian: rgb565le */
             slots++;
@@ -80,7 +87,7 @@ int main(int argc, char **argv) {
     }
     int has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
     fprintf(stderr, "decoded %u frames (xrle %u, q565 %u, q565-q1 %u) into %u slots (%.1f s); end record %s\n",
-            decoded, codecs[0], codecs[1], codecs[2], slots, slots * interval * 1000.0 / fps_milli,
+            decoded, codecs[0], codecs[1], codecs[2], slots, slots / fps,
             has_end ? "present" : "missing");
     return 0;
 }
