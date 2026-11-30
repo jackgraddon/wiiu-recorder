@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.1.1)
+# Using wiiu-recorder (v0.1.3)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -14,11 +14,14 @@
    python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX.rwu
    ```
 
+   A recording of both screens produces `...-tv.mp4` and `...-gamepad.mp4`.
+
 ## Settings (WUPS menu: L + DPAD-DOWN + MINUS → wiiu-recorder)
 
 | Setting | Options | Default |
 |---|---|---|
 | Recorder enabled | on / off | on |
+| Screens | TV / GamePad / TV + GamePad | TV + GamePad |
 | Start / stop recording | any button combo | MINUS + right stick click |
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
@@ -27,9 +30,9 @@
 
 ## Current limits
 
-- TV image only, no GamePad screen and no audio yet.
+- No audio yet.
 - Games only: not the Wii U Menu, HOME Menu overlay, or system apps.
-- Output is downscaled to at most 640 wide (720p → 640×360, 1080p → 640×360, 480p → 427×240).
-- Needs ~11–12 MB of the game's memory for the first recording in a session; if a game doesn't have it, the
-  GamePad gives a long rumble and nothing is recorded.
+- Output is downscaled to at most 640 wide (720p → 640×360, 1080p → 640×360, GamePad 854×480 → 426×240).
+- Needs game memory for the first recording in a session: ~11 MB for the TV, ~3.3 MB more for the GamePad. If a
+  screen can't be set up, a notification says so and the other screen is still recorded.
 - Source formats supported: R10G10B10A2, RGBA8 and sRGB RGBA8 TV buffers without MSAA.

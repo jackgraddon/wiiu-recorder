@@ -43,7 +43,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.2"
+#define WR_VERSION "v0.1.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -97,12 +97,14 @@ static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
 static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 after dropping 1 low bit/channel) */
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
+static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
 
 static WUPSButtonCombo_ComboHandle s_combo_handle = {0};
 static volatile bool s_toggle_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {{0, "Lossless"}, {1, "Smaller (slightly lossy)"}};
+static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -140,6 +142,7 @@ static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     if (strcmp(item->identifier, "fps") == 0) s_cfg_fps = value;
     else if (strcmp(item->identifier, "quality") == 0) s_cfg_quality = value;
     else if (strcmp(item->identifier, "max_minutes") == 0) s_cfg_max_min = value;
+    else if (strcmp(item->identifier, "screens") == 0) s_cfg_screens = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &value, sizeof(value));
 }
 
@@ -161,6 +164,9 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemButtonCombo_AddToCategory(root, "combo", "Start / stop recording", DEFAULT_COMBO,
                                                 s_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
+                                                   index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 0,
@@ -184,6 +190,8 @@ static void config_closed(void) {
         s_cfg_quality     = 0;
         s_cfg_max_min     = 10;
         s_cfg_combo       = DEFAULT_COMBO;
+        s_cfg_screens     = 2;
+        WUPSStorageAPI_StoreItem(NULL, "screens", WUPS_STORAGE_ITEM_U32, &s_cfg_screens, sizeof(s_cfg_screens));
         WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
         WUPSStorageAPI_StoreItem(NULL, "fps", WUPS_STORAGE_ITEM_U32, &s_cfg_fps, sizeof(s_cfg_fps));
         WUPSStorageAPI_StoreItem(NULL, "quality", WUPS_STORAGE_ITEM_U32, &s_cfg_quality, sizeof(s_cfg_quality));
@@ -214,12 +222,15 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
  *   - Writer thread (core 2): drains the ring to SD with coreinit FS. The SD starts slowly (~0.6 MB/s for the
  *     first few MB), so the first recording in a process writes and deletes a 4 MB warm-up file first.
  *
- * .rwu v2 (integers big-endian):
- *   header 32 B  "RWU1", version 2, width, height, pixel format (8 = RGB565), target fps, source width,
- *                source height
+ * TV and GamePad (DRC) are separate streams with their own copy buffers and capture schedule; they share the
+ * encoder, the ring and one .rwu file.
+ *
+ * .rwu v3 (integers big-endian):
+ *   header 32 B  "RWU1", version 3, TV width, TV height, pixel format (8 = RGB565), target fps, GamePad width,
+ *                GamePad height (a stream that is not recorded has width/height 0; sizes are the downscaled ones)
  *   frame        "FRAM", sequence, time since recording start in microseconds, flags (bit 0 keyframe,
- *                bits 8-15 codec: 1 q565, 2 q565 of a frame with 1 low bit dropped per channel), payload bytes,
- *                12 reserved bytes, payload
+ *                bits 8-15 codec: 1 q565, 2 q565 of a frame with 1 low bit dropped per channel, bits 16-23 stream:
+ *                0 TV, 1 GamePad), payload bytes, 12 reserved bytes, payload
  *   end          "END!", frames written, frames dropped, 0, 0   (missing if the game was killed mid-recording)
  * ========================================================================================================== */
 #define WR_MAX_W          640u
@@ -254,15 +265,22 @@ typedef enum { REC_IDLE, REC_STARTING, REC_RECORDING, REC_STOPPING } rec_state_t
 static bool s_patched_game = false;
 static PatchedFunctionHandle s_patch_handles[2];
 
-static copy_buf_t s_bufs[2];
-static bool s_buffers_ready = false, s_buffers_failed = false;
-static uint32_t s_src_w, s_src_h, s_src_fmt, s_step, s_out_w, s_out_h;
+typedef struct {
+    copy_buf_t bufs[2];
+    bool ready, failed, wanted;
+    uint32_t src_w, src_h, src_fmt, step, out_w, out_h;
+    OSTime next_capture;
+    uint32_t slots, drop_busy;
+} stream_t;
+static stream_t s_streams[2]; /* 0 TV, 1 GamePad */
+static const char *const s_stream_name[2] = {"TV", "GamePad"};
+static bool s_shared_ready = false, s_shared_failed = false;
 static uint16_t *s_frame = NULL;
 static ring_slot_t s_ring[WR_RING_SLOTS];
 static uint32_t s_enc_slot = 0, s_wr_slot = 0;
 
 static volatile bool s_enc_busy = false;
-static uint32_t s_enc_buf = 0, s_enc_codec = 1;
+static uint32_t s_enc_stream = 0, s_enc_buf = 0, s_enc_codec = 1;
 static OSTime s_enc_time = 0;
 
 static volatile bool s_stop_threads = false;
@@ -272,12 +290,11 @@ static bool s_warmed_up = false;
 static OSThread *s_encoder = NULL, *s_writer = NULL;
 
 static rec_state_t s_rec = REC_IDLE;
-static OSTime s_rec_start = 0, s_next_capture = 0, s_rec_end = 0;
+static OSTime s_rec_start = 0, s_rec_end = 0;
 static uint32_t s_interval_us = 66666;
 static uint32_t s_rec_codec = 1;
 
 /* stats, per recording */
-static uint32_t s_slots, s_drop_busy;
 static volatile uint32_t s_drop_ring, s_too_big, s_encoded, s_enc_us_sum, s_written;
 static volatile uint64_t s_wr_bytes;
 static OSTime s_last_stats = 0;
@@ -342,33 +359,55 @@ static bool format_supported(uint32_t fmt) {
            fmt == GX2_SURFACE_FORMAT_SRGB_R8_G8_B8_A8;
 }
 
-/* Allocate everything once per process, sized from the first source buffer seen. ~11.6 MB at 720p. */
-static bool ensure_buffers(const GX2Surface *src) {
-    if (s_buffers_ready) {
-        return src->width == s_src_w && src->height == s_src_h && src->format == s_src_fmt;
+/* Frame scratch + ring: allocated once per process, on the first recording (~3.7 MB). */
+static bool ensure_shared(void) {
+    if (s_shared_ready) return true;
+    if (s_shared_failed) return false;
+    s_shared_failed = true;
+    s_frame = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
+    if (!s_frame) return false;
+    for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
+        s_ring[i].state = 0;
+        s_ring[i].data  = mem2_alloc(32u + WR_RING_CAP, 64);
+        if (!s_ring[i].data) {
+            wr_log("ring alloc failed at slot %u", i);
+            return false;
+        }
     }
-    if (s_buffers_failed) return false;
-    s_buffers_failed = true;
+    s_shared_failed = false;
+    s_shared_ready  = true;
+    return true;
+}
+
+/* A stream's two GPU copy buffers, sized from the first buffer of that screen (720p TV: 2 x 3.7 MB, 854x480
+ * GamePad: 2 x 1.6 MB). Fails (and stays failed for the process) for unsupported formats or out of memory. */
+static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
+    stream_t *st = &s_streams[idx];
+    if (st->ready) return src->width == st->src_w && src->height == st->src_h && src->format == st->src_fmt;
+    if (st->failed) return false;
+    st->failed = true;
     if (!format_supported(src->format) || src->aa != GX2_AA_MODE1X || src->width < 64 || src->height < 64) {
-        wr_log("source unsupported fmt=0x%X aa=%d %ux%u", (unsigned) src->format, (int) src->aa, src->width,
-               src->height);
+        wr_log("%s unsupported fmt=0x%X aa=%d %ux%u", s_stream_name[idx], (unsigned) src->format, (int) src->aa,
+               src->width, src->height);
         return false;
     }
-    s_src_w   = src->width;
-    s_src_h   = src->height;
-    s_src_fmt = src->format;
-    s_step    = (s_src_w + WR_MAX_W - 1u) / WR_MAX_W;
-    s_out_w   = s_src_w / s_step;
-    s_out_h   = s_src_h / s_step;
-    while (s_out_w * s_out_h > WR_MAX_PIXELS) {
-        s_step++;
-        s_out_w = s_src_w / s_step;
-        s_out_h = s_src_h / s_step;
+    st->src_w   = src->width;
+    st->src_h   = src->height;
+    st->src_fmt = src->format;
+    st->step    = (st->src_w + WR_MAX_W - 1u) / WR_MAX_W;
+    st->out_w   = st->src_w / st->step;
+    st->out_h   = st->src_h / st->step;
+    while (st->out_w * st->out_h > WR_MAX_PIXELS) {
+        st->step++;
+        st->out_w = st->src_w / st->step;
+        st->out_h = st->src_h / st->step;
     }
+    st->out_w &= ~1u; /* H.264 4:2:0 needs even sizes (854x480 GamePad / 2 = 427) */
+    st->out_h &= ~1u;
     uint32_t total = 0;
     for (uint32_t k = 0; k < 2; k++) {
-        GX2Surface *l = &s_bufs[k].surf;
-        memset(&s_bufs[k], 0, sizeof(s_bufs[k]));
+        GX2Surface *l = &st->bufs[k].surf;
+        memset(&st->bufs[k], 0, sizeof(st->bufs[k]));
         l->dim       = GX2_SURFACE_DIM_TEXTURE_2D;
         l->width     = src->width;
         l->height    = src->height;
@@ -382,39 +421,27 @@ static bool ensure_buffers(const GX2Surface *src) {
         l->image = mem2_alloc(l->imageSize, l->alignment);
         total += l->imageSize;
         if (!l->image) {
-            wr_log("copy buffer alloc failed (%u B)", l->imageSize);
+            wr_log("%s copy buffer alloc failed (%u B)", s_stream_name[idx], l->imageSize);
             return false;
         }
     }
-    s_frame = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
-    total += WR_MAX_PIXELS * 2u;
-    for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
-        s_ring[i].state = 0;
-        s_ring[i].data  = mem2_alloc(32u + WR_RING_CAP, 64);
-        total += 32u + WR_RING_CAP;
-        if (!s_ring[i].data) {
-            wr_log("ring alloc failed at slot %u", i);
-            return false;
-        }
-    }
-    if (!s_frame) return false;
-    wr_log("buffers ready src=%ux%u fmt=0x%X out=%ux%u step=%u total=%u B", s_src_w, s_src_h, s_src_fmt, s_out_w,
-           s_out_h, s_step, total);
-    s_buffers_failed = false;
-    s_buffers_ready  = true;
+    wr_log("%s ready src=%ux%u fmt=0x%X out=%ux%u step=%u bytes=%u", s_stream_name[idx], st->src_w, st->src_h,
+           st->src_fmt, st->out_w, st->out_h, st->step, total);
+    st->failed = false;
+    st->ready  = true;
     return true;
 }
 
 /* Encoder: point-sample by s_step, convert to RGB565. GPU surfaces are little-endian in memory. */
-static void downscale(const GX2Surface *lin, uint16_t mask) {
+static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t mask) {
     DCInvalidateRange(lin->image, lin->imageSize);
     const uint32_t *src = (const uint32_t *) lin->image;
     uint16_t *dst       = s_frame;
     bool ten_bit        = lin->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
-    for (uint32_t y = 0; y < s_out_h; y++) {
-        const uint32_t *row = src + (size_t) (y * s_step) * lin->pitch;
-        for (uint32_t x = 0; x < s_out_w; x++) {
-            uint32_t v = __builtin_bswap32(row[x * s_step]);
+    for (uint32_t y = 0; y < st->out_h; y++) {
+        const uint32_t *row = src + (size_t) (y * st->step) * lin->pitch;
+        for (uint32_t x = 0; x < st->out_w; x++) {
+            uint32_t v = __builtin_bswap32(row[x * st->step]);
             uint32_t r5, g6, b5;
             if (ten_bit) { /* R bits 0-9, G 10-19, B 20-29 */
                 r5 = (v & 0x3FFu) >> 5;
@@ -444,15 +471,16 @@ static int encoder_main(int argc, void *argv) {
         } else {
             OSTime t0      = OSGetTime();
             uint32_t codec = s_enc_codec;
-            downscale(&s_bufs[s_enc_buf].surf, codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
-            size_t n = codec_q565_encode((const uint8_t *) s_frame, s_out_h, s_out_w, s_out_w * 2u, slot->data + 32,
-                                         WR_RING_CAP);
+            const stream_t *st = &s_streams[s_enc_stream];
+            downscale(st, &st->bufs[s_enc_buf].surf, codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
+            size_t n = codec_q565_encode((const uint8_t *) s_frame, st->out_h, st->out_w, st->out_w * 2u,
+                                         slot->data + 32, WR_RING_CAP);
             if (n == 0) {
                 s_too_big++;
             } else {
                 slot->seq     = s_encoded + 1u;
                 slot->time_us = (uint32_t) OSTicksToMicroseconds(s_enc_time - s_rec_start);
-                slot->flags   = 1u | (codec << 8);
+                slot->flags   = 1u | (codec << 8) | (s_enc_stream << 16);
                 slot->size    = (uint32_t) n;
                 __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
                 s_enc_slot = (s_enc_slot + 1u) % WR_RING_SLOTS;
@@ -524,13 +552,13 @@ static void writer_open(void) {
     uint8_t *h = s_fs_small;
     memset(h, 0, 64);
     memcpy(h, "RWU1", 4);
-    put_be32(h + 4, 2);
-    put_be32(h + 8, s_out_w);
-    put_be32(h + 12, s_out_h);
+    put_be32(h + 4, 3);
+    put_be32(h + 8, s_streams[0].wanted ? s_streams[0].out_w : 0);
+    put_be32(h + 12, s_streams[0].wanted ? s_streams[0].out_h : 0);
     put_be32(h + 16, GX2_SURFACE_FORMAT_UNORM_R5_G6_B5);
     put_be32(h + 20, s_cfg_fps);
-    put_be32(h + 24, s_src_w);
-    put_be32(h + 28, s_src_h);
+    put_be32(h + 24, s_streams[1].wanted ? s_streams[1].out_w : 0);
+    put_be32(h + 28, s_streams[1].wanted ? s_streams[1].out_h : 0);
     if (!fs_write(h, 32)) {
         s_file_failed = true;
         return;
@@ -545,7 +573,7 @@ static void writer_close(void) {
     memset(e, 0, 64);
     memcpy(e, "END!", 4);
     put_be32(e + 4, s_written);
-    put_be32(e + 8, s_drop_busy + s_drop_ring + s_too_big);
+    put_be32(e + 8, s_streams[0].drop_busy + s_streams[1].drop_busy + s_drop_ring + s_too_big);
     fs_write(e, 20);
     FSCloseFile(s_fs_client, s_fs_block, s_fs_file, FS_ERROR_FLAG_ALL);
     s_close_req = false;
@@ -604,15 +632,32 @@ static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, OSThrea
 
 static void log_stats(const char *tag) {
     uint32_t enc = s_encoded;
-    wr_log("%s slots=%u written=%u drop_busy=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u ring=%u", tag, s_slots,
-           s_written, s_drop_busy, s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u,
-           (unsigned) (s_wr_bytes >> 20), ring_used());
+    wr_log("%s tv=%u/%u gp=%u/%u (slots/busy) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u ring=%u", tag,
+           s_streams[0].slots, s_streams[0].drop_busy, s_streams[1].slots, s_streams[1].drop_busy, s_written,
+           s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u, (unsigned) (s_wr_bytes >> 20), ring_used());
 }
 
+/* Last color buffer seen per screen (metadata copy only), so a recording can size both streams up front. */
+static GX2Surface s_last_src[2];
+static bool s_seen_src[2] = {false, false};
+
 /* Game thread: start a recording (allocates on first use), or stop one. */
-static void begin_recording(const GX2Surface *src) {
-    if (!ensure_buffers(src)) {
-        notify("wiiu-recorder: can't record this game (format or memory)");
+static void begin_recording(void) {
+    bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
+    bool any     = false;
+    if (!ensure_shared()) {
+        notify("wiiu-recorder: couldn't start (not enough memory)");
+        rumble(1, true);
+        return;
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        s_streams[i].wanted = want[i] && s_seen_src[i] && ensure_stream(i, &s_last_src[i]);
+        if (want[i] && !s_streams[i].wanted) {
+            notify("wiiu-recorder: %s screen can't be recorded in this game", s_stream_name[i]);
+        }
+        any = any || s_streams[i].wanted;
+    }
+    if (!any) {
         rumble(1, true);
         return;
     }
@@ -626,13 +671,15 @@ static void begin_recording(const GX2Surface *src) {
             return;
         }
     }
-    s_slots = s_drop_busy = s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
+    for (uint32_t i = 0; i < 2; i++) s_streams[i].slots = s_streams[i].drop_busy = 0;
+    s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
     s_rec_codec   = s_cfg_quality ? 2u : 1u;
     s_interval_us = 1000000u / (s_cfg_fps ? s_cfg_fps : 15u);
     s_file_failed = false;
     s_open_req    = true;
     s_rec         = REC_STARTING;
-    wr_log("start requested fps=%u quality=%u", s_cfg_fps, s_cfg_quality);
+    wr_log("start requested fps=%u quality=%u tv=%d gamepad=%d", s_cfg_fps, s_cfg_quality, s_streams[0].wanted,
+           s_streams[1].wanted);
     if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
 }
 
@@ -644,63 +691,67 @@ static void end_recording(const char *why) {
     log_stats("final");
 }
 
-/* ============================================================================================================
- * GX2 hooks (registered only in game processes)
- * ========================================================================================================== */
-static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
-    if (target != GX2_SCAN_TARGET_TV || !buffer) return;
-    OSTime now = OSGetTime();
-
-    /* Advance the copy buffers: retire GPU copies, free buffers the encoder finished, feed the encoder. */
+/* Retire GPU copies, free buffers the encoder finished, and hand the oldest ready frame (either screen) on. */
+static void advance_pipeline(void) {
     bool enc_busy  = __atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE);
     OSTime retired = GX2GetRetiredTimeStamp();
-    int ready      = -1;
-    for (uint32_t k = 0; k < 2; k++) {
-        copy_buf_t *b = &s_bufs[k];
-        if (b->state == BUF_GPU) {
-            if (retired >= b->ts) b->state = BUF_READY;
-            else if (++b->wait > WR_COPY_TIMEOUT) b->state = BUF_FREE;
+    copy_buf_t *oldest = NULL;
+    uint32_t oldest_stream = 0, oldest_buf = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t k = 0; k < 2; k++) {
+            copy_buf_t *b = &s_streams[i].bufs[k];
+            if (b->state == BUF_GPU) {
+                if (retired >= b->ts) b->state = BUF_READY;
+                else if (++b->wait > WR_COPY_TIMEOUT) b->state = BUF_FREE;
+            }
+            if (b->state == BUF_ENC && !enc_busy) b->state = BUF_FREE;
+            if (b->state == BUF_READY && (!oldest || b->captured_at < oldest->captured_at)) {
+                oldest        = b;
+                oldest_stream = i;
+                oldest_buf    = k;
+            }
         }
-        if (b->state == BUF_ENC && !enc_busy) b->state = BUF_FREE;
-        if (b->state == BUF_READY && (ready < 0 || b->captured_at < s_bufs[ready].captured_at)) ready = (int) k;
     }
-    if (!enc_busy && ready >= 0) {
-        s_enc_buf   = (uint32_t) ready;
-        s_enc_time  = s_bufs[ready].captured_at;
-        s_enc_codec = s_rec_codec;
-        s_bufs[ready].state = BUF_ENC;
+    if (!enc_busy && oldest) {
+        s_enc_stream  = oldest_stream;
+        s_enc_buf     = oldest_buf;
+        s_enc_time    = oldest->captured_at;
+        s_enc_codec   = s_rec_codec;
+        oldest->state = BUF_ENC;
         __atomic_store_n(&s_enc_busy, true, __ATOMIC_RELEASE);
     }
+}
 
-    /* Start/stop requests from the button combo. */
+/* Start/stop requests and recording state; runs once per frame (on the first screen copied). */
+static bool update_recording_state(OSTime now) {
     if (s_toggle_request) {
         s_toggle_request = false;
         if (s_cfg_enabled && s_rec == REC_IDLE) {
-            begin_recording(&buffer->surface);
+            begin_recording();
         } else if (s_rec == REC_RECORDING) {
             end_recording("button");
         } else {
             wr_log("combo ignored while %s", s_rec == REC_STARTING ? "starting" : "stopping");
         }
     }
-
     switch (s_rec) {
     case REC_IDLE:
-        return;
+        return false;
     case REC_STARTING:
         if (s_file_failed) {
             s_rec = REC_IDLE;
             notify("wiiu-recorder: couldn't create a file on the SD card");
             rumble(1, true);
         } else if (s_file_open) {
-            s_rec          = REC_RECORDING;
-            s_rec_start    = now;
-            s_next_capture = now;
-            s_last_stats   = now;
+            s_rec                      = REC_RECORDING;
+            s_rec_start                = now;
+            s_streams[0].next_capture  = now;
+            s_streams[1].next_capture  = now;
+            s_last_stats               = now;
             notify("wiiu-recorder: recording started");
             rumble(1, false);
         }
-        return;
+        return false;
     case REC_STOPPING:
         if (!s_file_open && !s_close_req) {
             s_rec = REC_IDLE;
@@ -708,33 +759,52 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
             notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, (unsigned) (s_wr_bytes >> 20));
             rumble(2, false);
         }
-        return;
+        return false;
     case REC_RECORDING:
         break;
     }
-
     if (OSTicksToSeconds(now - s_rec_start) >= (OSTime) s_cfg_max_min * 60 || s_wr_bytes >= WR_MAX_FILE_BYTES) {
         end_recording("limit");
-        return;
+        return false;
     }
     if (OSTicksToSeconds(now - s_last_stats) >= 10) {
         s_last_stats = now;
         log_stats("rec");
     }
-    if (now < s_next_capture) return;
-    s_next_capture += OSMicrosecondsToTicks(s_interval_us);
-    if (s_next_capture < now) s_next_capture = now + OSMicrosecondsToTicks(s_interval_us); /* game ran slow */
-    s_slots++;
-    if (!ensure_buffers(&buffer->surface)) {
+    return true;
+}
+
+/* ============================================================================================================
+ * GX2 hooks (registered only in game processes)
+ * ========================================================================================================== */
+static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
+    if (!buffer || (target != GX2_SCAN_TARGET_TV && target != GX2_SCAN_TARGET_DRC)) return;
+    uint32_t idx = target == GX2_SCAN_TARGET_TV ? 0u : 1u;
+    OSTime now   = OSGetTime();
+    s_last_src[idx] = buffer->surface;
+    s_seen_src[idx] = true;
+
+    advance_pipeline();
+    /* State changes once per frame: on the TV copy, or on the GamePad copy when only the GamePad is recorded or
+     * the game never copies to the TV. */
+    if ((idx == 0 || !s_seen_src[0] || s_cfg_screens == 1u) && !update_recording_state(now)) return;
+    if (s_rec != REC_RECORDING) return;
+
+    stream_t *st = &s_streams[idx];
+    if (!st->wanted || now < st->next_capture) return;
+    st->next_capture += OSMicrosecondsToTicks(s_interval_us);
+    if (st->next_capture < now) st->next_capture = now + OSMicrosecondsToTicks(s_interval_us); /* game ran slow */
+    st->slots++;
+    if (!ensure_stream(idx, &buffer->surface)) {
         end_recording("source changed");
         return;
     }
     copy_buf_t *dst = NULL;
     for (uint32_t k = 0; k < 2 && !dst; k++) {
-        if (s_bufs[k].state == BUF_FREE) dst = &s_bufs[k];
+        if (st->bufs[k].state == BUF_FREE) dst = &st->bufs[k];
     }
     if (!dst) {
-        s_drop_busy++;
+        st->drop_busy++;
         return;
     }
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
@@ -754,11 +824,14 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
-    for (uint32_t k = 0; k < 2; k++) {
-        if (s_bufs[k].state == BUF_QUEUED) {
-            /* The swap submitted the command buffer holding our copy; its timestamp tells us when it is done. */
-            s_bufs[k].ts    = GX2GetLastSubmittedTimeStamp();
-            s_bufs[k].state = BUF_GPU;
+    for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t k = 0; k < 2; k++) {
+            copy_buf_t *b = &s_streams[i].bufs[k];
+            if (b->state == BUF_QUEUED) {
+                /* The swap submitted the command buffer holding our copy; its timestamp says when it is done. */
+                b->ts    = GX2GetLastSubmittedTimeStamp();
+                b->state = BUF_GPU;
+            }
         }
     }
 }
@@ -777,9 +850,11 @@ static void reset_for_new_process(void) {
         s_patch_handles[i] = 0;
     }
     s_patched_game = false;
-    memset(s_bufs, 0, sizeof(s_bufs));
+    memset(s_streams, 0, sizeof(s_streams));
+    memset(s_last_src, 0, sizeof(s_last_src));
+    s_seen_src[0] = s_seen_src[1] = false;
+    s_shared_ready = s_shared_failed = false;
     memset(s_ring, 0, sizeof(s_ring));
-    s_buffers_ready = s_buffers_failed = false;
     s_frame = NULL;
     s_enc_slot = s_wr_slot = 0;
     s_enc_busy = false;
@@ -807,6 +882,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("quality", &s_cfg_quality);
     storage_get_u32("max_minutes", &s_cfg_max_min);
     storage_get_u32("combo", &s_cfg_combo);
+    storage_get_u32("screens", &s_cfg_screens);
     WUPSStorageAPI_SaveStorage(false);
 
     WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};

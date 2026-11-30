@@ -9,7 +9,10 @@
  *
  * Header v1 (probe builds): fps x1000 at +20, capture interval in source frames at +24; frame field +8 is the
  * source frame number. Header v2 (v0.1.0+): target fps at +20, source size at +24/+28; frame field +8 is the
- * capture time in microseconds since the recording started.
+ * capture time in microseconds since the recording started. Header v3 (v0.1.3+): TV size at +8/+12, GamePad size
+ * at +24/+28 (0 = not recorded); frame flags bits 16-23 = stream (0 TV, 1 GamePad). Pass the stream to decode:
+ *
+ *   dist/rwu2raw rec.rwu 1 | ffmpeg ...     # GamePad
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -22,7 +25,7 @@ static uint32_t be32(const uint8_t *p) { return (uint32_t) p[0] << 24 | (uint32_
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s rec.rwu > out.raw\n", argv[0]);
+        fprintf(stderr, "usage: %s rec.rwu [stream: 0 TV, 1 GamePad] > out.raw\n", argv[0]);
         return 1;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -37,11 +40,20 @@ int main(int argc, char **argv) {
     if (fread(d, 1, (size_t) len, f) != (size_t) len) return 1;
     fclose(f);
     uint32_t version = len >= 32 ? be32(d + 4) : 0;
-    if (len < 32 || memcmp(d, "RWU1", 4) != 0 || (version != 1 && version != 2) || be32(d + 16) != 8) {
-        fprintf(stderr, "%s: not a v1/v2 RGB565 .rwu file\n", argv[1]);
+    if (len < 32 || memcmp(d, "RWU1", 4) != 0 || (version < 1 || version > 3) || be32(d + 16) != 8) {
+        fprintf(stderr, "%s: not a v1-v3 RGB565 .rwu file\n", argv[1]);
         return 1;
     }
+    uint32_t want_stream = argc > 2 ? (uint32_t) atoi(argv[2]) : 0;
     uint32_t w = be32(d + 8), h = be32(d + 12);
+    if (version >= 3 && want_stream == 1) {
+        w = be32(d + 24);
+        h = be32(d + 28);
+    }
+    if (w == 0 || h == 0) {
+        fprintf(stderr, "stream %u was not recorded\n", want_stream);
+        return 2;
+    }
     double fps = version == 1 ? be32(d + 20) / 1000.0 / be32(d + 24) : (double) be32(d + 20);
     size_t n = (size_t) w * h;
     fprintf(stderr, "%u %u %g\n", w, h, fps);
@@ -58,6 +70,7 @@ int main(int argc, char **argv) {
         }
         const uint8_t *payload = d + pos + 32;
         pos += 32 + size;
+        if (((flags >> 16) & 0xFF) != want_stream) continue;
         uint32_t codec = (flags >> 8) & 0xFF;
         int key        = flags & 1;
         int rc;

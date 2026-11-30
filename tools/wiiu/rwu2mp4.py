@@ -23,11 +23,32 @@ def ensure_tool():
                    check=True)
 
 
+def streams(src):
+    """(stream id, output suffix) pairs present in the file; v1/v2 files hold the TV only."""
+    head = src.read_bytes()[:32]
+    version = int.from_bytes(head[4:8], "big")
+    if version < 3:
+        return [(0, "")]
+    found = []
+    if int.from_bytes(head[8:12], "big"):
+        found.append((0, "-tv"))
+    if int.from_bytes(head[24:28], "big"):
+        found.append((1, "-gamepad"))
+    return found
+
+
 def main():
     src = Path(sys.argv[1])
-    out = Path(sys.argv[2]) if len(sys.argv) > 2 else src.with_suffix(".mp4")
     ensure_tool()
-    dec = subprocess.Popen([str(TOOL), str(src)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    rc = 0
+    for stream, suffix in streams(src):
+        out = Path(sys.argv[2]) if len(sys.argv) > 2 and suffix == "" else src.with_name(src.stem + suffix + ".mp4")
+        rc = convert(src, stream, out) or rc
+    return rc
+
+
+def convert(src, stream, out):
+    dec = subprocess.Popen([str(TOOL), str(src), str(stream)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
     ff = subprocess.Popen(
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
