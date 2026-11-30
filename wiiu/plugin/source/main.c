@@ -40,7 +40,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.20-sendthread");
+WUPS_PLUGIN_VERSION("v0.0.21-nowait");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -179,31 +179,43 @@ static bool ensure_linear(const GX2Surface *src) {
     return true;
 }
 
-static void sample_tv(const GX2ColorBuffer *buffer, uint32_t n) {
+/* v0.0.21: the game thread no longer waits for the GPU (v0.0.18-v0.0.20 called GX2DrawDone, a 2-14 ms stall).
+ * It only queues the copy. The swap hook records the GPU timestamp of the command buffer that contains it, and
+ * a later frame hands the buffer to the worker once GX2GetRetiredTimeStamp() shows the GPU has finished. */
+typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
+
+static volatile copy_phase_t s_copy_phase = COPY_IDLE;
+static OSTime s_copy_ts                   = 0;
+static uint32_t s_copy_n                  = 0;
+static uint32_t s_copy_wait_frames        = 0;
+static bool s_copy_send                   = false;
+#define WR_COPY_TIMEOUT_FRAMES 120u
+
+static bool issue_copy(const GX2ColorBuffer *buffer, uint32_t n, bool send) {
     const GX2Surface *src = &buffer->surface;
     if (src->aa != GX2_AA_MODE1X || !ensure_linear(src)) {
-        probe_log("sample skip aa=%d ready=%d", (int) src->aa, s_linear_ready ? 1 : 0);
-        return;
-    }
-
-    bool first = !s_logged_first_copy;
-    if (first) {
-        probe_log("step copy src=%p mip=%u slice=%u", src->image, buffer->viewMip, buffer->viewFirstSlice);
+        probe_log("copy skip aa=%d ready=%d", (int) src->aa, s_linear_ready ? 1 : 0);
+        return false;
     }
     OSTime t0 = OSGetTime();
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
     GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
-    if (first) {
-        probe_log("step drawdone");
-    }
-    GX2DrawDone();
     OSTime t1 = OSGetTime();
-    if (first) {
+    if (!s_logged_first_copy) {
         s_logged_first_copy = true;
-        probe_log("step hash");
+        probe_log("copy first queued src=%p issue_us=%u", src->image, (unsigned) OSTicksToMicroseconds(t1 - t0));
     }
-    DCInvalidateRange(s_linear.image, s_linear.imageSize);
+    s_copy_n           = n;
+    s_copy_send        = send;
+    s_copy_wait_frames = 0;
+    s_copy_phase       = COPY_QUEUED;
+    return true;
+}
 
+/* Runs on the worker thread after the GPU has retired the copy. */
+static void analyse_linear(uint32_t n, uint32_t wait_frames) {
+    OSTime t0 = OSGetTime();
+    DCInvalidateRange(s_linear.image, s_linear.imageSize);
     uint32_t stride = s_linear.pitch * 4u; /* R10G10B10A2 is 32 bits per pixel */
     uint32_t hash   = 2166136261u;         /* FNV-1a */
     for (uint32_t i = 0; i < WR_HASH_ROWS; i++) {
@@ -215,13 +227,10 @@ static void sample_tv(const GX2ColorBuffer *buffer, uint32_t n) {
     }
     uint32_t px = ((const uint32_t *) ((const uint8_t *) s_linear.image +
                                        (size_t) (s_linear.height / 2u) * stride))[s_linear.width / 2u];
-    /* R10G10B10A2_UNORM, little-endian bit order: R in bits 0-9, G 10-19, B 20-29, A 30-31. Byte-swap first. */
-    uint32_t le = __builtin_bswap32(px);
-    OSTime t2   = OSGetTime();
-    probe_log("sample tv n=%u frame=%u hash=%08X centre=%08X rgb8=%02X%02X%02X gpu_us=%u hash_us=%u", n,
-              s_state.frames_seen, hash, px, (le & 0x3FF) >> 2, ((le >> 10) & 0x3FF) >> 2,
-              ((le >> 20) & 0x3FF) >> 2, (unsigned) OSTicksToMicroseconds(t1 - t0),
-              (unsigned) OSTicksToMicroseconds(t2 - t1));
+    uint32_t le = __builtin_bswap32(px); /* GPU little-endian: R bits 0-9, G 10-19, B 20-29 */
+    probe_log("sample tv n=%u hash=%08X rgb8=%02X%02X%02X wait_frames=%u worker_us=%u", n, hash,
+              (le & 0x3FF) >> 2, ((le >> 10) & 0x3FF) >> 2, ((le >> 20) & 0x3FF) >> 2, wait_frames,
+              (unsigned) OSTicksToMicroseconds(OSGetTime() - t0));
 }
 
 /* v0.0.20: stream a few complete TV frames to a PC for visual verification, from a low-priority worker thread so
@@ -243,6 +252,9 @@ static uint8_t *s_send_stack      = NULL;
 static volatile bool s_send_busy  = false; /* set by game thread, cleared by worker */
 static volatile bool s_send_stop  = false;
 static uint32_t s_frames_requested = 0;
+static uint32_t s_job_n            = 0; /* written by the game thread before s_send_busy is raised */
+static uint32_t s_job_wait         = 0;
+static bool s_job_send             = false;
 
 static void put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t) (v >> 24);
@@ -301,7 +313,10 @@ static int send_thread_main(int argc, void *argv) {
     uint32_t done = 0;
     while (!s_send_stop) {
         if (s_send_busy) {
-            send_one_frame(++done);
+            analyse_linear(s_job_n, s_job_wait);
+            if (s_job_send) {
+                send_one_frame(++done);
+            }
             __atomic_store_n(&s_send_busy, false, __ATOMIC_RELEASE);
         } else {
             OSSleepTicks(OSMillisecondsToTicks(10));
@@ -352,22 +367,47 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     if (idx != 0 || !buffer) {
         return;
     }
-    if (__atomic_load_n(&s_send_busy, __ATOMIC_ACQUIRE)) {
-        return; /* the worker is still reading the linear buffer; do not overwrite it */
+
+    if (s_copy_phase == COPY_IN_FLIGHT) {
+        s_copy_wait_frames++;
+        if (GX2GetRetiredTimeStamp() >= s_copy_ts) {
+            /* The GPU has finished writing the linear buffer: hand it to the worker. */
+            s_job_n      = s_copy_n;
+            s_job_wait   = s_copy_wait_frames;
+            s_job_send   = s_copy_send;
+            s_copy_phase = COPY_IDLE;
+            __atomic_store_n(&s_send_busy, true, __ATOMIC_RELEASE);
+        } else if (s_copy_wait_frames > WR_COPY_TIMEOUT_FRAMES) {
+            probe_log("copy timeout n=%u ts=%llu retired=%llu", s_copy_n, (unsigned long long) s_copy_ts,
+                      (unsigned long long) GX2GetRetiredTimeStamp());
+            s_copy_phase = COPY_IDLE;
+        }
+        return;
     }
+    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_send_busy, __ATOMIC_ACQUIRE)) {
+        return; /* a copy is queued, or the worker still owns the linear buffer */
+    }
+
     bool want_frame = s_frames_requested < WR_FRAME_COUNT && n >= WR_FRAME_FIRST &&
                       (n - WR_FRAME_FIRST) % WR_FRAME_SPACING == 0;
-    if (want_frame || (n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1)) {
-        sample_tv(buffer, n);
-        if (want_frame && s_linear_ready && ensure_send_thread()) {
-            s_frames_requested++;
-            __atomic_store_n(&s_send_busy, true, __ATOMIC_RELEASE);
-        }
+    if (!want_frame && !(n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1)) {
+        return;
+    }
+    if (!ensure_send_thread()) {
+        return;
+    }
+    if (issue_copy(buffer, n, want_frame) && want_frame) {
+        s_frames_requested++;
     }
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
+    if (s_copy_phase == COPY_QUEUED) {
+        /* The swap submitted the command buffer holding our copy; its timestamp tells us when it is done. */
+        s_copy_ts    = GX2GetLastSubmittedTimeStamp();
+        s_copy_phase = COPY_IN_FLIGHT;
+    }
     if (!s_hook_seen) {
         s_hook_seen = true;
         probe_log("gx2_hook_first_call upid=%u title=0x%016llX", OSGetUPID(),
@@ -410,6 +450,7 @@ static void reset_title_patch(void) {
     s_send_busy        = false;
     s_send_stop        = false;
     s_frames_requested = 0;
+    s_copy_phase       = COPY_IDLE;
 }
 
 static void install_title_patch(void) {
