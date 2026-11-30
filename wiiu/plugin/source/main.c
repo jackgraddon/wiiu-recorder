@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.14-hash");
+WUPS_PLUGIN_VERSION("v0.0.15-copyhook");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -110,42 +110,23 @@ static void probe_log(const char *fmt, ...) {
 static bool s_hook_seen = false;
 
 #define WR_META_LOG_INTERVAL 60u
-#define WR_HASH_ROWS 8u
 
-/* Read-only sample: GX2GetLastFrame describes the last presented scan buffer (linear RGBA8 on hardware, see
- * v0.0.13). Hash WR_HASH_ROWS evenly spaced rows plus the centre pixel so we can tell whether the buffer
- * contents change between samples. No copies, no writes. */
-static void log_scan_sample(const char *name, GX2ScanTarget target) {
-    GX2Texture tex;
-    memset(&tex, 0, sizeof(tex));
-    GX2GetLastFrame(target, &tex);
-    const GX2Surface *sf = &tex.surface;
-    if (!sf->image || sf->tileMode != GX2_TILE_MODE_LINEAR_ALIGNED || sf->height == 0 || sf->pitch == 0 ||
-        (uint64_t) sf->pitch * 4u * sf->height > sf->imageSize) {
-        probe_log("scanbuf %s skip image=%p tile=%d w=%u h=%u", name, sf->image, (int) sf->tileMode, sf->width,
-                  sf->height);
-        return;
+/* v0.0.15: GX2GetLastFrame turned out to be a frozen HOME-Menu snapshot (v0.0.14), so observe the per-frame
+ * copy from the game's color buffer to each scan buffer instead. Metadata only; no pixel reads. */
+static uint32_t s_copy_calls[2];
+
+DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
+    real_GX2CopyColorBufferToScanBuffer(buffer, target);
+    uint32_t idx = (target == GX2_SCAN_TARGET_DRC) ? 1u : 0u;
+    uint32_t n   = ++s_copy_calls[idx];
+    if (n % WR_META_LOG_INTERVAL == 1 && buffer) {
+        const GX2Surface *sf = &buffer->surface;
+        probe_log("copy %s n=%u frame=%u buf=%p image=%p size=%u %ux%u pitch=%u fmt=0x%X tile=%d aa=%d "
+                  "swizzle=0x%X slices=%u",
+                  idx ? "drc" : "tv", n, s_state.frames_seen, (const void *) buffer, sf->image, sf->imageSize,
+                  sf->width, sf->height, sf->pitch, (unsigned) sf->format, (int) sf->tileMode, (int) sf->aa,
+                  (unsigned) sf->swizzle, (unsigned) buffer->viewNumSlices);
     }
-
-    OSTime t0       = OSGetTime();
-    uint32_t stride = sf->pitch * 4u;
-    uint32_t hash   = 2166136261u; /* FNV-1a */
-    for (uint32_t i = 0; i < WR_HASH_ROWS; i++) {
-        uint32_t y         = (sf->height - 1u) * i / (WR_HASH_ROWS - 1u);
-        const uint8_t *row = (const uint8_t *) sf->image + (size_t) y * stride;
-        DCInvalidateRange((void *) row, sf->width * 4u);
-        for (uint32_t x = 0; x < sf->width * 4u; x++) {
-            hash = (hash ^ row[x]) * 16777619u;
-        }
-    }
-    const uint32_t *centre =
-        (const uint32_t *) ((const uint8_t *) sf->image + (size_t) (sf->height / 2u) * stride) + sf->width / 2u;
-    DCInvalidateRange((void *) centre, 4);
-    uint32_t px = *centre;
-    OSTime t1   = OSGetTime();
-
-    probe_log("scanbuf %s image=%p %ux%u hash=%08X centre=%08X us=%u frame=%u", name, sf->image, sf->width,
-              sf->height, hash, px, (unsigned) OSTicksToMicroseconds(t1 - t0), s_state.frames_seen);
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
@@ -156,29 +137,32 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
                   (unsigned long long) OSGetTitleID());
     }
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
-    if (s_state.frames_seen % WR_META_LOG_INTERVAL == 1) {
-        log_scan_sample("tv", GX2_SCAN_TARGET_TV);
-        log_scan_sample("drc", GX2_SCAN_TARGET_DRC);
-    }
 }
 
-/* GX2SwapScanBuffers is a system-library export, not a function in the game's RPX. The executable-by-name
- * patch type below fails to resolve it (fp_add reports patched=0), so use the library-export patch type.
+/* Both are system-library exports, so use the library-export patch type (executable-by-name fails to resolve).
  * Registration is already gated to the target title in ON_APPLICATION_START(), so no UPID filter is needed. */
-static function_replacement_data_t s_gx2_patch = REPLACE_FUNCTION_FOR_PROCESS(
-    GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL);
+static function_replacement_data_t s_gx2_patches[] = {
+    REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL),
+    REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer, LIBRARY_GX2, GX2CopyColorBufferToScanBuffer,
+                                 FP_TARGET_PROCESS_ALL),
+};
+#define WR_PATCH_COUNT (sizeof(s_gx2_patches) / sizeof(s_gx2_patches[0]))
 
-static PatchedFunctionHandle s_gx2_patch_handle = 0;
+static PatchedFunctionHandle s_gx2_patch_handles[WR_PATCH_COUNT];
 static bool s_gx2_patch_added = false;
 
 static void reset_title_patch(void) {
     /* Handles and flags survive the backend's process/title re-entry, so drop the old process's state. */
-    if (s_gx2_patch_handle) {
-        FunctionPatcher_RemoveFunctionPatch(s_gx2_patch_handle);
-        s_gx2_patch_handle = 0;
+    for (size_t i = 0; i < WR_PATCH_COUNT; i++) {
+        if (s_gx2_patch_handles[i]) {
+            FunctionPatcher_RemoveFunctionPatch(s_gx2_patch_handles[i]);
+            s_gx2_patch_handles[i] = 0;
+        }
     }
     s_gx2_patch_added = false;
     s_hook_seen       = false;
+    s_copy_calls[0]   = 0;
+    s_copy_calls[1]   = 0;
 }
 
 static void install_title_patch(void) {
@@ -192,19 +176,27 @@ static void install_title_patch(void) {
         return;
     }
 
-    bool patched = false;
-    status = FunctionPatcher_AddFunctionPatch(&s_gx2_patch, &s_gx2_patch_handle, &patched);
-    probe_log("fp_add status=%d patched=%d handle=%u", status, patched, s_gx2_patch_handle);
-    s_gx2_patch_added = (status == FUNCTION_PATCHER_RESULT_SUCCESS);
+    bool all_ok = true;
+    for (size_t i = 0; i < WR_PATCH_COUNT; i++) {
+        bool patched = false;
+        status = FunctionPatcher_AddFunctionPatch(&s_gx2_patches[i], &s_gx2_patch_handles[i], &patched);
+        probe_log("fp_add[%u] status=%d patched=%d handle=%u", (unsigned) i, status, patched,
+                  s_gx2_patch_handles[i]);
+        all_ok = all_ok && (status == FUNCTION_PATCHER_RESULT_SUCCESS);
+    }
+    s_gx2_patch_added = all_ok;
 }
 
 static void log_patch_state(void) {
-    if (!s_gx2_patch_handle) {
-        return;
+    for (size_t i = 0; i < WR_PATCH_COUNT; i++) {
+        if (!s_gx2_patch_handles[i]) {
+            continue;
+        }
+        bool patched = false;
+        FunctionPatcherStatus status = FunctionPatcher_IsFunctionPatched(s_gx2_patch_handles[i], &patched);
+        probe_log("fp_is_patched[%u] status=%d patched=%d copies_tv=%u copies_drc=%u", (unsigned) i, status,
+                  patched, s_copy_calls[0], s_copy_calls[1]);
     }
-    bool patched = false;
-    FunctionPatcherStatus status = FunctionPatcher_IsFunctionPatched(s_gx2_patch_handle, &patched);
-    probe_log("fp_is_patched status=%d patched=%d", status, patched);
 }
 #endif
 
