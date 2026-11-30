@@ -536,3 +536,11 @@ every frame (~50/s), no MSAA. The counters it updated were visible from the game
 memory is shared between processes. The game's writer kept running in the background (drained its ring). v0.4.3's
 audio ring: `dropped=0` for the whole session. Plan: a small HOME-process capture (its own GPU copy buffers from its
 own heap, CPU downscale into frames in plugin-shared memory) feeding the game process's encoders and writer.
+
+## v0.5.1: recording through the HOME Menu (partly working, 2026-11-30)
+
+Four HOME visits during a recording in SM3DW, no freeze, no allocation failures in the HOME process (TV + GamePad
+copy buffers fit), downscale ≤ 10 ms. **GamePad: every HOME frame recorded** (70, 59, 65, 36 per visit).
+**TV: only the first HOME frame per visit** (then 69, 58, 64, 35 dropped): the TV encoder thread (core 0, priority
+31) stopped consuming while the game was in the background, while the core-2 GamePad encoder kept going. v0.5.2 lets
+either encoder take either screen's HOME frame. Session closed cleanly on game exit from HOME.

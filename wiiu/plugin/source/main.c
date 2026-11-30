@@ -47,7 +47,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.1"
+#define WR_VERSION "v0.5.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -617,10 +617,17 @@ static int encoder_main(int argc, void *argv) {
     (void) argv;
     uint32_t idx = (uint32_t) argc; /* 0 TV, 1 GamePad */
     while (!s_stop_threads) {
-        if (__atomic_load_n(&s_xf[idx].state, __ATOMIC_ACQUIRE) == 1u) { /* a HOME Menu frame */
-            encode_xframe(idx, &s_xf[idx]);
-            continue;
+        /* HOME Menu frames: either encoder takes either screen's frame (v0.5.1: the TV encoder on core 0 encoded one
+         * HOME frame and then stalled while the game was in the background; the core-2 encoder kept going). */
+        bool did = false;
+        for (uint32_t k = 0; k < 2 && !did; k++) {
+            uint32_t one = 1u;
+            if (__atomic_compare_exchange_n(&s_xf[k].state, &one, 3u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                encode_xframe(k, &s_xf[k]);
+                did = true;
+            }
         }
+        if (did) continue;
         if (!__atomic_load_n(&s_enc_busy[idx], __ATOMIC_ACQUIRE)) {
             OSSleepTicks(OSMillisecondsToTicks(2));
             continue;
