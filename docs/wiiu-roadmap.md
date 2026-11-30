@@ -11,6 +11,8 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
 
 ## Later / polish
 
+- **Bookmarks:** pressing the clip combo during a long recording could also store a marker in the recording, so the
+  converter can cut highlight clips later without extra SD writes.
 - **Controller overlay polish + themes.** The v0.2.0 `--buttons` overlay works but looks rough. Make it look good,
   and let people make their own themes (e.g. a theme file with a background image, button positions/shapes and
   colors), applied by the converter. Also cover Pro Controller / Wii Remote input (KPAD), not just the GamePad.

@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.1"
+#define WR_VERSION "v0.3.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -785,18 +785,69 @@ static void seg_close(void) {
     s_segs[s_seg_count++] = (seg_t) {s_seg_id, s_seg_start_us, s_seg_end_us, s_seg_keep};
 }
 
-/* Move the selected closed segments into a new folder. Returns the covered length in microseconds. */
-static uint32_t move_segments(bool keep_flag, uint32_t from_us, const char *suffix, uint32_t *out_mb) {
-    char dir[112], from[96], to[144];
-    snprintf(dir, sizeof(dir), WR_SD_DIR "/%016llX-%08X%s", (unsigned long long) OSGetTitleID(),
+/* Parts that already left WR_WORK_DIR (into a clip or recording folder) but may still be needed by a later
+ * Replay save. v0.3.1 lost that history: a clip saved soon after another, or during a recording, came out short
+ * (0:14 instead of 0:30). Such parts are now copied from where they went. */
+typedef struct {
+    uint32_t start_us, end_us;
+    char path[144];
+} moved_t;
+#define WR_MAX_MOVED 48u
+static moved_t s_moved[WR_MAX_MOVED];
+static uint32_t s_moved_count = 0;
+
+static void remember_moved(uint32_t start_us, uint32_t end_us, const char *path) {
+    if (s_moved_count == WR_MAX_MOVED) {
+        memmove(s_moved, s_moved + 1, sizeof(moved_t) * (WR_MAX_MOVED - 1));
+        s_moved_count--;
+    }
+    moved_t *m  = &s_moved[s_moved_count++];
+    m->start_us = start_us;
+    m->end_us   = end_us;
+    snprintf(m->path, sizeof(m->path), "%s", path);
+}
+
+/* Copy a file with the stage buffer (idle while segments are being moved). */
+static bool copy_file(const char *from, const char *to, uint64_t *bytes) {
+    FSFileHandle in = 0, out = 0;
+    if (FSOpenFile(s_fs_client, s_fs_block, from, "r", &in, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) return false;
+    if (FSOpenFile(s_fs_client, s_fs_block, to, "w", &out, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
+        FSCloseFile(s_fs_client, s_fs_block, in, FS_ERROR_FLAG_ALL);
+        return false;
+    }
+    bool ok = true;
+    for (;;) {
+        int32_t n = FSReadFile(s_fs_client, s_fs_block, s_stage, 1, WR_IO_CHUNK, in, 0, FS_ERROR_FLAG_ALL);
+        if (n <= 0) {
+            ok = n == 0;
+            break;
+        }
+        if (FSWriteFile(s_fs_client, s_fs_block, s_stage, 1, (uint32_t) n, out, 0, FS_ERROR_FLAG_ALL) != n) {
+            ok = false;
+            break;
+        }
+        *bytes += (uint32_t) n;
+    }
+    FSCloseFile(s_fs_client, s_fs_block, out, FS_ERROR_FLAG_ALL);
+    FSCloseFile(s_fs_client, s_fs_block, in, FS_ERROR_FLAG_ALL);
+    return ok;
+}
+
+static void make_clip_dir(char *dir, size_t n, const char *suffix) {
+    snprintf(dir, n, WR_SD_DIR "/%016llX-%08X%s", (unsigned long long) OSGetTitleID(),
              (unsigned) (OSTicksToSeconds(OSGetTime()) & 0xFFFFFFFFu), suffix);
     FSMakeDir(s_fs_client, s_fs_block, dir, FS_ERROR_FLAG_ALL);
-    uint32_t part = 0, first_us = 0, last_us = 0, kept = 0;
+}
+
+/* Manual recording: move every kept segment into a new folder. Returns the covered length in microseconds. */
+static uint32_t move_kept_segments(uint32_t *out_mb) {
+    char dir[112], from[96], to[144];
+    make_clip_dir(dir, sizeof(dir), "");
+    uint32_t part = 0, first_us = 0, last_us = 0;
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < s_seg_count;) {
         seg_t *sg = &s_segs[i];
-        bool take = keep_flag ? sg->keep : (!sg->keep && sg->end_us > from_us);
-        if (!take) {
+        if (!sg->keep) {
             i++;
             continue;
         }
@@ -804,24 +855,98 @@ static uint32_t move_segments(bool keep_flag, uint32_t from_us, const char *suff
         snprintf(to, sizeof(to), "%s/part-%04u.rwu", dir, ++part);
         FSStat st;
         if (FSGetStat(s_fs_client, s_fs_block, from, &st, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) bytes += st.size;
-        FSRename(s_fs_client, s_fs_block, from, to, FS_ERROR_FLAG_ALL);
-        if (kept++ == 0) first_us = sg->start_us;
+        if (FSRename(s_fs_client, s_fs_block, from, to, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+            remember_moved(sg->start_us, sg->end_us, to);
+        }
+        if (part == 1) first_us = sg->start_us;
         last_us = sg->end_us;
         memmove(sg, sg + 1, sizeof(seg_t) * (s_seg_count - i - 1));
         s_seg_count--;
     }
-    if (out_mb) *out_mb = (uint32_t) (bytes >> 20);
-    wr_log("moved %u segments to %s", kept, dir);
-    return kept ? last_us - first_us : 0;
+    *out_mb = (uint32_t) (bytes >> 20);
+    wr_log("recording: moved %u parts to %s", part, dir);
+    return part ? last_us - first_us : 0;
+}
+
+/* Replay save: every part ending after `from_us`, in time order. Unkept parts in WR_WORK_DIR are moved (free);
+ * parts held by a running recording, or already moved into an earlier clip/recording, are copied. */
+static uint32_t save_replay_clip(uint32_t from_us, uint32_t *out_mb) {
+    char dir[112], from[144], to[144];
+    make_clip_dir(dir, sizeof(dir), "-replay");
+    uint32_t part = 0, first_us = 0, last_us = 0, moved = 0, copied = 0;
+    uint64_t bytes = 0, copied_bytes = 0;
+    uint32_t cursor = from_us; /* parts are picked in start-time order across both lists */
+    for (;;) {
+        int pick_seg = -1, pick_moved = -1;
+        uint32_t best = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < s_seg_count; i++) {
+            if (s_segs[i].end_us > cursor && s_segs[i].start_us < best) best = s_segs[i].start_us, pick_seg = (int) i;
+        }
+        for (uint32_t i = 0; i < s_moved_count; i++) {
+            if (s_moved[i].end_us > cursor && s_moved[i].start_us < best) {
+                best       = s_moved[i].start_us;
+                pick_moved = (int) i;
+                pick_seg   = -1;
+            }
+        }
+        if (pick_seg < 0 && pick_moved < 0) break;
+        snprintf(to, sizeof(to), "%s/part-%04u.rwu", dir, ++part);
+        uint32_t st_us, en_us;
+        if (pick_seg >= 0) {
+            seg_t *sg = &s_segs[pick_seg];
+            st_us = sg->start_us;
+            en_us = sg->end_us;
+            seg_path(from, sizeof(from), sg->id);
+            if (sg->keep) { /* belongs to the running recording */
+                uint64_t b = 0;
+                copy_file(from, to, &b);
+                copied++, copied_bytes += b, bytes += b;
+            } else {
+                FSStat fst;
+                if (FSGetStat(s_fs_client, s_fs_block, from, &fst, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) bytes += fst.size;
+                if (FSRename(s_fs_client, s_fs_block, from, to, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+                    moved++;
+                    remember_moved(st_us, en_us, to);
+                }
+                memmove(sg, sg + 1, sizeof(seg_t) * (s_seg_count - (uint32_t) pick_seg - 1));
+                s_seg_count--;
+            }
+        } else {
+            moved_t m = s_moved[pick_moved];
+            st_us     = m.start_us;
+            en_us     = m.end_us;
+            uint64_t b = 0;
+            copy_file(m.path, to, &b);
+            copied++, copied_bytes += b, bytes += b;
+        }
+        if (part == 1) first_us = st_us;
+        last_us = en_us;
+        cursor  = en_us;
+    }
+    *out_mb = (uint32_t) (bytes >> 20);
+    wr_log("replay: %u parts to %s (moved %u, copied %u = %u MB)", part, dir, moved, copied,
+           (unsigned) (copied_bytes >> 20));
+    return part ? last_us - first_us : 0;
 }
 
 /* Delete segments that nobody keeps once they are older than the Replay window. */
 static void prune_segments(void) {
     char path[96];
     uint32_t newest = s_seg_count ? s_segs[s_seg_count - 1].end_us : 0;
+    for (uint32_t i = 0; i < s_moved_count; i++) {
+        if ((int32_t) (s_moved[i].end_us - newest) > 0) newest = s_moved[i].end_us;
+    }
+    for (uint32_t i = 0; i < s_moved_count;) { /* forget moved parts too old to matter for any Replay save */
+        if ((int32_t) (newest - s_moved[i].end_us) > (int32_t) (s_replay_window_us + WR_SEG_US)) {
+            memmove(&s_moved[i], &s_moved[i + 1], sizeof(moved_t) * (s_moved_count - i - 1));
+            s_moved_count--;
+        } else {
+            i++;
+        }
+    }
     for (uint32_t i = 0; i < s_seg_count;) {
         seg_t *sg = &s_segs[i];
-        if (!sg->keep && (s_replay_window_us == 0 || newest - sg->end_us > s_replay_window_us)) {
+        if (!sg->keep && (s_replay_window_us == 0 || (int32_t) (newest - sg->end_us) > (int32_t) s_replay_window_us)) {
             seg_path(path, sizeof(path), sg->id);
             FSRemove(s_fs_client, s_fs_block, path, FS_ERROR_FLAG_ALL);
             memmove(sg, sg + 1, sizeof(seg_t) * (s_seg_count - i - 1));
@@ -861,7 +986,8 @@ static void session_open(void) {
     }
     s_fs_bytes = s_fs_us = 0;
     clean_work_dir();
-    s_seg_count = 0;
+    s_seg_count   = 0;
+    s_moved_count = 0;
     s_keeping   = s_keep_at_open;
     if (!seg_open()) {
         s_file_failed = true;
@@ -874,7 +1000,7 @@ static void session_open(void) {
 
 static void finish_manual(void) {
     uint32_t mb = 0;
-    s_last_saved_us = move_segments(true, 0, "", &mb);
+    s_last_saved_us = move_kept_segments(&mb);
     s_last_saved_mb = mb;
     s_keeping       = false;
     s_saved_event   = 1;
@@ -963,9 +1089,12 @@ static int writer_main(int argc, void *argv) {
             s_save_req = false;
             seg_close();
             uint32_t newest = s_seg_count ? s_segs[s_seg_count - 1].end_us : 0;
+            for (uint32_t i = 0; i < s_moved_count; i++) {
+                if ((int32_t) (s_moved[i].end_us - newest) > 0) newest = s_moved[i].end_us;
+            }
             uint32_t from   = newest > s_replay_window_us ? newest - s_replay_window_us : 0;
             uint32_t mb     = 0;
-            s_last_saved_us = move_segments(false, from, "-replay", &mb);
+            s_last_saved_us = save_replay_clip(from, &mb);
             s_last_saved_mb = mb;
             s_saved_event   = s_last_saved_us ? 2 : -1;
             if (!seg_open()) s_file_failed = true;

@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.3.0)
+# Using wiiu-recorder (v0.3.2)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -23,6 +23,9 @@ Set **Replay** to 15 s – 2 min. About 15 s after a game starts, the recorder b
 stick click** to save it as a clip folder ending in `-replay`. Saving is instant: the parts are renamed, not copied.
 
 - You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
+- A clip always covers the full Replay length, even if part of it is already in an earlier clip or in a running
+  recording: those parts are copied (only then does saving cause extra SD writes, up to ~150 MB for 30 s of both
+  screens), everything else is moved instantly.
 - Replay writes to the SD card the whole time it is on (~5 MB/s for both screens at 15 fps, ~18 GB an hour), so it
   is off by default. "Half" GamePad rate or TV-only cuts that.
 - Replay needs the recorder's game memory (~15 MB) from 15 s after launch, not just when you record.
