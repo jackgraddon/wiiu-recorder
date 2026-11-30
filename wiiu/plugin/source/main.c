@@ -1254,6 +1254,7 @@ static bool s_replay_failed = false;   /* don't retry Replay in this process aft
  * dynamic notification appears immediately and turns into the result when the clip is done. */
 static bool s_saving_clip = false;
 static NotificationModuleHandle s_save_note = 0;
+static OSTime s_save_started = 0;
 
 static bool start_session(bool manual) {
     bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
@@ -1341,16 +1342,21 @@ static bool update_recording_state(OSTime now) {
             wr_log("combo ignored (session %d)", s_sess);
         }
     }
+    if (s_saving_clip && OSTicksToSeconds(now - s_save_started) > 120) { /* never wedge the save combo */
+        wr_log("clip save timed out");
+        if (s_save_note) NotificationModule_FinishDynamicNotification(s_save_note, 0.5f);
+        s_save_note   = 0;
+        s_saving_clip = false;
+    }
     if (s_save_request) {
         s_save_request = false;
-    s_saving_clip = false;
-    s_save_note = 0;
         if (s_saving_clip) {
             wr_log("save ignored: previous clip still saving");
             if (!s_save_note) notify("wiiu-recorder: still saving the previous clip...");
         } else if (s_sess == SESS_ON && s_replay_window_us) {
-            s_save_req    = true;
-            s_saving_clip = true;
+            s_save_req     = true;
+            s_saving_clip  = true;
+            s_save_started = now;
             rumble(1, false);
             s_save_note = 0;
             if (!s_notify_ready ||
@@ -1565,6 +1571,8 @@ static void reset_for_new_process(void) {
     s_seg_count = 0;
     s_saved_event = 0;
     s_save_request = false;
+    s_saving_clip = false;
+    s_save_note = 0;
     s_fs_client = NULL;
     s_fs_block = NULL;
     s_fs_small = NULL;
