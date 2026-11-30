@@ -8,6 +8,7 @@
 
 #include <coreinit/cache.h>
 #include <coreinit/debug.h>
+#include <coreinit/memdefaultheap.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
 #include <stdarg.h>
@@ -19,6 +20,8 @@
 #include <whb/log_module.h>
 #include <whb/log_udp.h>
 
+#include <gx2/event.h>
+#include <gx2/mem.h>
 #include <gx2/surface.h>
 #include <gx2/swap.h>
 #include <gx2/texture.h>
@@ -29,7 +32,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.15-copyhook");
+WUPS_PLUGIN_VERSION("v0.0.16-gpucopy");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -111,21 +114,87 @@ static bool s_hook_seen = false;
 
 #define WR_META_LOG_INTERVAL 60u
 
-/* v0.0.15: GX2GetLastFrame turned out to be a frozen HOME-Menu snapshot (v0.0.14), so observe the per-frame
- * copy from the game's color buffer to each scan buffer instead. Metadata only; no pixel reads. */
+#define WR_HASH_ROWS 8u
+
+/* v0.0.16: the game renders each screen into one fixed, 2D-tiled R10G10B10A2 color buffer (v0.0.15). Once per
+ * WR_META_LOG_INTERVAL TV copies, have the GPU detile it into our own linear surface of the same format, wait
+ * for the GPU, and hash a few rows on the CPU. TV only for now, to keep the heap cost to one ~3.7 MB buffer. */
 static uint32_t s_copy_calls[2];
+static GX2Surface s_linear;
+static bool s_linear_ready  = false;
+static bool s_linear_failed = false;
+
+static bool ensure_linear(const GX2Surface *src) {
+    if (s_linear_ready) {
+        return s_linear.width == src->width && s_linear.height == src->height && s_linear.format == src->format;
+    }
+    if (s_linear_failed) {
+        return false;
+    }
+    memset(&s_linear, 0, sizeof(s_linear));
+    s_linear.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
+    s_linear.width     = src->width;
+    s_linear.height    = src->height;
+    s_linear.depth     = 1;
+    s_linear.mipLevels = 1;
+    s_linear.format    = src->format;
+    s_linear.aa        = GX2_AA_MODE1X;
+    s_linear.use       = GX2_SURFACE_USE_TEXTURE;
+    s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&s_linear);
+    s_linear.image = MEMAllocFromDefaultHeapEx(s_linear.imageSize, s_linear.alignment);
+    probe_log("linear_alloc image=%p size=%u align=%u pitch=%u", s_linear.image, s_linear.imageSize,
+              s_linear.alignment, s_linear.pitch);
+    if (!s_linear.image) {
+        s_linear_failed = true;
+        return false;
+    }
+    memset(s_linear.image, 0, s_linear.imageSize);
+    DCFlushRange(s_linear.image, s_linear.imageSize);
+    s_linear_ready = true;
+    return true;
+}
+
+static void sample_tv(const GX2ColorBuffer *buffer, uint32_t n) {
+    const GX2Surface *src = &buffer->surface;
+    if (src->aa != GX2_AA_MODE1X || !ensure_linear(src)) {
+        probe_log("sample skip aa=%d ready=%d", (int) src->aa, s_linear_ready ? 1 : 0);
+        return;
+    }
+
+    OSTime t0 = OSGetTime();
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
+    GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
+    GX2DrawDone();
+    OSTime t1 = OSGetTime();
+    DCInvalidateRange(s_linear.image, s_linear.imageSize);
+
+    uint32_t stride = s_linear.pitch * 4u; /* R10G10B10A2 is 32 bits per pixel */
+    uint32_t hash   = 2166136261u;         /* FNV-1a */
+    for (uint32_t i = 0; i < WR_HASH_ROWS; i++) {
+        uint32_t y         = (s_linear.height - 1u) * i / (WR_HASH_ROWS - 1u);
+        const uint8_t *row = (const uint8_t *) s_linear.image + (size_t) y * stride;
+        for (uint32_t x = 0; x < s_linear.width * 4u; x++) {
+            hash = (hash ^ row[x]) * 16777619u;
+        }
+    }
+    uint32_t px = ((const uint32_t *) ((const uint8_t *) s_linear.image +
+                                       (size_t) (s_linear.height / 2u) * stride))[s_linear.width / 2u];
+    /* R10G10B10A2_UNORM, little-endian bit order: R in bits 0-9, G 10-19, B 20-29, A 30-31. Byte-swap first. */
+    uint32_t le = __builtin_bswap32(px);
+    OSTime t2   = OSGetTime();
+    probe_log("sample tv n=%u frame=%u hash=%08X centre=%08X rgb8=%02X%02X%02X gpu_us=%u hash_us=%u", n,
+              s_state.frames_seen, hash, px, (le & 0x3FF) >> 2, ((le >> 10) & 0x3FF) >> 2,
+              ((le >> 20) & 0x3FF) >> 2, (unsigned) OSTicksToMicroseconds(t1 - t0),
+              (unsigned) OSTicksToMicroseconds(t2 - t1));
+}
 
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     real_GX2CopyColorBufferToScanBuffer(buffer, target);
     uint32_t idx = (target == GX2_SCAN_TARGET_DRC) ? 1u : 0u;
     uint32_t n   = ++s_copy_calls[idx];
-    if (n % WR_META_LOG_INTERVAL == 1 && buffer) {
-        const GX2Surface *sf = &buffer->surface;
-        probe_log("copy %s n=%u frame=%u buf=%p image=%p size=%u %ux%u pitch=%u fmt=0x%X tile=%d aa=%d "
-                  "swizzle=0x%X slices=%u",
-                  idx ? "drc" : "tv", n, s_state.frames_seen, (const void *) buffer, sf->image, sf->imageSize,
-                  sf->width, sf->height, sf->pitch, (unsigned) sf->format, (int) sf->tileMode, (int) sf->aa,
-                  (unsigned) sf->swizzle, (unsigned) buffer->viewNumSlices);
+    if (idx == 0 && buffer && n % WR_META_LOG_INTERVAL == 1) {
+        sample_tv(buffer, n);
     }
 }
 
@@ -163,6 +232,9 @@ static void reset_title_patch(void) {
     s_hook_seen       = false;
     s_copy_calls[0]   = 0;
     s_copy_calls[1]   = 0;
+    /* A heap block from the previous process is not valid here; allocate again on first sample. */
+    s_linear_ready  = false;
+    s_linear_failed = false;
 }
 
 static void install_title_patch(void) {
