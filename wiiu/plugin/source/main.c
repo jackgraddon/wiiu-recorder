@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.26-downscale");
+WUPS_PLUGIN_VERSION("v0.0.27-rwu");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -121,71 +121,110 @@ static void probe_log(const char *fmt, ...) {
 
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
 /* ---------------------------------------------------------------------------------------------------------------
- * Capture pipeline (v0.0.26). Proven on hardware so far:
- *   - GX2CopyColorBufferToScanBuffer gives the game's TV color buffer once per frame: 1280x720, 2D-tiled,
- *     R10G10B10A2 (v0.0.15).
- *   - GX2CopySurface into our own linear surface detiles it on the GPU; the target must come from the game's MEM2
- *     heap, because MEMAllocFromDefaultHeapEx inside a plugin returns Aroma mapped memory the GPU cannot write
- *     (v0.0.17/18).
- *   - The game thread only queues the copy; the swap hook records the GPU timestamp and a later frame hands the
- *     buffer to the worker once GX2GetRetiredTimeStamp() passes it (v0.0.21: ~0.7 ms on the game thread).
- *   - SD writes work from the worker via coreinit FS (v0.0.23), but only at ~2-6 MB/s.
+ * Recorder pipeline (v0.0.27: first .rwu recording). Proven on hardware:
+ *   - GX2CopyColorBufferToScanBuffer gives the game's TV color buffer once per frame (1280x720, 2D-tiled,
+ *     R10G10B10A2). GX2CopySurface into our own linear surface detiles it on the GPU (v0.0.15-18).
+ *   - All GPU-visible buffers come from the game's MEM2 heap; MEMAllocFromDefaultHeapEx inside a plugin returns
+ *     Aroma mapped memory the GPU cannot write (v0.0.17).
+ *   - The game thread only queues the copy (~0.7 ms); the swap hook records the GPU timestamp and a later frame
+ *     hands the buffer on once GX2GetRetiredTimeStamp() passes it (v0.0.21).
+ *   - CPU downscale to 640x360 RGB565 takes ~22 ms on core 0 and holds 15 fps (v0.0.26).
+ *   - SD writes via coreinit FS work but are slow (~2-6 MB/s) and opening a file can take seconds (v0.0.22-26).
  *
- * v0.0.26 adds downscaling. GX2 has no scaling copy, and a shader draw would need a shader toolchain plus saving
- * and restoring the game's GPU state, so the worker downscales on the CPU instead: point-sample every 2nd pixel of
- * every 2nd row into 640x360 RGB565 (460,800 bytes, 1/8 of the source). For a 10 s window it tries to capture
- * every 4th TV frame (~15 fps), counting drops when the pipeline is still busy, and logs a summary each second.
- * Three of the small frames are saved to SD as WRF1 files (format 0x8 = RGB565) for visual checks.
+ * Threads:
+ *   game thread   queue GPU copy every WR_CAPTURE_EVERY TV frames, hand finished copies to the encoder
+ *   encoder       core 0: downscale into `cur`, XOR-RLE encode against `prev` (upstream 3DS codec) into a free
+ *                 ring slot, swap cur/prev
+ *   writer        core 2: open the .rwu file before recording starts, drain ring slots to SD, close at the end
+ * A capture slot is skipped (counted as a drop) whenever the GPU copy or encoder is still busy, or the ring is
+ * full. Deltas are always against the last *encoded* frame, so skipped frames never break the chain.
+ *
+ * .rwu v1 (all integers big-endian):
+ *   header  "RWU1", version=1, width, height, pixel format (8 = RGB565), source frame rate x1000 (60000),
+ *           capture interval (source frames), reserved -> 32 bytes
+ *   frame   "FRAM", sequence, source frame number, flags (bit 0 keyframe), payload bytes, then payload:
+ *           XOR-RLE stream (codec_xrle_encode) of the frame's RGB565 words against the previous frame
+ *           (keyframe: against zero)
+ *   end     "END!", frames written, frames dropped, 0, 0
  * ------------------------------------------------------------------------------------------------------------- */
+#include "codec.h"
+
 static bool s_hook_seen = false;
 
-#define WR_WINDOW_FIRST   1801u /* ~30 s after the first drawn frame */
-#define WR_WINDOW_FRAMES  600u  /* ~10 s */
-#define WR_CAPTURE_EVERY  4u    /* every 4th TV frame = ~15 fps at 60 fps */
-#define WR_SAVE_AT_0      1u    /* capture indexes (1-based) saved to SD */
-#define WR_SAVE_AT_1      75u
-#define WR_SAVE_AT_2      150u
+#define WR_REC_START      1801u  /* ~30 s after the first drawn frame */
+#define WR_REC_FRAMES     1800u  /* ~30 s */
+#define WR_CAPTURE_EVERY  4u     /* every 4th TV frame = 15 fps at 60 fps */
+#define WR_OPEN_AHEAD     600u   /* start opening the file ~10 s before recording */
+#define WR_KEYFRAME_EVERY 60u    /* encoded frames */
 #define WR_SMALL_W        640u
 #define WR_SMALL_H        360u
-#define WR_FMT_RGB565     0x8u
+#define WR_SMALL_PIXELS   (WR_SMALL_W * WR_SMALL_H)
+#define WR_RING_SLOTS     6u
 #define WR_COPY_TIMEOUT_FRAMES 120u
 #define WR_THREAD_STACK   (64u * 1024u)
-#define WR_THREAD_PRIO    31 /* lowest application priority */
-#define WR_IO_CHUNK       (64u * 1024u)
+#define WR_THREAD_PRIO    31
+#define WR_IO_CHUNK       (128u * 1024u)
 #define WR_SD_DIR_FS      "/vol/external01/wiiu-recorder"
 
 static uint32_t s_copy_calls[2];
 
-/* GPU copy target (full-size linear R10G10B10A2) */
+/* GPU copy target and frame buffers */
 static GX2Surface s_linear;
-static bool s_linear_ready  = false;
-static bool s_linear_failed = false;
-
-/* Downscaled output */
-static uint16_t *s_small = NULL;
+static bool s_buffers_ready  = false;
+static bool s_buffers_failed = false;
+static uint16_t *s_cur       = NULL;
+static uint16_t *s_prev      = NULL;
 
 typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
 static copy_phase_t s_copy_phase = COPY_IDLE;
 static OSTime s_copy_ts          = 0;
 static uint32_t s_copy_wait      = 0;
+static uint32_t s_copy_n         = 0;
 
-/* Worker */
-static OSThread *s_worker        = NULL;
-static volatile bool s_job_ready = false; /* game thread raises, worker clears */
-static volatile bool s_stop      = false;
-static uint32_t s_job_index      = 0;    /* 1-based capture index, written before s_job_ready */
+/* Encoder hand-off (game thread -> encoder) */
+static volatile bool s_enc_busy = false;
+static uint32_t s_enc_source_n  = 0;
 
-/* Stats (game thread writes captured/dropped; worker writes convert timings) */
-static uint32_t s_captured        = 0;
-static uint32_t s_dropped         = 0;
-static volatile uint32_t s_conv_sum_us = 0;
-static volatile uint32_t s_conv_max_us = 0;
-static volatile uint32_t s_conv_count  = 0;
+/* Ring (encoder -> writer). A slot is free when its state is 0, filled when 1. */
+typedef struct {
+    volatile uint32_t state;
+    uint32_t seq, source_n, flags, size;
+    uint8_t *data; /* 64-byte aligned; first 32 bytes reserved for the record header */
+} ring_slot_t;
+static ring_slot_t s_ring[WR_RING_SLOTS];
+static uint32_t s_ring_cap      = 0;
+static uint32_t s_enc_slot      = 0;
+static uint32_t s_wr_slot       = 0;
 
-/* FS */
+/* Recording control */
+static volatile bool s_stop        = false;
+static volatile bool s_open_req    = false;
+static volatile bool s_file_open   = false;
+static volatile bool s_close_req   = false;
+static volatile bool s_file_failed = false;
+
+/* Stats */
+static uint32_t s_slots_total          = 0; /* capture slots inside the window */
+static uint32_t s_drop_gpu             = 0; /* GPU copy or encoder still busy */
+static volatile uint32_t s_drop_ring   = 0; /* encoder found no free ring slot */
+static volatile uint32_t s_encoded     = 0;
+static volatile uint32_t s_keyframes   = 0;
+static volatile uint32_t s_enc_bytes   = 0;
+static volatile uint32_t s_enc_us_sum  = 0;
+static volatile uint32_t s_enc_us_max  = 0;
+static volatile uint32_t s_written     = 0;
+static volatile uint32_t s_wr_bytes    = 0;
+static volatile uint32_t s_wr_us       = 0;
+static volatile uint32_t s_ring_peak   = 0;
+
+static OSThread *s_encoder = NULL;
+static OSThread *s_writer  = NULL;
+
+/* FS (writer only) */
 static FSClient *s_fs_client  = NULL;
 static FSCmdBlock *s_fs_block = NULL;
-static uint8_t *s_fs_header   = NULL;
+static FSFileHandle s_fs_file = 0;
+static uint8_t *s_fs_small    = NULL; /* 64-byte aligned scratch for file header / end record */
 
 static void *mem2_alloc(uint32_t size, uint32_t align) {
     MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
@@ -206,11 +245,25 @@ static void put_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t) v;
 }
 
-static bool ensure_linear(const GX2Surface *src) {
-    if (s_linear_ready) {
+static uint32_t ring_used(void) {
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
+        used += s_ring[i].state ? 1u : 0u;
+    }
+    return used;
+}
+
+static bool ensure_buffers(const GX2Surface *src) {
+    if (s_buffers_ready) {
         return s_linear.width == src->width && s_linear.height == src->height && s_linear.format == src->format;
     }
-    if (s_linear_failed) {
+    if (s_buffers_failed) {
+        return false;
+    }
+    s_buffers_failed = true; /* until everything below succeeds */
+    if (src->format != GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2 || src->width != WR_SMALL_W * 2u ||
+        src->height != WR_SMALL_H * 2u) {
+        probe_log("capture unsupported fmt=0x%X %ux%u", (unsigned) src->format, src->width, src->height);
         return false;
     }
     memset(&s_linear, 0, sizeof(s_linear));
@@ -225,150 +278,219 @@ static bool ensure_linear(const GX2Surface *src) {
     s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
     GX2CalcSurfaceSizeAndAlignment(&s_linear);
     s_linear.image = mem2_alloc(s_linear.imageSize, s_linear.alignment);
-    s_small        = mem2_alloc(WR_SMALL_W * WR_SMALL_H * 2u, 64);
-    probe_log("buffers linear=%p (%u B, pitch %u) small=%p", s_linear.image, s_linear.imageSize, s_linear.pitch,
-              (void *) s_small);
-    if (!s_linear.image || !s_small || src->format != GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2 ||
-        src->width != WR_SMALL_W * 2u || src->height != WR_SMALL_H * 2u) {
-        probe_log("capture unsupported fmt=0x%X %ux%u", (unsigned) src->format, src->width, src->height);
-        s_linear_failed = true;
+    s_cur          = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
+    s_prev         = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
+    s_ring_cap     = (uint32_t) codec_xrle_max_size(WR_SMALL_PIXELS);
+    uint32_t total = s_linear.imageSize + WR_SMALL_PIXELS * 4u;
+    for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
+        s_ring[i].state = 0;
+        s_ring[i].data  = mem2_alloc(32u + s_ring_cap, 64);
+        total += 32u + s_ring_cap;
+        if (!s_ring[i].data) {
+            probe_log("ring alloc failed at slot %u", i);
+            return false;
+        }
+    }
+    if (!s_linear.image || !s_cur || !s_prev) {
+        probe_log("buffer alloc failed linear=%p cur=%p prev=%p", s_linear.image, (void *) s_cur, (void *) s_prev);
         return false;
     }
-    s_linear_ready = true;
+    probe_log("buffers ready total=%u B ring=%ux%u", total, WR_RING_SLOTS, s_ring_cap);
+    s_buffers_failed = false;
+    s_buffers_ready  = true;
     return true;
 }
 
-/* Worker: point-sample 2x2 -> RGB565 (stored little-endian, like the GPU's own formats). */
-static void downscale(void) {
-    OSTime t0 = OSGetTime();
+/* Encoder: point-sample 2x2 and convert 10-bit RGB to RGB565 (native u16 values). */
+static void downscale_into(uint16_t *dst) {
     DCInvalidateRange(s_linear.image, s_linear.imageSize);
     const uint32_t *src = (const uint32_t *) s_linear.image;
     uint32_t pitch      = s_linear.pitch;
-    uint16_t *dst       = s_small;
     for (uint32_t y = 0; y < WR_SMALL_H; y++) {
         const uint32_t *row = src + (size_t) (y * 2u) * pitch;
         for (uint32_t x = 0; x < WR_SMALL_W; x++) {
-            uint32_t v   = __builtin_bswap32(row[x * 2u]); /* R bits 0-9, G 10-19, B 20-29 */
-            uint32_t r5  = (v & 0x3FFu) >> 5;
-            uint32_t g6  = ((v >> 10) & 0x3FFu) >> 4;
-            uint32_t b5  = ((v >> 20) & 0x3FFu) >> 5;
-            uint16_t px  = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
-            *dst++       = __builtin_bswap16(px);
+            uint32_t v = __builtin_bswap32(row[x * 2u]); /* GPU little-endian: R bits 0-9, G 10-19, B 20-29 */
+            *dst++     = (uint16_t) ((((v & 0x3FFu) >> 5) << 11) | ((((v >> 10) & 0x3FFu) >> 4) << 5) |
+                                     (((v >> 20) & 0x3FFu) >> 5));
         }
     }
-    uint32_t us = (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
-    s_conv_sum_us += us;
-    s_conv_count++;
-    if (us > s_conv_max_us) {
-        s_conv_max_us = us;
-    }
 }
 
-static bool ensure_fs(void) {
-    if (s_fs_client) {
-        return true;
-    }
-    FSClient *client  = mem2_alloc(sizeof(FSClient), 64);
-    FSCmdBlock *block = mem2_alloc(sizeof(FSCmdBlock), 64);
-    uint8_t *hdr      = mem2_alloc(64, 64);
-    if (!client || !block || !hdr) {
-        probe_log("fs alloc failed");
-        return false;
-    }
-    memset(client, 0, sizeof(FSClient));
-    FSStatus st = FSAddClient(client, FS_ERROR_FLAG_ALL);
-    if (st != FS_STATUS_OK) {
-        probe_log("fs add_client status=%d", st);
-        return false;
-    }
-    FSInitCmdBlock(block);
-    FSMakeDir(client, block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
-    s_fs_client = client;
-    s_fs_block  = block;
-    s_fs_header = hdr;
-    return true;
-}
-
-static void save_small(uint32_t index) {
-    if (!ensure_fs()) {
-        return;
-    }
-    uint32_t payload = WR_SMALL_W * WR_SMALL_H * 2u;
-    memset(s_fs_header, 0, 64);
-    memcpy(s_fs_header, "WRF1", 4);
-    put_be32(s_fs_header + 4, WR_SMALL_W);
-    put_be32(s_fs_header + 8, WR_SMALL_H);
-    put_be32(s_fs_header + 12, WR_SMALL_W);
-    put_be32(s_fs_header + 16, WR_FMT_RGB565);
-    put_be32(s_fs_header + 20, payload);
-
-    char path[96];
-    snprintf(path, sizeof(path), WR_SD_DIR_FS "/small-%03u.wrf", index);
-    OSTime t0       = OSGetTime();
-    FSFileHandle fh = 0;
-    if (FSOpenFile(s_fs_client, s_fs_block, path, "w", &fh, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
-        probe_log("save index=%u open failed", index);
-        return;
-    }
-    bool ok = FSWriteFile(s_fs_client, s_fs_block, s_fs_header, 1, 24, fh, 0, FS_ERROR_FLAG_ALL) == 24;
-    for (uint32_t off = 0; ok && off < payload; off += WR_IO_CHUNK) {
-        uint32_t len = payload - off > WR_IO_CHUNK ? WR_IO_CHUNK : payload - off;
-        ok = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) s_small + off, 1, len, fh, 0, FS_ERROR_FLAG_ALL) ==
-             (int32_t) len;
-    }
-    FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
-    probe_log("save index=%u %s ms=%u", index, ok ? "ok" : "error",
-              (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u));
-}
-
-static int worker_main(int argc, void *argv) {
+static int encoder_main(int argc, void *argv) {
     (void) argc;
     (void) argv;
+    uint32_t since_key = WR_KEYFRAME_EVERY; /* first frame is a keyframe */
     while (!s_stop) {
-        if (!__atomic_load_n(&s_job_ready, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE)) {
             OSSleepTicks(OSMillisecondsToTicks(2));
             continue;
         }
-        uint32_t index = s_job_index;
-        downscale();
-        if (index == WR_SAVE_AT_0 || index == WR_SAVE_AT_1 || index == WR_SAVE_AT_2) {
-            save_small(index);
+        ring_slot_t *slot = &s_ring[s_enc_slot];
+        if (slot->state != 0) {
+            s_drop_ring++; /* writer is behind; skip this frame (prev stays the last encoded frame) */
+        } else {
+            OSTime t0 = OSGetTime();
+            downscale_into(s_cur);
+            bool key = since_key >= WR_KEYFRAME_EVERY;
+            size_t n = codec_xrle_encode(key ? NULL : s_prev, s_cur, WR_SMALL_PIXELS, slot->data + 32);
+            uint16_t *t = s_prev;
+            s_prev      = s_cur;
+            s_cur       = t;
+            since_key   = key ? 1u : since_key + 1u;
+            slot->seq      = s_encoded + 1u;
+            slot->source_n = s_enc_source_n;
+            slot->flags    = key ? 1u : 0u;
+            slot->size     = (uint32_t) n;
+            __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
+            s_enc_slot = (s_enc_slot + 1u) % WR_RING_SLOTS;
+            uint32_t us = (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
+            s_encoded++;
+            s_keyframes += key ? 1u : 0u;
+            s_enc_bytes += (uint32_t) n;
+            s_enc_us_sum += us;
+            if (us > s_enc_us_max) {
+                s_enc_us_max = us;
+            }
+            uint32_t used = ring_used();
+            if (used > s_ring_peak) {
+                s_ring_peak = used;
+            }
         }
-        __atomic_store_n(&s_job_ready, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_enc_busy, false, __ATOMIC_RELEASE);
     }
     return 0;
 }
 
-static bool ensure_worker(void) {
-    if (s_worker) {
-        return true;
+static bool fs_write(const uint8_t *p, uint32_t len) {
+    while (len > 0) {
+        uint32_t n  = len > WR_IO_CHUNK ? WR_IO_CHUNK : len;
+        int32_t got = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) p, 1, n, s_fs_file, 0, FS_ERROR_FLAG_ALL);
+        if (got != (int32_t) n) {
+            probe_log("rwu write error %d", got);
+            return false;
+        }
+        p += n;
+        len -= n;
     }
-    OSThread *thread = mem2_alloc(sizeof(OSThread), 16);
-    uint8_t *stack   = mem2_alloc(WR_THREAD_STACK, 16);
-    if (!thread || !stack) {
-        probe_log("worker alloc failed");
-        return false;
-    }
-    memset(thread, 0, sizeof(OSThread));
-    s_stop      = false;
-    s_job_ready = false;
-    if (!OSCreateThread(thread, worker_main, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO,
-                        OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
-        probe_log("worker create failed");
-        return false;
-    }
-    OSSetThreadName(thread, "wiiu-recorder worker");
-    OSDetachThread(thread);
-    OSResumeThread(thread);
-    s_worker = thread;
-    probe_log("worker started prio=%d core=0 game_core=%u", WR_THREAD_PRIO, OSGetCoreId());
     return true;
 }
 
-static void log_window_stats(uint32_t n) {
-    uint32_t count = s_conv_count;
-    probe_log("window n=%u captured=%u dropped=%u conv_avg_us=%u conv_max_us=%u", n, s_captured, s_dropped,
-              count ? s_conv_sum_us / count : 0u, s_conv_max_us);
+static void writer_open(void) {
+    OSTime t0 = OSGetTime();
+    s_fs_client = mem2_alloc(sizeof(FSClient), 64);
+    s_fs_block  = mem2_alloc(sizeof(FSCmdBlock), 64);
+    s_fs_small  = mem2_alloc(64, 64);
+    if (!s_fs_client || !s_fs_block || !s_fs_small) {
+        s_file_failed = true;
+        return;
+    }
+    memset(s_fs_client, 0, sizeof(FSClient));
+    if (FSAddClient(s_fs_client, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
+        s_fs_client   = NULL;
+        s_file_failed = true;
+        return;
+    }
+    FSInitCmdBlock(s_fs_block);
+    FSMakeDir(s_fs_client, s_fs_block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
+    char path[96];
+    snprintf(path, sizeof(path), WR_SD_DIR_FS "/rec-%08X.rwu", (unsigned) (OSGetTime() & 0xFFFFFFFFu));
+    FSStatus st = FSOpenFile(s_fs_client, s_fs_block, path, "w", &s_fs_file, FS_ERROR_FLAG_ALL);
+    if (st != FS_STATUS_OK) {
+        probe_log("rwu open failed %d", st);
+        s_file_failed = true;
+        return;
+    }
+    uint8_t *h = s_fs_small;
+    memset(h, 0, 64);
+    memcpy(h, "RWU1", 4);
+    put_be32(h + 4, 1);
+    put_be32(h + 8, WR_SMALL_W);
+    put_be32(h + 12, WR_SMALL_H);
+    put_be32(h + 16, GX2_SURFACE_FORMAT_UNORM_R5_G6_B5);
+    put_be32(h + 20, 60000);
+    put_be32(h + 24, WR_CAPTURE_EVERY);
+    if (!fs_write(h, 32)) {
+        s_file_failed = true;
+        return;
+    }
+    __atomic_store_n(&s_file_open, true, __ATOMIC_RELEASE);
+    probe_log("rwu opened %s ms=%u", path, (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u));
+}
+
+static void writer_close(void) {
+    uint8_t *e = s_fs_small;
+    memset(e, 0, 64);
+    memcpy(e, "END!", 4);
+    put_be32(e + 4, s_written);
+    put_be32(e + 8, s_drop_gpu + s_drop_ring);
+    fs_write(e, 20);
+    FSCloseFile(s_fs_client, s_fs_block, s_fs_file, FS_ERROR_FLAG_ALL);
+    FSDelClient(s_fs_client, FS_ERROR_FLAG_ALL);
+    s_fs_client = NULL;
+    __atomic_store_n(&s_file_open, false, __ATOMIC_RELEASE);
+    probe_log("rwu closed frames=%u bytes=%u write_ms=%u", s_written, s_wr_bytes, s_wr_us / 1000u);
+}
+
+static int writer_main(int argc, void *argv) {
+    (void) argc;
+    (void) argv;
+    while (!s_stop) {
+        if (s_open_req && !s_file_open && !s_file_failed) {
+            writer_open();
+            continue;
+        }
+        ring_slot_t *slot = &s_ring[s_wr_slot];
+        if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
+            uint8_t *r = slot->data; /* record header lives just before the payload */
+            memcpy(r, "FRAM", 4);
+            put_be32(r + 4, slot->seq);
+            put_be32(r + 8, slot->source_n);
+            put_be32(r + 12, slot->flags);
+            put_be32(r + 16, slot->size);
+            memset(r + 20, 0, 12);
+            OSTime t0 = OSGetTime();
+            bool ok   = fs_write(r, 32u + slot->size);
+            s_wr_us += (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
+            if (ok) {
+                s_written++;
+                s_wr_bytes += 32u + slot->size;
+            }
+            __atomic_store_n(&slot->state, 0u, __ATOMIC_RELEASE);
+            s_wr_slot = (s_wr_slot + 1u) % WR_RING_SLOTS;
+            continue;
+        }
+        if (s_close_req && s_file_open && ring_used() == 0 && !s_enc_busy) {
+            writer_close();
+            continue;
+        }
+        OSSleepTicks(OSMillisecondsToTicks(2));
+    }
+    return 0;
+}
+
+static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, OSThreadAttributes core) {
+    OSThread *thread = mem2_alloc(sizeof(OSThread), 16);
+    uint8_t *stack   = mem2_alloc(WR_THREAD_STACK, 16);
+    if (!thread || !stack) {
+        return NULL;
+    }
+    memset(thread, 0, sizeof(OSThread));
+    if (!OSCreateThread(thread, fn, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO, core)) {
+        return NULL;
+    }
+    OSSetThreadName(thread, name);
+    OSDetachThread(thread);
+    OSResumeThread(thread);
+    return thread;
+}
+
+static void log_stats(const char *tag, uint32_t n) {
+    uint32_t enc = s_encoded;
+    probe_log("%s n=%u slots=%u enc=%u key=%u written=%u drop_gpu=%u drop_ring=%u avg_kb=%u enc_avg_ms=%u "
+              "enc_max_ms=%u ring_peak=%u wr_kbps=%u",
+              tag, n, s_slots_total, enc, s_keyframes, s_written, s_drop_gpu, s_drop_ring,
+              enc ? s_enc_bytes / enc / 1024u : 0u, enc ? s_enc_us_sum / enc / 1000u : 0u, s_enc_us_max / 1000u,
+              s_ring_peak, s_wr_us ? (unsigned) ((uint64_t) s_wr_bytes * 1000u / s_wr_us) : 0u);
 }
 
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
@@ -379,45 +501,57 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
         return;
     }
 
-    /* Hand a finished GPU copy to the worker. */
+    /* Hand a finished GPU copy to the encoder. */
     if (s_copy_phase == COPY_IN_FLIGHT) {
         s_copy_wait++;
         if (GX2GetRetiredTimeStamp() >= s_copy_ts) {
-            s_job_index  = ++s_captured;
-            s_copy_phase = COPY_IDLE;
-            __atomic_store_n(&s_job_ready, true, __ATOMIC_RELEASE);
+            s_enc_source_n = s_copy_n;
+            s_copy_phase   = COPY_IDLE;
+            __atomic_store_n(&s_enc_busy, true, __ATOMIC_RELEASE);
         } else if (s_copy_wait > WR_COPY_TIMEOUT_FRAMES) {
-            probe_log("copy timeout ts=%llu retired=%llu", (unsigned long long) s_copy_ts,
-                      (unsigned long long) GX2GetRetiredTimeStamp());
+            probe_log("copy timeout");
             s_copy_phase = COPY_IDLE;
         }
     }
 
-    if (n < WR_WINDOW_FIRST || n >= WR_WINDOW_FIRST + WR_WINDOW_FRAMES) {
-        if (n == WR_WINDOW_FIRST + WR_WINDOW_FRAMES) {
-            log_window_stats(n);
-            probe_log("window done");
+    /* Set up threads, buffers and the file ahead of the recording window. */
+    if (n == WR_REC_START - WR_OPEN_AHEAD) {
+        if (ensure_buffers(&buffer->surface)) {
+            s_stop    = false;
+            s_encoder = start_thread("wiiu-recorder encoder", encoder_main, OS_THREAD_ATTRIB_AFFINITY_CPU0);
+            s_writer  = start_thread("wiiu-recorder writer", writer_main, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+            probe_log("threads encoder=%p writer=%p game_core=%u", (void *) s_encoder, (void *) s_writer,
+                      OSGetCoreId());
+            s_open_req = s_encoder && s_writer;
         }
         return;
     }
-    if ((n - WR_WINDOW_FIRST) % 60u == 59u) {
-        log_window_stats(n);
-    }
-    if ((n - WR_WINDOW_FIRST) % WR_CAPTURE_EVERY != 0) {
+    if (n < WR_REC_START || n > WR_REC_START + WR_REC_FRAMES) {
         return;
     }
-    /* A capture slot: skip (and count a drop) if the previous frame is still in the GPU or with the worker. */
-    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_job_ready, __ATOMIC_ACQUIRE)) {
-        s_dropped++;
+    if (n == WR_REC_START) {
+        probe_log("rec start file_open=%d failed=%d", s_file_open ? 1 : 0, s_file_failed ? 1 : 0);
+    }
+    if (n == WR_REC_START + WR_REC_FRAMES) {
+        s_close_req = true;
+        log_stats("rec end", n);
         return;
     }
-    const GX2Surface *src = &buffer->surface;
-    if (src->aa != GX2_AA_MODE1X || !ensure_linear(src) || !ensure_worker()) {
-        s_dropped++;
+    if ((n - WR_REC_START) % 300u == 299u) {
+        log_stats("rec", n);
+    }
+    if ((n - WR_REC_START) % WR_CAPTURE_EVERY != 0 || !s_file_open) {
+        return;
+    }
+    s_slots_total++;
+    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE) ||
+        buffer->surface.aa != GX2_AA_MODE1X || !ensure_buffers(&buffer->surface)) {
+        s_drop_gpu++;
         return;
     }
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
-    GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
+    GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
+    s_copy_n     = n;
     s_copy_wait  = 0;
     s_copy_phase = COPY_QUEUED;
 }
@@ -439,32 +573,30 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
 
 /* Everything above lived in the previous process's heap/threads; forget it on a process or title change. */
 static void capture_reset(void) {
-    s_hook_seen     = false;
-    s_copy_calls[0] = 0;
-    s_copy_calls[1] = 0;
-    s_linear_ready  = false;
-    s_linear_failed = false;
-    s_small         = NULL;
-    s_copy_phase    = COPY_IDLE;
-    s_worker        = NULL;
-    s_job_ready     = false;
-    s_stop          = false;
-    s_captured      = 0;
-    s_dropped       = 0;
-    s_conv_sum_us   = 0;
-    s_conv_max_us   = 0;
-    s_conv_count    = 0;
-    s_fs_client     = NULL;
-    s_fs_block      = NULL;
-    s_fs_header     = NULL;
+    s_hook_seen      = false;
+    s_copy_calls[0]  = 0;
+    s_copy_calls[1]  = 0;
+    s_buffers_ready  = false;
+    s_buffers_failed = false;
+    s_cur            = NULL;
+    s_prev           = NULL;
+    s_copy_phase     = COPY_IDLE;
+    s_enc_busy       = false;
+    memset(s_ring, 0, sizeof(s_ring));
+    s_enc_slot = s_wr_slot = 0;
+    s_stop = s_open_req = s_file_open = s_close_req = s_file_failed = false;
+    s_slots_total = s_drop_gpu = s_drop_ring = s_encoded = s_keyframes = s_enc_bytes = 0;
+    s_enc_us_sum = s_enc_us_max = s_written = s_wr_bytes = s_wr_us = s_ring_peak = 0;
+    s_encoder = s_writer = NULL;
+    s_fs_client = NULL;
+    s_fs_block  = NULL;
+    s_fs_small  = NULL;
 }
 
 static void capture_on_exit(void) {
-    s_stop = true; /* let the worker leave its loop before the process is torn down */
-    if (s_fs_client && !s_job_ready) {
-        FSDelClient(s_fs_client, FS_ERROR_FLAG_ALL);
-        s_fs_client = NULL;
-    }
+    /* If the game exits mid-recording, the file is left without its END! record (the converter tolerates that).
+     * Stop both threads; the process teardown closes the FS client. */
+    s_stop = true;
 }
 
 /* Both are system-library exports, so use the library-export patch type (executable-by-name fails to resolve).
