@@ -478,3 +478,10 @@ newer than the previous clip and not already being kept by a running recording (
 - v0.3.3: copies run on a separate copier thread (own FS command block and buffer, core 0) and pause whenever the
   ring holds more than 3 frames. "Replay saved" appears once the copies finish; stopping a recording waits for
   copies that read its parts.
+
+## v0.3.3: background copies (passed, 2026-11-30)
+
+Recording during Replay (0:38, 9 parts), then a Replay save that needed 7 of those parts copied (156 MB): the copy
+ran in the background for ~30 s while Replay kept writing normally (`written` kept rising, ring ≤ 2, 3 ring drops in
+that window). "Replay saved: last 0:33" appeared when the copies finished. v0.3.4 adds an immediate "saving Replay..."
+notification (updated in place with the result), a buzz on press, and ignores extra presses until the clip is done.

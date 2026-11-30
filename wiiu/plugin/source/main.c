@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.3"
+#define WR_VERSION "v0.3.4"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1250,6 +1250,10 @@ static sess_t s_sess = SESS_OFF;
 static bool s_manual = false;          /* a manual recording is (being) kept */
 static OSTime s_manual_start = 0;
 static bool s_replay_failed = false;   /* don't retry Replay in this process after a failure */
+/* One Replay save at a time (v0.3.3: repeated presses while a slow save was copying queued several clips). The
+ * dynamic notification appears immediately and turns into the result when the clip is done. */
+static bool s_saving_clip = false;
+static NotificationModuleHandle s_save_note = 0;
 
 static bool start_session(bool manual) {
     bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
@@ -1339,8 +1343,22 @@ static bool update_recording_state(OSTime now) {
     }
     if (s_save_request) {
         s_save_request = false;
-        if (s_sess == SESS_ON && s_replay_window_us) {
-            s_save_req = true;
+    s_saving_clip = false;
+    s_save_note = 0;
+        if (s_saving_clip) {
+            wr_log("save ignored: previous clip still saving");
+            if (!s_save_note) notify("wiiu-recorder: still saving the previous clip...");
+        } else if (s_sess == SESS_ON && s_replay_window_us) {
+            s_save_req    = true;
+            s_saving_clip = true;
+            rumble(1, false);
+            s_save_note = 0;
+            if (!s_notify_ready ||
+                NotificationModule_AddDynamicNotification("wiiu-recorder: saving Replay...", &s_save_note) !=
+                    NOTIFICATION_MODULE_RESULT_SUCCESS) {
+                s_save_note = 0;
+                notify("wiiu-recorder: saving Replay...");
+            }
         } else {
             notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
         }
@@ -1349,9 +1367,22 @@ static bool update_recording_state(OSTime now) {
     if (ev) {
         s_saved_event = 0;
         uint32_t secs = s_last_saved_us / 1000000u;
-        if (ev == 1) notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, s_last_saved_mb);
-        else if (ev == 2) notify("wiiu-recorder: Replay saved: last %u:%02u", secs / 60u, secs % 60u);
-        else notify("wiiu-recorder: nothing to save yet");
+        if (ev == 1) {
+            notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, s_last_saved_mb);
+        } else {
+            char text[96];
+            if (ev == 2) snprintf(text, sizeof(text), "wiiu-recorder: Replay saved: last %u:%02u", secs / 60u, secs % 60u);
+            else snprintf(text, sizeof(text), "wiiu-recorder: nothing to save yet");
+            if (s_save_note) {
+                NotificationModule_UpdateDynamicNotificationText(s_save_note, text);
+                NotificationModule_FinishDynamicNotification(s_save_note, 3.0f);
+                s_save_note = 0;
+                wr_log("notify: %s", text);
+            } else {
+                notify("%s", text);
+            }
+            s_saving_clip = false;
+        }
         rumble(ev > 0 ? 2 : 1, ev < 0);
     }
 
@@ -1389,7 +1420,14 @@ static bool update_recording_state(OSTime now) {
         }
         return false;
     case SESS_STOPPING:
-        if (!s_file_open && !s_close_req) s_sess = SESS_OFF;
+        if (!s_file_open && !s_close_req) {
+            s_sess = SESS_OFF;
+            if (s_save_note) { /* the game is closing before the clip finished */
+                NotificationModule_FinishDynamicNotification(s_save_note, 0.5f);
+                s_save_note = 0;
+            }
+            s_saving_clip = false;
+        }
         return false;
     case SESS_ON:
         break;
