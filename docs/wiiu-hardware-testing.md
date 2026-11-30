@@ -331,3 +331,17 @@ Console time is estimated by scaling host time by ~29× (calibrated: XOR-RLE too
 (q*N* = drop *N* low bits per channel; cr*t* = keep the previous pixel unless a channel changes by more than *t*.)
 Visual check: `screenshots/wiiu/codec-q0-q1-q2.png` (lossless / q1 / q2 crops) — q1 is hard to tell from
 lossless; q2 shows banding. Add ~22 ms/frame for the downscale.
+
+## v0.0.29: lossless q565 vs lossy q1+q565 on hardware (2026-11-30)
+
+Two 20 s windows in one session, 640×360 @ 15 fps target. Both converted cleanly with `rwu2mp4.py`.
+
+| window | codec | frames written / 300 | drops | file | avg KB/frame | encode avg / max ms (incl. ~13–21 ms downscale) |
+|---|---|---|---|---|---|---|
+| 0 (~30–50 s) | q565 lossless | 213 | 87, all in the first ~6 s | 40.0 MB | 188 | 24 / 32 |
+| 1 (~60–80 s) | q1 + q565 lossy | 281 | 19, all in the first ~5 s | 62.9 MB | 224 | 31 / 38 |
+
+- q565 on console is much faster than the offline estimate (~8–11 ms on top of the downscale, not ~33 ms).
+- Both windows kept up at 15 fps once warmed up; every drop happened at the start of a window, while the SD writer
+  was slow (as low as 0.5 MB/s at first, ~5.2 MB/s later), with the 5-slot ring full.
+- The windows recorded different scenes, so their sizes are not directly comparable (window 1 had more motion).
