@@ -43,7 +43,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.5"
+#define WR_VERSION "v0.1.6"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -255,7 +255,10 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
 #define WR_RING_CAP       (400u * 1024u) /* q565 3D frames averaged ~240 KB at 640x360; larger ones are dropped */
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31
-#define WR_IO_CHUNK       (512u * 1024u) /* whole frame records go out in one FSWriteFile */
+#define WR_IO_CHUNK       (512u * 1024u)
+/* v0.1.5 SD test on the user's card: sync 128 KB writes 4.2 MB/s, 512 KB 16.0 MB/s, 2 MB 11.3 MB/s. Frame records
+ * (~100-250 KB) written one by one ran at ~5 MB/s, so the writer batches them into WR_IO_CHUNK-sized writes. */
+#define WR_STAGE_CAP      (1024u * 1024u)
 #define WR_RING_RESERVE   3u /* GamePad captures are skipped when fewer free slots remain, to protect the TV */
 #define WR_WARMUP_BYTES   (4u * 1024u * 1024u)
 #define WR_MAX_FILE_BYTES (3900u * 1024u * 1024u) /* FAT32 limit is 4 GiB */
@@ -293,6 +296,8 @@ static stream_t s_streams[2]; /* 0 TV, 1 GamePad */
 static const char *const s_stream_name[2] = {"TV", "GamePad"};
 static bool s_shared_ready = false, s_shared_failed = false;
 static uint16_t *s_frame = NULL;
+static uint8_t *s_stage  = NULL; /* writer batching buffer */
+static uint32_t s_stage_len = 0;
 static ring_slot_t s_ring[WR_RING_SLOTS];
 static uint32_t s_enc_slot = 0, s_wr_slot = 0;
 
@@ -382,7 +387,8 @@ static bool ensure_shared(void) {
     if (s_shared_failed) return false;
     s_shared_failed = true;
     s_frame = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
-    if (!s_frame) return false;
+    s_stage = mem2_alloc(WR_STAGE_CAP, 64);
+    if (!s_frame || !s_stage) return false;
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
         s_ring[i].state = 0;
         s_ring[i].data  = mem2_alloc(32u + WR_RING_CAP, 64);
@@ -524,6 +530,30 @@ static bool fs_write(const uint8_t *p, uint32_t len) {
     return true;
 }
 
+/* Append to the batching buffer; write out every full WR_IO_CHUNK. `final` also writes the remainder. */
+static bool stage_write(const uint8_t *p, uint32_t len, bool final) {
+    bool ok = true;
+    while (len > 0) {
+        uint32_t n = WR_STAGE_CAP - s_stage_len;
+        if (n > len) n = len;
+        memcpy(s_stage + s_stage_len, p, n);
+        s_stage_len += n;
+        p += n;
+        len -= n;
+        uint32_t full = (s_stage_len / WR_IO_CHUNK) * WR_IO_CHUNK;
+        if (full) {
+            ok = fs_write(s_stage, full) && ok;
+            memmove(s_stage, s_stage + full, s_stage_len - full);
+            s_stage_len -= full;
+        }
+    }
+    if (final && s_stage_len) {
+        ok = fs_write(s_stage, s_stage_len) && ok;
+        s_stage_len = 0;
+    }
+    return ok;
+}
+
 static bool fs_ready(void) {
     if (s_fs_client) return true;
     FSClient *client  = mem2_alloc(sizeof(FSClient), 64);
@@ -659,7 +689,8 @@ static void writer_open(void) {
     put_be32(h + 20, s_cfg_fps);
     put_be32(h + 24, s_streams[1].wanted ? s_streams[1].out_w : 0);
     put_be32(h + 28, s_streams[1].wanted ? s_streams[1].out_h : 0);
-    if (!fs_write(h, 32)) {
+    s_stage_len = 0;
+    if (!stage_write(h, 32, false)) {
         s_file_failed = true;
         return;
     }
@@ -674,7 +705,7 @@ static void writer_close(void) {
     memcpy(e, "END!", 4);
     put_be32(e + 4, s_written);
     put_be32(e + 8, s_streams[0].drop_busy + s_streams[1].drop_busy + s_drop_ring + s_too_big);
-    fs_write(e, 20);
+    stage_write(e, 20, true);
     FSCloseFile(s_fs_client, s_fs_block, s_fs_file, FS_ERROR_FLAG_ALL);
     s_close_req = false;
     __atomic_store_n(&s_file_open, false, __ATOMIC_RELEASE);
@@ -699,7 +730,7 @@ static int writer_main(int argc, void *argv) {
             put_be32(r + 12, slot->flags);
             put_be32(r + 16, slot->size);
             memset(r + 20, 0, 12);
-            if (fs_write(r, 32u + slot->size)) {
+            if (stage_write(r, 32u + slot->size, false)) {
                 s_written++;
                 s_wr_bytes += 32u + slot->size;
             }
@@ -969,6 +1000,8 @@ static void reset_for_new_process(void) {
     s_shared_ready = s_shared_failed = false;
     memset(s_ring, 0, sizeof(s_ring));
     s_frame = NULL;
+    s_stage = NULL;
+    s_stage_len = 0;
     s_enc_slot = s_wr_slot = 0;
     s_enc_busy = false;
     s_stop_threads = s_open_req = s_close_req = s_file_open = s_file_failed = false;

@@ -399,3 +399,18 @@ SM3DW, TV + GamePad, 15 fps lossless, 23.9 s. Both streams converted cleanly (`�
   the TV, 6 ring drops. The scene needed ~5.0 MB/s and the SD delivered ~5.0–5.1 MB/s: a bandwidth limit, not
   buffering.
 - GamePad at **Half**: 28 s, 639 frames written, **0 drops**, ~4.3 MB/s.
+
+## v0.1.5 SD speed test (2026-11-30)
+
+8 MB per variant, after the warm-up, in SM3DW:
+
+| writes | in flight | MB/s |
+|---|---|---|
+| 128 KB | 1 | 4.2 |
+| **512 KB** | 1 | **16.0** |
+| 2 MB | 1 | 11.3 |
+| 512 KB | 4 | ~16 (log line lost; reported as best) |
+| 2 MB | 4 | 9.7 |
+
+**The SD card is not the limit: write size is.** The recorder wrote each ~100–250 KB frame record separately and
+got ~5 MB/s, in line with the 128 KB result. v0.1.6 batches records into 512 KB writes. Async writes gave no gain.
