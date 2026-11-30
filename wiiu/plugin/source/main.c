@@ -32,7 +32,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.16-gpucopy");
+WUPS_PLUGIN_VERSION("v0.0.17-steps");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -123,6 +123,10 @@ static uint32_t s_copy_calls[2];
 static GX2Surface s_linear;
 static bool s_linear_ready  = false;
 static bool s_linear_failed = false;
+static bool s_logged_first_copy = false;
+
+/* v0.0.16 crashed on the first sample, during the loading screen. Start later and log each step once. */
+#define WR_SAMPLE_START_FRAME 1200u
 
 static bool ensure_linear(const GX2Surface *src) {
     if (s_linear_ready) {
@@ -141,7 +145,10 @@ static bool ensure_linear(const GX2Surface *src) {
     s_linear.aa        = GX2_AA_MODE1X;
     s_linear.use       = GX2_SURFACE_USE_TEXTURE;
     s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
+    probe_log("step calc w=%u h=%u fmt=0x%X", src->width, src->height, (unsigned) src->format);
     GX2CalcSurfaceSizeAndAlignment(&s_linear);
+    probe_log("step alloc size=%u align=%u fn=%p", s_linear.imageSize, s_linear.alignment,
+              (void *) MEMAllocFromDefaultHeapEx);
     s_linear.image = MEMAllocFromDefaultHeapEx(s_linear.imageSize, s_linear.alignment);
     probe_log("linear_alloc image=%p size=%u align=%u pitch=%u", s_linear.image, s_linear.imageSize,
               s_linear.alignment, s_linear.pitch);
@@ -162,11 +169,22 @@ static void sample_tv(const GX2ColorBuffer *buffer, uint32_t n) {
         return;
     }
 
+    bool first = !s_logged_first_copy;
+    if (first) {
+        probe_log("step copy src=%p mip=%u slice=%u", src->image, buffer->viewMip, buffer->viewFirstSlice);
+    }
     OSTime t0 = OSGetTime();
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
     GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
+    if (first) {
+        probe_log("step drawdone");
+    }
     GX2DrawDone();
     OSTime t1 = OSGetTime();
+    if (first) {
+        s_logged_first_copy = true;
+        probe_log("step hash");
+    }
     DCInvalidateRange(s_linear.image, s_linear.imageSize);
 
     uint32_t stride = s_linear.pitch * 4u; /* R10G10B10A2 is 32 bits per pixel */
@@ -193,7 +211,7 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     real_GX2CopyColorBufferToScanBuffer(buffer, target);
     uint32_t idx = (target == GX2_SCAN_TARGET_DRC) ? 1u : 0u;
     uint32_t n   = ++s_copy_calls[idx];
-    if (idx == 0 && buffer && n % WR_META_LOG_INTERVAL == 1) {
+    if (idx == 0 && buffer && n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1) {
         sample_tv(buffer, n);
     }
 }
@@ -233,8 +251,9 @@ static void reset_title_patch(void) {
     s_copy_calls[0]   = 0;
     s_copy_calls[1]   = 0;
     /* A heap block from the previous process is not valid here; allocate again on first sample. */
-    s_linear_ready  = false;
-    s_linear_failed = false;
+    s_linear_ready      = false;
+    s_linear_failed     = false;
+    s_logged_first_copy = false;
 }
 
 static void install_title_patch(void) {
