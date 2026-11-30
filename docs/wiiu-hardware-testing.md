@@ -312,3 +312,22 @@ not the plugin. CPU downscale on the worker (core 0, prio 31; game renders on co
 - SD writer sustained ~5.4 MB/s. File open ahead of time took 240 ms.
 - Bug: the writer re-opened a new file after closing (519 empty `.rwu` files, since deleted); fixed in v0.0.28.
 - FTP download of the 163 MB file took ~2 min (~1.4 MB/s).
+
+## Codec comparison on the v0.0.27 recording (offline, 2026-11-30)
+
+`tools/wiiu/codec_bench.c` over the 374 real 640×360 frames. SD budget measured on hardware: ~5.4 MB/s.
+Console time is estimated by scaling host time by ~29× (calibrated: XOR-RLE took ~11 ms on console, 375 µs here).
+
+| codec | avg KB/frame | ratio | MB/s @15 | MB/s @30 | PSNR dB | est. console ms |
+|---|---|---|---|---|---|---|
+| xrle (v0.0.27) | 427 | 1.05× | 6.56 | 13.1 | lossless | ~11 |
+| xrle+huff | 302 | 1.49× | 4.63 | 9.3 | lossless | ~42 |
+| **q565** | 237 | 1.90× | 3.64 | 7.3 | lossless | ~33 |
+| q565+huff | 204 | 2.20× | 3.14 | 6.3 | lossless | ~48 |
+| cr2+xrle+huff | 217 | 2.08× | 3.33 | 6.7 | 33.4 | ~40 |
+| **q1+q565+huff** | 161 | 2.79× | 2.48 | 5.0 | 33.7 | ~41 |
+| q2+q565+huff | 107 | 4.20× | 1.65 | 3.3 | 24.8 | ~29 |
+
+(q*N* = drop *N* low bits per channel; cr*t* = keep the previous pixel unless a channel changes by more than *t*.)
+Visual check: `screenshots/wiiu/codec-q0-q1-q2.png` (lossless / q1 / q2 crops) — q1 is hard to tell from
+lossless; q2 shows banding. Add ~22 ms/frame for the downscale.
