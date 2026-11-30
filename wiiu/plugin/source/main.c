@@ -34,6 +34,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sndcore2/core.h>
+#include <sndcore2/device.h>
 #include <vpad/input.h>
 #include <whb/log.h>
 #include <whb/log_module.h>
@@ -44,7 +46,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.7"
+#define WR_VERSION "v0.4.0-audioprobe"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -342,7 +344,7 @@ typedef struct {
 
 
 static bool s_patched_game = false;
-#define WR_PATCHES 3u
+#define WR_PATCHES 4u
 static PatchedFunctionHandle s_patch_handles[WR_PATCHES];
 static volatile uint32_t s_pad_hold = 0;
 static volatile int8_t s_pad_sticks[4];
@@ -1596,8 +1598,11 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     real_GX2CopyColorBufferToScanBuffer(buffer, target);
 }
 
+static void audio_probe_tick(OSTime now);
+
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
+    audio_probe_tick(OSGetTime());
     for (uint32_t i = 0; i < 2; i++) {
         for (uint32_t k = 0; k < 2; k++) {
             copy_buf_t *b = &s_streams[i].bufs[k];
@@ -1625,12 +1630,101 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
     return n;
 }
 
+/* ============================================================================================================
+ * Audio probe (v0.4.0, diagnostic only). The AX final-mix callback receives each device's final mix every audio
+ * frame, but its argument's layout is undocumented in wut. We install our callback on the TV device (chaining any
+ * callback the game registers, via the AXRegisterDeviceFinalMixCallback hook), snapshot the argument and the memory
+ * it points to, and log it so the layout can be worked out. Nothing is recorded yet.
+ * ========================================================================================================== */
+static AXDeviceFinalMixCallback s_ax_prev[3];
+static bool s_ax_installed = false;
+static volatile uint32_t s_ax_calls = 0;
+static volatile uint32_t s_ax_snap[8];      /* first 32 bytes of the callback argument */
+static volatile uint32_t s_ax_ptr_snap[8];  /* first 32 bytes at word 0 of the argument (if it looks like a pointer) */
+static volatile uint32_t s_ax_ptr2_snap[8]; /* first 32 bytes at the pointer stored there (pointer-to-pointer) */
+static volatile int32_t s_ax_peak1 = 0, s_ax_peak2 = 0; /* max |int32| over 144 values under each guess */
+static OSTime s_ax_last_log = 0;
+
+static bool plausible_ptr(uint32_t a) {
+    return (a >= 0x10000000u && a < 0x50000000u) || (a >= 0xF4000000u && a < 0xF6000000u);
+}
+
+static void ax_probe_cb(void *arg) {
+    s_ax_calls++;
+    const uint32_t *w = (const uint32_t *) arg;
+    if (!w) return;
+    for (int i = 0; i < 8; i++) s_ax_snap[i] = w[i];
+    if (plausible_ptr(w[0])) {
+        const int32_t *p = (const int32_t *) (uintptr_t) w[0];
+        int32_t pk       = 0;
+        for (int i = 0; i < 8; i++) s_ax_ptr_snap[i] = (uint32_t) p[i];
+        for (int i = 0; i < 144; i++) {
+            int32_t v = p[i] < 0 ? -p[i] : p[i];
+            if (v > pk) pk = v;
+        }
+        if (pk > s_ax_peak1) s_ax_peak1 = pk;
+        if (plausible_ptr((uint32_t) p[0])) {
+            const int32_t *q = (const int32_t *) (uintptr_t) (uint32_t) p[0];
+            int32_t pk2      = 0;
+            for (int i = 0; i < 8; i++) s_ax_ptr2_snap[i] = (uint32_t) q[i];
+            for (int i = 0; i < 144; i++) {
+                int32_t v = q[i] < 0 ? -q[i] : q[i];
+                if (v > pk2) pk2 = v;
+            }
+            if (pk2 > s_ax_peak2) s_ax_peak2 = pk2;
+        }
+    }
+}
+
+static void ax_tv_cb(void *arg) {
+    if (s_ax_prev[AX_DEVICE_TYPE_TV]) s_ax_prev[AX_DEVICE_TYPE_TV](arg); /* the game's own processing first */
+    ax_probe_cb(arg);
+}
+
+DECL_FUNCTION(AXResult, AXRegisterDeviceFinalMixCallback, AXDeviceType type, AXDeviceFinalMixCallback func) {
+    if (type == AX_DEVICE_TYPE_TV && s_ax_installed) { /* keep ours installed; chain the game's */
+        s_ax_prev[type] = func;
+        wr_log("audio: game registered a TV final-mix callback %p (chained)", (void *) func);
+        return 0;
+    }
+    return real_AXRegisterDeviceFinalMixCallback(type, func);
+}
+
+static void audio_probe_tick(OSTime now) {
+    if (!s_ax_installed) {
+        if (!AXIsInit()) return;
+        AXGetDeviceFinalMixCallback(AX_DEVICE_TYPE_TV, &s_ax_prev[AX_DEVICE_TYPE_TV]);
+        AXResult r = real_AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_TV, ax_tv_cb);
+        s_ax_installed = true;
+        s_ax_last_log  = now;
+        wr_log("audio: installed TV final-mix callback r=%d prev=%p rate=%u samples/frame=%u", r,
+               (void *) s_ax_prev[AX_DEVICE_TYPE_TV], AXGetInputSamplesPerSec(), AXGetInputSamplesPerFrame());
+        return;
+    }
+    if (OSTicksToSeconds(now - s_ax_last_log) < 3) return;
+    uint32_t secs = (uint32_t) OSTicksToSeconds(now - s_ax_last_log);
+    s_ax_last_log = now;
+    wr_log("audio: calls/s=%u arg=%08X %08X %08X %08X %08X %08X %08X %08X", s_ax_calls / (secs ? secs : 1),
+           s_ax_snap[0], s_ax_snap[1], s_ax_snap[2], s_ax_snap[3], s_ax_snap[4], s_ax_snap[5], s_ax_snap[6],
+           s_ax_snap[7]);
+    wr_log("audio: *w0=%08X %08X %08X %08X %08X %08X %08X %08X peak=%d", s_ax_ptr_snap[0], s_ax_ptr_snap[1],
+           s_ax_ptr_snap[2], s_ax_ptr_snap[3], s_ax_ptr_snap[4], s_ax_ptr_snap[5], s_ax_ptr_snap[6], s_ax_ptr_snap[7],
+           s_ax_peak1);
+    wr_log("audio: **w0=%08X %08X %08X %08X %08X %08X %08X %08X peak=%d", s_ax_ptr2_snap[0], s_ax_ptr2_snap[1],
+           s_ax_ptr2_snap[2], s_ax_ptr2_snap[3], s_ax_ptr2_snap[4], s_ax_ptr2_snap[5], s_ax_ptr2_snap[6],
+           s_ax_ptr2_snap[7], s_ax_peak2);
+    s_ax_calls = 0;
+    s_ax_peak1 = s_ax_peak2 = 0;
+}
+
 /* Library exports, so use the library-export patch type (executable-by-name does not resolve them). */
 static function_replacement_data_t s_patches[] = {
     REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL),
     REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer, LIBRARY_GX2, GX2CopyColorBufferToScanBuffer,
                                  FP_TARGET_PROCESS_ALL),
     REPLACE_FUNCTION_FOR_PROCESS(VPADRead, LIBRARY_VPAD, VPADRead, FP_TARGET_PROCESS_ALL),
+    REPLACE_FUNCTION_FOR_PROCESS(AXRegisterDeviceFinalMixCallback, LIBRARY_SNDCORE2, AXRegisterDeviceFinalMixCallback,
+                                 FP_TARGET_PROCESS_ALL),
 };
 
 /* Everything above belonged to the previous process (heap, threads, FS client, patches); forget it. */
@@ -1675,6 +1769,8 @@ static void reset_for_new_process(void) {
     s_prewarm_started = false;
     s_warm_req = false;
     s_pad_hold = 0;
+    s_ax_installed = false;
+    s_ax_prev[0] = s_ax_prev[1] = s_ax_prev[2] = NULL;
 }
 
 static bool is_game_title(uint64_t title) {
