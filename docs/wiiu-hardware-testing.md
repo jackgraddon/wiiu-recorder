@@ -490,3 +490,11 @@ notification (updated in place with the result), a buzz on press, and ignores ex
 
 Clip 1 at 41.9 s: 7 parts moved, "clip saved: last 0:31". Clip 2 at 57.8 s: saved in full (user-confirmed; its log
 lines were lost over UDP), overlapping footage copied in the background.
+
+## v0.3.6: marker + clip during a recording (2026-11-30)
+
+Recording started 14:51:58; save combo at 0:14 → "marker added at 0:14" + clip (4 parts moved, 3 copied = 76 MB,
+"clip saved: last 0:30" after ~15 s). The marker converts at 14.9 s (`--markers` cut a clip). Bug: the stop press at
+14:52:19 waited for the clip's copies before ending the recording, so the recording kept going ~9 s longer (30.1 s
+instead of ~21 s) with no on-screen response. v0.3.7 ends the recording at the press (only the folder move waits)
+and shows "stopping recording..." immediately, updated to "recording saved …".

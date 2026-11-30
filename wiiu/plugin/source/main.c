@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.3.6"
+#define WR_VERSION "v0.3.7"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -741,6 +741,9 @@ static bool s_seg_has_frame = false;
 
 /* writer requests (game thread sets, writer clears) and results */
 static volatile bool s_keep_req = false, s_unkeep_req = false;
+/* v0.3.6 kept recording until clip copies that read the recording finished (a 21 s recording came out 30 s). Now the
+ * recording ends at the press; only moving its parts into the folder waits for those copies. */
+static bool s_finish_pending = false;
 static volatile bool s_keeping = false;         /* writer: segments are being kept for a manual recording */
 static volatile bool s_keep_at_open = false;    /* the session starts with a manual recording */
 static volatile uint32_t s_last_saved_us = 0;   /* length of the last kept clip / recording */
@@ -1094,7 +1097,8 @@ static void finish_manual(void) {
 static void session_close(void) {
     for (int i = 0; i < 400 && copies_pending(); i++) OSSleepTicks(OSMillisecondsToTicks(10)); /* <= 4 s */
     seg_close();
-    if (s_keeping) finish_manual();
+    if (s_keeping || s_finish_pending) finish_manual();
+    s_finish_pending   = false;
     s_replay_window_us = 0;
     prune_segments(); /* window 0: removes every unkept segment */
     s_close_req = false;
@@ -1165,7 +1169,7 @@ static int writer_main(int argc, void *argv) {
             s_wr_slot = (s_wr_slot + 1u) % WR_RING_SLOTS;
             continue;
         }
-        if (s_file_open && s_keep_req) { /* manual recording starts during Replay: keep from a fresh segment */
+        if (s_file_open && s_keep_req && !s_finish_pending) { /* manual recording starts during Replay: keep from a fresh segment */
             s_keep_req = false;
             seg_close();
             prune_segments();
@@ -1174,11 +1178,17 @@ static int writer_main(int argc, void *argv) {
             continue;
         }
         /* Kept parts may be the source of a running copy, so they are only moved once copying has finished. */
-        if (s_file_open && s_unkeep_req && !copies_pending()) { /* manual recording stops, Replay continues */
+        if (s_file_open && s_unkeep_req) { /* manual recording stops now; Replay continues in fresh parts */
             s_unkeep_req = false;
             seg_close();
-            finish_manual();
+            s_keeping        = false;
+            s_finish_pending = true;
             if (!seg_open()) s_file_failed = true;
+            continue;
+        }
+        if (s_finish_pending && !copies_pending()) { /* kept parts are no longer being read: move them */
+            s_finish_pending = false;
+            finish_manual();
             continue;
         }
         if (s_file_open && s_clip_req_head != s_clip_req_tail &&
@@ -1354,8 +1364,17 @@ static void stop_session(const char *why) {
     log_stats("final");
 }
 
+static NotificationModuleHandle s_stop_note = 0;
+
 static void manual_stop(const char *why) {
     wr_log("recording stop (%s)", why);
+    s_stop_note = 0;
+    if (!s_notify_ready ||
+        NotificationModule_AddDynamicNotification("wiiu-recorder: stopping recording...", &s_stop_note) !=
+            NOTIFICATION_MODULE_RESULT_SUCCESS) {
+        s_stop_note = 0;
+    }
+    rumble(1, false);
     if (s_replay_window_us) {
         s_unkeep_req = true; /* Replay keeps running */
         s_manual     = false;
@@ -1446,7 +1465,17 @@ static bool update_recording_state(OSTime now) {
         s_saved_event = 0;
         uint32_t secs = s_last_saved_us / 1000000u;
         if (ev == 1) {
-            notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, s_last_saved_mb);
+            char text[96];
+            snprintf(text, sizeof(text), "wiiu-recorder: recording saved %u:%02u (%u MB)", secs / 60u, secs % 60u,
+                     s_last_saved_mb);
+            if (s_stop_note) {
+                NotificationModule_UpdateDynamicNotificationText(s_stop_note, text);
+                NotificationModule_FinishDynamicNotification(s_stop_note, 3.0f);
+                s_stop_note = 0;
+                wr_log("notify: %s", text);
+            } else {
+                notify("%s", text);
+            }
         }
         rumble(2, false);
     }
@@ -1495,6 +1524,8 @@ static bool update_recording_state(OSTime now) {
                 if (s_clip_res[i % WR_CLIP_Q].note) NotificationModule_FinishDynamicNotification(s_clip_res[i % WR_CLIP_Q].note, 0.5f);
             }
             s_clip_req_head = s_clip_req_tail = s_clip_res_head = s_clip_res_tail = 0;
+            if (s_stop_note) NotificationModule_FinishDynamicNotification(s_stop_note, 0.5f);
+            s_stop_note = 0;
         }
         return false;
     case SESS_ON:
@@ -1630,6 +1661,8 @@ static void reset_for_new_process(void) {
     s_sess = SESS_OFF;
     s_manual = s_replay_failed = false;
     s_keep_req = s_unkeep_req = s_keeping = false;
+    s_finish_pending = false;
+    s_stop_note = 0;
     s_seg_open = false;
     s_seg_count = 0;
     s_saved_event = 0;
