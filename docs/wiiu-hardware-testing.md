@@ -382,3 +382,13 @@ Lossless q565, 640×360, 15 fps, 30 s, with two GPU copy buffers overlapping cop
 - v0.1.0 rumble was too weak to notice; v0.1.1 added NotificationModule messages and longer pulses.
 - The "recording started" notification appeared in the recording: our copy ran after the rest of the
   `GX2CopyColorBufferToScanBuffer` chain. v0.1.2 queues our copy before calling the chain.
+
+## v0.1.2–v0.1.3: GamePad capture (passed, 2026-11-30)
+
+SM3DW, TV + GamePad, 15 fps lossless, 23.9 s. Both streams converted cleanly (`…-tv.mp4` 640×360,
+`…-gamepad.mp4` 426×240, `screenshots/wiiu/v0.1.3-gamepad.png`).
+
+- The "recording started" notification is **no longer in the TV video** (v0.1.2: copy before the hook chain).
+- 358 slots per screen, 0 busy drops; 690 of 716 frames written. 26 `drop_ring` drops (~4%), all in the second
+  10 s: two screens need ~4.1 MB/s and the SD dipped below that. Encode 19 ms avg per picture.
+- Warm-up 8.6 s this time. Memory for both screens was available in SM3DW.
