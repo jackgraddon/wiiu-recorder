@@ -287,3 +287,15 @@ first frame 09:50:05.0). World 1 map visible at ~09:50:32. The user still felt t
 a felt stutter). So at least these hitches are not caused by our frame writes; SM3DW appears to hitch on its own
 on the world map. Earlier "stutter during sends/writes" reports were probably coincidence. A no-plugin baseline
 would confirm.
+
+## v0.0.26-downscale (passed, 2026-11-30)
+
+Baseline note: the user disabled the plugin and still felt occasional stutter; likely GamePad radio congestion,
+not the plugin. CPU downscale on the worker (core 0, prio 31; game renders on core 1) works:
+640×360 RGB565 frames decode correctly (`screenshots/wiiu/v0.0.26-640x360.png`).
+
+- Conversion: 21.9 ms avg, 23.7 ms max per frame (point-sample 2×2 + 10-bit → RGB565).
+- Steady state: exactly 15 captures per second at the 15 fps target with 0 drops.
+- Drops: 44 at the window start, all caused by the first SD save (2.9 s: FS client setup + mkdir + open). A later
+  save took 95 ms (1 drop). 104 captures in the 10 s window (3rd save index 150 was never reached).
+- So: open the recording file before capture starts, and never do FS work inline with the capture path.
