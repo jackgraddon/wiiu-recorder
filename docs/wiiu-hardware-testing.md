@@ -255,3 +255,9 @@ Sending the `.wps` with `wiiload` (port 4299, Aroma wiiload plugin) was accepted
 but the reloaded probe logged nothing, and launching SM3DW afterwards crashed the console. Likely cause: the
 probe's static state (WHB/patch flags, FunctionPatcher handles) is not valid in the reloaded instance. Until the
 probe resets all of that on load, install by FTP to the SD card and do a full reboot.
+
+## v0.0.20-sendthread (2026-11-30)
+
+Frames are sent from a detached worker thread (priority 28, core 2, stack/OSThread from game MEM2). All 3 frames
+arrived (9.2–10.9 s each, so throughput is unchanged at ~3 Mbit/s: the bottleneck is the Wii U network path, not
+the game thread). Game exited cleanly back to the Wii U Menu. GPU-copy wait per sample: 2.2–14.5 ms.
