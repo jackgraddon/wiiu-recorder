@@ -460,3 +460,11 @@ moved 10 parts into `…-replay/` instantly; the clip converts to 33.2 s TV + Ga
 the game closed. Losses ~2.6% (GamePad 14 skipped, 10 ring drops) — segment rotation adds SD work every 5 s.
 Bug: 3 of the 10 parts were tiny (90–140 KB) because an unsigned time difference wrapped when a GamePad frame was
 slightly older than the segment start; fixed in v0.3.1.
+
+## v0.3.1: manual recording during Replay (2026-11-30)
+
+Replay 30 s. Sequence in the log: Replay save at 14:03:52 (0:32, 7 parts) → recording started 14:04:11 → Replay save
+at 14:04:29 (**0:14**, 3 parts) → recording stopped 14:04:41 (7 parts, converts to 30.5 s) → game closed.
+Part sizes are normal now (13–30 MB; the v0.3.0 tiny-part bug is gone).
+The 0:14 clip is a design limitation, not a crash: saving *moves* parts, so a clip can only contain history that is
+newer than the previous clip and not already being kept by a running recording (here: 14:03:52 → 14:04:11).
