@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.24-isolate");
+WUPS_PLUGIN_VERSION("v0.0.25-control");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -245,7 +245,7 @@ static void analyse_linear(uint32_t n, uint32_t wait_frames) {
 #define WR_FRAME_PORT     4406
 #define WR_FRAME_FIRST    1801u /* ~30 s in, past loading */
 #define WR_FRAME_SPACING  600u  /* ~10 s apart */
-#define WR_FRAME_COUNT    3u
+#define WR_FRAME_COUNT    0u /* v0.0.25 control run: no frame events at all */
 #define WR_SEND_CHUNK     (64u * 1024u)
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31 /* lowest application priority */
@@ -505,6 +505,9 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
 
     bool want_frame = s_frames_requested < WR_FRAME_COUNT && n >= WR_FRAME_FIRST &&
                       (n - WR_FRAME_FIRST) % WR_FRAME_SPACING == 0;
+    if (n % 600u == 0) {
+        probe_log("tick n=%u", n); /* ~10 s markers to line the log up with a stopwatch */
+    }
     if (!want_frame && !(n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1)) {
         return;
     }

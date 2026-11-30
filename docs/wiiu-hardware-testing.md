@@ -269,3 +269,12 @@ the game thread). Game exited cleanly back to the Wii U Menu. GPU-copy wait per 
 - v0.0.22: frames written to SD (`fs:/vol/external01/wiiu-recorder/frame-N.wrf`) via newlib `fopen/fwrite` from
   the worker. All 3 saved and decode correctly (World 1 map). Speed only 1.4–4.2 MB/s, and the game still stuttered
   during writes. So heavy worker I/O (network or SD) disturbs the game, not the game-thread work.
+
+## v0.0.23–v0.0.24 stutter isolation (2026-11-30)
+
+- v0.0.23 (direct coreinit FS writes, three pacing profiles): 1.7–3.5 MB/s overall (6.2 MB/s busy with 64 KB
+  pieces). User felt stutter at all three write moments, so pacing was not the trigger.
+- v0.0.24: memory-only 3.7 MB copy took 55 ms; a tiny 64 KB open/write/close took **1110 ms**; a paced full write
+  took 4.1 s. User's stopwatch laps (started a few seconds after launch): 24, 35, 55, 90 s, which do not clearly
+  match the ~30/40/50 s events (and 90 s had no event). Next: v0.0.25 control run with no frame events, to see
+  whether SM3DW stutters on its own.
