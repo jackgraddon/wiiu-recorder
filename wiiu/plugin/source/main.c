@@ -11,6 +11,7 @@
 #include <coreinit/memexpheap.h>
 #include <coreinit/memheap.h>
 #include <coreinit/time.h>
+#include <coreinit/thread.h>
 #include <coreinit/title.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -39,7 +40,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.19-framesend");
+WUPS_PLUGIN_VERSION("v0.0.20-sendthread");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -223,28 +224,25 @@ static void sample_tv(const GX2ColorBuffer *buffer, uint32_t n) {
               (unsigned) OSTicksToMicroseconds(t2 - t1));
 }
 
-/* v0.0.19: stream a few complete TV frames to a PC for visual verification. The linear copy is sent over a
- * non-blocking TCP socket, a slice per frame, so the game thread never waits on the network. While a frame is
- * being sent the linear buffer is not refreshed. Protocol: "WRF1" + width, height, pitch, format, byte count
- * (big-endian u32 each), then the raw R10G10B10A2 surface. Receiver: tools/wiiu/frame_receiver.py. */
-#define WR_FRAME_HOST       "10.0.0.174"
-#define WR_FRAME_PORT       4406
-#define WR_FRAME_FIRST      1801u /* ~30 s in, past loading */
-#define WR_FRAME_SPACING    600u  /* ~10 s apart */
-#define WR_FRAME_COUNT      3u
-#define WR_SEND_PER_FRAME   (256u * 1024u)
-#define WR_CONNECT_TIMEOUT  180u /* frames */
+/* v0.0.20: stream a few complete TV frames to a PC for visual verification, from a low-priority worker thread so
+ * the game thread never touches the network (v0.0.19 sent on the game thread and stuttered). The game thread only
+ * does the GPU copy into the linear buffer and raises a request; the buffer is not refreshed until the worker is
+ * done with it. Protocol: "WRF1" + width, height, pitch, format, byte count (big-endian u32 each), then the raw
+ * R10G10B10A2 surface. Receiver: tools/wiiu/frame_receiver.py. */
+#define WR_FRAME_HOST     "10.0.0.174"
+#define WR_FRAME_PORT     4406
+#define WR_FRAME_FIRST    1801u /* ~30 s in, past loading */
+#define WR_FRAME_SPACING  600u  /* ~10 s apart */
+#define WR_FRAME_COUNT    3u
+#define WR_SEND_CHUNK     (64u * 1024u)
+#define WR_THREAD_STACK   (64u * 1024u)
+#define WR_THREAD_PRIO    28 /* lower priority than typical game threads (16) */
 
-typedef enum { SEND_IDLE, SEND_CONNECTING, SEND_STREAMING } send_phase_t;
-
-static send_phase_t s_send_phase = SEND_IDLE;
-static int s_send_fd             = -1;
-static uint32_t s_send_wait      = 0;
-static uint32_t s_send_off       = 0;
-static uint32_t s_send_total     = 0;
-static uint32_t s_frames_sent    = 0;
-static OSTime s_send_started     = 0;
-static uint8_t s_send_header[24];
+static OSThread *s_send_thread    = NULL;
+static uint8_t *s_send_stack      = NULL;
+static volatile bool s_send_busy  = false; /* set by game thread, cleared by worker */
+static volatile bool s_send_stop  = false;
+static uint32_t s_frames_requested = 0;
 
 static void put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t) (v >> 24);
@@ -253,98 +251,98 @@ static void put_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t) v;
 }
 
-static void send_close(const char *why) {
-    if (s_send_fd >= 0) {
-        close(s_send_fd);
-        s_send_fd = -1;
+static bool send_all(int fd, const uint8_t *p, uint32_t len) {
+    while (len > 0) {
+        int n = send(fd, p, len > WR_SEND_CHUNK ? WR_SEND_CHUNK : len, 0);
+        if (n <= 0) {
+            return false;
+        }
+        p += n;
+        len -= (uint32_t) n;
     }
-    probe_log("frame_send end=%s sent=%u/%u errno=%d", why, s_send_off, s_send_total, errno);
-    s_send_phase = SEND_IDLE;
+    return true;
 }
 
-static void send_start(void) {
-    s_send_total = 24u + s_linear.pitch * s_linear.height * 4u;
-    memcpy(s_send_header, "WRF1", 4);
-    put_be32(s_send_header + 4, s_linear.width);
-    put_be32(s_send_header + 8, s_linear.height);
-    put_be32(s_send_header + 12, s_linear.pitch);
-    put_be32(s_send_header + 16, (uint32_t) s_linear.format);
-    put_be32(s_send_header + 20, s_send_total - 24u);
-    s_send_off  = 0;
-    s_send_wait = 0;
+static void send_one_frame(uint32_t index) {
+    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
+    uint8_t header[24];
+    memcpy(header, "WRF1", 4);
+    put_be32(header + 4, s_linear.width);
+    put_be32(header + 8, s_linear.height);
+    put_be32(header + 12, s_linear.pitch);
+    put_be32(header + 16, (uint32_t) s_linear.format);
+    put_be32(header + 20, payload);
 
-    s_send_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (s_send_fd < 0) {
-        send_close("socket");
+    OSTime t0 = OSGetTime();
+    int fd    = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        probe_log("frame_send frame=%u end=socket errno=%d", index, errno);
         return;
     }
-    int one = 1;
-    setsockopt(s_send_fd, SOL_SOCKET, SO_NONBLOCK, &one, sizeof(one));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(WR_FRAME_PORT);
     addr.sin_addr.s_addr = inet_addr(WR_FRAME_HOST);
-    int rc = connect(s_send_fd, (struct sockaddr *) &addr, sizeof(addr));
-    probe_log("frame_send start bytes=%u connect=%d errno=%d", s_send_total, rc, errno);
-    s_send_started = OSGetTime();
-    s_send_phase   = SEND_CONNECTING;
-    if (rc == 0) {
-        s_send_phase = SEND_STREAMING;
-    } else if (errno != EINPROGRESS && errno != EALREADY && errno != EWOULDBLOCK) {
-        send_close("connect");
+    bool ok = connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0;
+    if (!ok) {
+        probe_log("frame_send frame=%u end=connect errno=%d", index, errno);
+    } else {
+        ok = send_all(fd, header, sizeof(header)) && send_all(fd, (const uint8_t *) s_linear.image, payload);
+        probe_log("frame_send frame=%u end=%s bytes=%u ms=%u errno=%d", index, ok ? "ok" : "send_error",
+                  payload + 24u, (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u), ok ? 0 : errno);
     }
+    close(fd);
 }
 
-static void send_step(void) {
-    if (s_send_phase == SEND_CONNECTING) {
-        struct pollfd pfd = {.fd = s_send_fd, .events = POLLOUT, .revents = 0};
-        int rc            = poll(&pfd, 1, 0);
-        if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
-            send_close("connect_refused");
-            return;
-        }
-        if (rc > 0 && (pfd.revents & POLLOUT)) {
-            s_send_phase = SEND_STREAMING;
-        } else if (++s_send_wait > WR_CONNECT_TIMEOUT) {
-            send_close("connect_timeout");
-            return;
+static int send_thread_main(int argc, void *argv) {
+    (void) argc;
+    (void) argv;
+    uint32_t done = 0;
+    while (!s_send_stop) {
+        if (s_send_busy) {
+            send_one_frame(++done);
+            __atomic_store_n(&s_send_busy, false, __ATOMIC_RELEASE);
         } else {
-            return;
+            OSSleepTicks(OSMillisecondsToTicks(10));
         }
     }
+    return 0;
+}
 
-    uint32_t budget = WR_SEND_PER_FRAME;
-    while (budget > 0 && s_send_off < s_send_total) {
-        const uint8_t *src;
-        uint32_t len;
-        if (s_send_off < 24u) {
-            src = s_send_header + s_send_off;
-            len = 24u - s_send_off;
-        } else {
-            src = (const uint8_t *) s_linear.image + (s_send_off - 24u);
-            len = s_send_total - s_send_off;
-        }
-        if (len > budget) {
-            len = budget;
-        }
-        int n = send(s_send_fd, src, len, 0);
-        if (n < 0) {
-            if (errno == EWOULDBLOCK || errno == EAGAIN) {
-                return;
-            }
-            send_close("send_error");
-            return;
-        }
-        s_send_off += (uint32_t) n;
-        budget -= (uint32_t) n;
+static bool ensure_send_thread(void) {
+    if (s_send_thread) {
+        return true;
     }
-    if (s_send_off >= s_send_total) {
-        s_frames_sent++;
-        probe_log("frame_send done frame=%u ms=%u", s_frames_sent,
-                  (unsigned) (OSTicksToMicroseconds(OSGetTime() - s_send_started) / 1000u));
-        send_close("ok");
+    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    if (!mem2) {
+        return false;
     }
+    OSThread *thread = MEMAllocFromExpHeapEx(mem2, sizeof(OSThread), 16);
+    uint8_t *stack   = MEMAllocFromExpHeapEx(mem2, WR_THREAD_STACK, 16);
+    if (!thread || !stack) {
+        probe_log("send_thread alloc failed thread=%p stack=%p", (void *) thread, (void *) stack);
+        if (thread) MEMFreeToExpHeap(mem2, thread);
+        if (stack) MEMFreeToExpHeap(mem2, stack);
+        return false;
+    }
+    memset(thread, 0, sizeof(OSThread));
+    s_send_stop = false;
+    s_send_busy = false;
+    if (!OSCreateThread(thread, send_thread_main, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK,
+                        WR_THREAD_PRIO, OS_THREAD_ATTRIB_AFFINITY_CPU2)) {
+        probe_log("send_thread create failed");
+        MEMFreeToExpHeap(mem2, thread);
+        MEMFreeToExpHeap(mem2, stack);
+        return false;
+    }
+    OSSetThreadName(thread, "wiiu-recorder send");
+    OSDetachThread(thread);
+    OSResumeThread(thread);
+    s_send_thread = thread;
+    s_send_stack  = stack;
+    probe_log("send_thread started prio=%d core=2", WR_THREAD_PRIO);
+    return true;
 }
 
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
@@ -354,16 +352,16 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     if (idx != 0 || !buffer) {
         return;
     }
-    if (s_send_phase != SEND_IDLE) {
-        send_step(); /* the linear buffer is in use; do not refresh it */
-        return;
+    if (__atomic_load_n(&s_send_busy, __ATOMIC_ACQUIRE)) {
+        return; /* the worker is still reading the linear buffer; do not overwrite it */
     }
-    bool want_frame = s_frames_sent < WR_FRAME_COUNT && n >= WR_FRAME_FIRST &&
+    bool want_frame = s_frames_requested < WR_FRAME_COUNT && n >= WR_FRAME_FIRST &&
                       (n - WR_FRAME_FIRST) % WR_FRAME_SPACING == 0;
     if (want_frame || (n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1)) {
         sample_tv(buffer, n);
-        if (want_frame && s_linear_ready) {
-            send_start();
+        if (want_frame && s_linear_ready && ensure_send_thread()) {
+            s_frames_requested++;
+            __atomic_store_n(&s_send_busy, true, __ATOMIC_RELEASE);
         }
     }
 }
@@ -406,10 +404,12 @@ static void reset_title_patch(void) {
     s_linear_ready      = false;
     s_linear_failed     = false;
     s_logged_first_copy = false;
-    /* Sockets do not survive the process switch either. */
-    s_send_phase  = SEND_IDLE;
-    s_send_fd     = -1;
-    s_frames_sent = 0;
+    /* The worker thread, its stack and its socket belonged to the previous process. */
+    s_send_thread      = NULL;
+    s_send_stack       = NULL;
+    s_send_busy        = false;
+    s_send_stop        = false;
+    s_frames_requested = 0;
 }
 
 static void install_title_patch(void) {
@@ -501,6 +501,9 @@ ON_ACQUIRED_FOREGROUND() {
 }
 
 ON_APPLICATION_REQUESTS_EXIT() {
+#if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
+    s_send_stop = true; /* let the worker leave its loop before the process is torn down */
+#endif
     wr_state_stop(&s_state);
     log_state("app_requests_exit");
 }
