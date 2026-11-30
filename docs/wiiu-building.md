@@ -63,3 +63,7 @@ not in that repo: clone `wiiu-env/WiiUModuleSystem`, `wiiu-env/libfunctionpatche
 `wiiu-env/WiiUPluginSystem` and run `sudo make install` in each (in that order) with `DEVKITPRO=/opt/devkitpro`
 and `DEVKITPPC` set. Then `make wiiu-plugin CAPTURE_HOOK=1` and copy the `.wps` to the SD card. The GitHub
 workflow is manual-only.
+
+The plugin also links `libnotifications` (wiiu-env, LGPL-3.0, for on-screen messages). Install it like the others
+(`git clone https://github.com/wiiu-env/libnotifications && sudo make install`), or point the build at an
+uninstalled copy: `make -C wiiu/plugin EXTRA_LIBDIRS=/path/to/libnotifications`.

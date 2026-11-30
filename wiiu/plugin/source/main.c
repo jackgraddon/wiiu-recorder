@@ -2,8 +2,8 @@
  *
  * Press the record combo (default MINUS + right stick click) in any game to start or stop a recording. Frames are
  * copied off the GPU, downscaled, compressed and written to sd:/wiiu-recorder/ (.rwu files); convert them to MP4 on a PC
- * with tools/wiiu/rwu2mp4.py. The GamePad rumbles once when recording starts, twice when it stops, and long on
- * an error. Settings live in the WUPS config menu (L + DPAD-DOWN + MINUS).
+ * with tools/wiiu/rwu2mp4.py. An on-screen notification (Aroma NotificationModule) confirms each start, stop and
+ * error, backed up by GamePad rumble: one buzz on start, two on stop, one long buzz on an error. Settings live in the WUPS config menu (L + DPAD-DOWN + MINUS).
  *
  * Hardware history and the reasons behind each choice below: docs/wiiu-hardware-testing.md.
  */
@@ -39,10 +39,11 @@
 #include <whb/log_udp.h>
 
 #include <function_patcher/function_patching.h>
+#include <notifications/notifications.h>
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.0"
+#define WR_VERSION "v0.1.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -142,6 +143,13 @@ static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_U32, &value, sizeof(value));
 }
 
+static bool s_reset_requested = false;
+
+static void on_reset_changed(ConfigItemBoolean *item, bool value) {
+    (void) item;
+    s_reset_requested = value; /* applied when the menu closes */
+}
+
 static void on_combo_changed(ConfigItemButtonCombo *item, uint32_t combo) {
     (void) item;
     s_cfg_combo = combo;
@@ -160,13 +168,31 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
-                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS) {
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
+                                            false, on_reset_changed) != WUPSCONFIG_API_RESULT_SUCCESS) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
 
 static void config_closed(void) {
+    if (s_reset_requested) {
+        s_reset_requested = false;
+        s_cfg_enabled     = true;
+        s_cfg_fps         = 15;
+        s_cfg_quality     = 0;
+        s_cfg_max_min     = 10;
+        s_cfg_combo       = DEFAULT_COMBO;
+        WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
+        WUPSStorageAPI_StoreItem(NULL, "fps", WUPS_STORAGE_ITEM_U32, &s_cfg_fps, sizeof(s_cfg_fps));
+        WUPSStorageAPI_StoreItem(NULL, "quality", WUPS_STORAGE_ITEM_U32, &s_cfg_quality, sizeof(s_cfg_quality));
+        WUPSStorageAPI_StoreItem(NULL, "max_minutes", WUPS_STORAGE_ITEM_U32, &s_cfg_max_min, sizeof(s_cfg_max_min));
+        WUPSStorageAPI_StoreItem(NULL, "combo", WUPS_STORAGE_ITEM_U32, &s_cfg_combo, sizeof(s_cfg_combo));
+        WUPSButtonCombo_ComboStatus status;
+        WUPSButtonComboAPI_UpdateButtonCombo(s_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_combo, &status);
+        wr_log("settings reset to defaults (combo status %d)", status);
+    }
     WUPSStorageAPI_SaveStorage(false);
 }
 
@@ -246,7 +272,7 @@ static bool s_warmed_up = false;
 static OSThread *s_encoder = NULL, *s_writer = NULL;
 
 static rec_state_t s_rec = REC_IDLE;
-static OSTime s_rec_start = 0, s_next_capture = 0;
+static OSTime s_rec_start = 0, s_next_capture = 0, s_rec_end = 0;
 static uint32_t s_interval_us = 66666;
 static uint32_t s_rec_codec = 1;
 
@@ -261,15 +287,29 @@ static FSCmdBlock *s_fs_block = NULL;
 static FSFileHandle s_fs_file = 0;
 static uint8_t *s_fs_small = NULL;
 
+/* VPADControlMotor plays up to 120 bits; each set bit is one short motor tick. v0.1.0's pattern was too faint, so
+ * use long solid runs with a clear gap between pulses. */
 static void rumble(int pulses, bool long_pulse) {
     static uint8_t pattern[15];
     uint32_t len = 0;
-    for (int p = 0; p < pulses && len + 2 < sizeof(pattern); p++) {
-        pattern[len++] = 0xFF;
-        if (long_pulse) pattern[len++] = 0xFF;
-        pattern[len++] = 0x00;
+    uint32_t on  = long_pulse ? 14u : 5u; /* bytes of 0xFF per pulse */
+    for (int p = 0; p < pulses && len + on <= sizeof(pattern); p++) {
+        for (uint32_t i = 0; i < on; i++) pattern[len++] = 0xFF;
+        for (uint32_t i = 0; i < 4u && len < sizeof(pattern) && p + 1 < pulses; i++) pattern[len++] = 0x00;
     }
-    VPADControlMotor(VPAD_CHAN_0, pattern, len * 8u); /* length in bits; each bit ~4 ms */
+    VPADControlMotor(VPAD_CHAN_0, pattern, len * 8u);
+}
+
+static bool s_notify_ready = false;
+
+static void notify(const char *fmt, ...) {
+    char text[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    wr_log("notify: %s", text);
+    if (s_notify_ready) NotificationModule_AddInfoNotification(text);
 }
 
 static void *mem2_alloc(uint32_t size, uint32_t align) {
@@ -572,6 +612,7 @@ static void log_stats(const char *tag) {
 /* Game thread: start a recording (allocates on first use), or stop one. */
 static void begin_recording(const GX2Surface *src) {
     if (!ensure_buffers(src)) {
+        notify("wiiu-recorder: can't record this game (format or memory)");
         rumble(1, true);
         return;
     }
@@ -580,7 +621,7 @@ static void begin_recording(const GX2Surface *src) {
         s_encoder = start_thread("wiiu-recorder encoder", encoder_main, OS_THREAD_ATTRIB_AFFINITY_CPU0);
         s_writer  = start_thread("wiiu-recorder writer", writer_main, OS_THREAD_ATTRIB_AFFINITY_CPU2);
         if (!s_encoder || !s_writer) {
-            wr_log("thread start failed");
+            notify("wiiu-recorder: couldn't start (not enough memory)");
             rumble(1, true);
             return;
         }
@@ -592,9 +633,11 @@ static void begin_recording(const GX2Surface *src) {
     s_open_req    = true;
     s_rec         = REC_STARTING;
     wr_log("start requested fps=%u quality=%u", s_cfg_fps, s_cfg_quality);
+    if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
 }
 
 static void end_recording(const char *why) {
+    s_rec_end   = OSGetTime();
     s_close_req = true;
     s_rec       = REC_STOPPING;
     wr_log("stop (%s)", why);
@@ -635,8 +678,10 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
         s_toggle_request = false;
         if (s_cfg_enabled && s_rec == REC_IDLE) {
             begin_recording(&buffer->surface);
-        } else if (s_rec == REC_RECORDING || s_rec == REC_STARTING) {
+        } else if (s_rec == REC_RECORDING) {
             end_recording("button");
+        } else {
+            wr_log("combo ignored while %s", s_rec == REC_STARTING ? "starting" : "stopping");
         }
     }
 
@@ -646,18 +691,22 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
     case REC_STARTING:
         if (s_file_failed) {
             s_rec = REC_IDLE;
+            notify("wiiu-recorder: couldn't create a file on the SD card");
             rumble(1, true);
         } else if (s_file_open) {
             s_rec          = REC_RECORDING;
             s_rec_start    = now;
             s_next_capture = now;
             s_last_stats   = now;
+            notify("wiiu-recorder: recording started");
             rumble(1, false);
         }
         return;
     case REC_STOPPING:
         if (!s_file_open && !s_close_req) {
             s_rec = REC_IDLE;
+            uint32_t secs = (uint32_t) OSTicksToSeconds(s_rec_end - s_rec_start);
+            notify("wiiu-recorder: saved %u:%02u (%u MB)", secs / 60u, secs % 60u, (unsigned) (s_wr_bytes >> 20));
             rumble(2, false);
         }
         return;
@@ -770,6 +819,7 @@ ON_APPLICATION_START() {
         log_init_for_process();
         reset_for_new_process();
     }
+    s_notify_ready = NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
     uint64_t title = OSGetTitleID();
     if (!is_game_title(title) || s_patched_game) return;
     if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) {

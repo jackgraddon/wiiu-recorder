@@ -1,9 +1,10 @@
-# Using wiiu-recorder (v0.1.0)
+# Using wiiu-recorder (v0.1.1)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
-2. In any game, press **MINUS + right stick click** to start recording. The GamePad rumbles once when recording
-   starts (the very first recording after launching a game can take a few seconds while the SD card warms up),
-   twice when it stops, and once long if something went wrong.
+2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
+   start, stop (with length and size) and error, and the GamePad buzzes too (once on start, twice on stop, long on
+   an error). The first recording after launching a game shows "preparing SD card..." for a few seconds; presses
+   during that time are ignored.
 3. Press the combo again to stop. Recordings also stop automatically after the configured length, before a file
    reaches the FAT32 size limit, or when you close the game (the file is finished first).
 4. Recordings are saved to `sd:/wiiu-recorder/<title id>-<time>.rwu`. Convert one on a PC (needs `cc` and
@@ -22,6 +23,7 @@
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
 | Stop recording after | 5 / 10 / 15 min | 10 min |
+| Reset all settings to defaults | turn on, then close the menu | off |
 
 ## Current limits
 
