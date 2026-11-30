@@ -526,3 +526,4 @@ SM3DW loaded `snd_core.rpl` this time (the probe found `sndcore2` before), so re
 41.2 s recording with HOME pressed at the end: MP4 video 41.20 s, AAC audio 41.17 s, in sync. Audio content is only
 in channels 0/1 (2–5 peak 0). ~2.8 s of audio was dropped right after the session opened (1.2 s ring, SD still slow);
 v0.4.3 uses a 6 s ring in MEM2. FTP downloads ran at only ~0.26 MB/s this time (console wired, on the Wii U Menu).
+- User confirmed v0.4.2 audio is in sync with the picture.

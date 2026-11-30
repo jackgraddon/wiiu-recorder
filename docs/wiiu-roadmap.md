@@ -5,7 +5,8 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
 ## Next
 
 - **Replay clips**: done (v0.3.0–v0.3.6), including overlapping clips, markers and clip options.
-- **Audio**: hook the console's audio output (AX) and store it alongside video.
+- **Audio**: done (v0.4.2–v0.4.3): TV mix front L/R, in sync (user-verified). Later: GamePad speaker, 5.1 downmix for
+  games that use the center/rear channels.
 - **HOME Menu / Wii U Menu capture**: separate rendering path; needs care (v0.0.6 froze when hooking menus).
 
 ## Later / polish
