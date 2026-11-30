@@ -6,7 +6,9 @@
  */
 #include <wups.h>
 
+#include <coreinit/cache.h>
 #include <coreinit/debug.h>
+#include <coreinit/time.h>
 #include <coreinit/title.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -27,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.13-bufmeta");
+WUPS_PLUGIN_VERSION("v0.0.14-hash");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -108,17 +110,42 @@ static void probe_log(const char *fmt, ...) {
 static bool s_hook_seen = false;
 
 #define WR_META_LOG_INTERVAL 60u
+#define WR_HASH_ROWS 8u
 
-/* Metadata only: GX2GetLastFrame fills a texture descriptor for the last presented scan buffer. We log its
- * address/size/format/tile mode and never touch the pixels. */
-static void log_scan_meta(const char *name, GX2ScanTarget target) {
+/* Read-only sample: GX2GetLastFrame describes the last presented scan buffer (linear RGBA8 on hardware, see
+ * v0.0.13). Hash WR_HASH_ROWS evenly spaced rows plus the centre pixel so we can tell whether the buffer
+ * contents change between samples. No copies, no writes. */
+static void log_scan_sample(const char *name, GX2ScanTarget target) {
     GX2Texture tex;
     memset(&tex, 0, sizeof(tex));
     GX2GetLastFrame(target, &tex);
-    probe_log("scanbuf %s image=%p size=%u w=%u h=%u pitch=%u fmt=0x%X tile=%d dim=%d use=0x%X", name,
-              tex.surface.image, tex.surface.imageSize, tex.surface.width, tex.surface.height,
-              tex.surface.pitch, (unsigned) tex.surface.format, (int) tex.surface.tileMode,
-              (int) tex.surface.dim, (unsigned) tex.surface.use);
+    const GX2Surface *sf = &tex.surface;
+    if (!sf->image || sf->tileMode != GX2_TILE_MODE_LINEAR_ALIGNED || sf->height == 0 || sf->pitch == 0 ||
+        (uint64_t) sf->pitch * 4u * sf->height > sf->imageSize) {
+        probe_log("scanbuf %s skip image=%p tile=%d w=%u h=%u", name, sf->image, (int) sf->tileMode, sf->width,
+                  sf->height);
+        return;
+    }
+
+    OSTime t0       = OSGetTime();
+    uint32_t stride = sf->pitch * 4u;
+    uint32_t hash   = 2166136261u; /* FNV-1a */
+    for (uint32_t i = 0; i < WR_HASH_ROWS; i++) {
+        uint32_t y         = (sf->height - 1u) * i / (WR_HASH_ROWS - 1u);
+        const uint8_t *row = (const uint8_t *) sf->image + (size_t) y * stride;
+        DCInvalidateRange((void *) row, sf->width * 4u);
+        for (uint32_t x = 0; x < sf->width * 4u; x++) {
+            hash = (hash ^ row[x]) * 16777619u;
+        }
+    }
+    const uint32_t *centre =
+        (const uint32_t *) ((const uint8_t *) sf->image + (size_t) (sf->height / 2u) * stride) + sf->width / 2u;
+    DCInvalidateRange((void *) centre, 4);
+    uint32_t px = *centre;
+    OSTime t1   = OSGetTime();
+
+    probe_log("scanbuf %s image=%p %ux%u hash=%08X centre=%08X us=%u frame=%u", name, sf->image, sf->width,
+              sf->height, hash, px, (unsigned) OSTicksToMicroseconds(t1 - t0), s_state.frames_seen);
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
@@ -130,8 +157,8 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     }
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
     if (s_state.frames_seen % WR_META_LOG_INTERVAL == 1) {
-        log_scan_meta("tv", GX2_SCAN_TARGET_TV);
-        log_scan_meta("drc", GX2_SCAN_TARGET_DRC);
+        log_scan_sample("tv", GX2_SCAN_TARGET_TV);
+        log_scan_sample("drc", GX2_SCAN_TARGET_DRC);
     }
 }
 
