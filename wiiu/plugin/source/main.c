@@ -47,7 +47,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.4.2"
+#define WR_VERSION "v0.4.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -393,9 +393,16 @@ static volatile uint64_t s_fs_bytes, s_fs_us; /* bytes and time inside FSWriteFi
 static OSTime s_last_stats = 0;
 
 /* Audio capture state (defined with the audio code further down; tentative definitions here for the writer). */
+#define WR_AUD_BLOCK   144u
+/* v0.4.2's 1.2 s ring lost ~2.8 s of audio at the start of a session, while the SD was still slow; 6 s now. */
+#define WR_AUD_BLOCKS  2000u                         /* 6 s of audio: 1.15 MB, from MEM2 with the other buffers */
+#define WR_AUD_FRAMES  (WR_AUD_BLOCK * WR_AUD_BLOCKS)
+#define WR_AUD_FLUSH   (WR_AUD_BLOCK * 32u)          /* write in ~96 ms chunks */
 static volatile uint32_t s_aud_w, s_aud_r;
 static volatile bool s_aud_on;
 static bool s_ax_installed;
+static int16_t *s_aud_ring;
+static OSTime *s_aud_time;
 
 static FSClient *s_fs_client = NULL;
 static FSCmdBlock *s_fs_block = NULL;
@@ -465,6 +472,8 @@ static bool ensure_shared(void) {
     s_frame[0] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
     s_frame[1] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
     s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
+    s_aud_ring = mem2_alloc(WR_AUD_FRAMES * 4u, 64);
+    s_aud_time = mem2_alloc(WR_AUD_BLOCKS * sizeof(OSTime), 64);
     if (!s_frame[0] || !s_frame[1] || !s_stage) return false;
     OSInitMutex(&s_ring_mutex);
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
@@ -1669,12 +1678,8 @@ static OSTime s_ax_last_log = 0;
  * ~333 calls/s): word 0 = pointer to an array of per-channel pointers, each to 144 int32 samples (16-bit range);
  * word 1 = channels << 16 | samples (0x00060090: 6 channels x 144); word 2 = devices << 16 | output channels.
  * Channels 0 and 1 (front left/right) are kept as 16-bit stereo in a ring that the writer drains into AUDI records. */
-#define WR_AUD_BLOCK   144u
-#define WR_AUD_BLOCKS  400u                          /* ~1.2 s of audio */
-#define WR_AUD_FRAMES  (WR_AUD_BLOCK * WR_AUD_BLOCKS)
-#define WR_AUD_FLUSH   (WR_AUD_BLOCK * 32u)          /* write in ~96 ms chunks */
-static int16_t s_aud_ring[WR_AUD_FRAMES * 2];
-static OSTime s_aud_time[WR_AUD_BLOCKS];             /* capture time of each 144-frame block */
+static int16_t *s_aud_ring = NULL;                  /* allocated with the recording buffers */
+static OSTime *s_aud_time = NULL;                    /* capture time of each 144-frame block */
 static volatile uint32_t s_aud_w = 0, s_aud_r = 0;   /* frames written by the callback / read by the writer */
 static volatile bool s_aud_on = false;
 static volatile uint32_t s_aud_dropped = 0, s_aud_bad = 0;
@@ -1709,7 +1714,7 @@ static void ax_tv_cb(void *arg) {
         }
         s_aud_peak[c] = pk;
     }
-    if (!s_aud_on) return;
+    if (!s_aud_on || !s_aud_ring) return;
     const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
     const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
     uint32_t wpos    = s_aud_w;
@@ -1872,6 +1877,8 @@ static void reset_for_new_process(void) {
     s_ax_prev = NULL;
     s_aud_on = false;
     s_aud_w = s_aud_r = 0;
+    s_aud_ring = NULL;
+    s_aud_time = NULL;
     s_ax_lib = NULL;
     s_ax_bg = false;
 }
