@@ -299,3 +299,16 @@ not the plugin. CPU downscale on the worker (core 0, prio 31; game renders on co
 - Drops: 44 at the window start, all caused by the first SD save (2.9 s: FS client setup + mkdir + open). A later
   save took 95 ms (1 drop). 104 captures in the 10 s window (3rd save index 150 was never reached).
 - So: open the recording file before capture starts, and never do FS work inline with the capture path.
+
+## v0.0.27-rwu: first .rwu recording (works, 2026-11-30)
+
+30 s window, 640×360 RGB565 at a 15 fps target. `tools/wiiu/rwu2mp4.py` converted it to a correct 30 s MP4
+(World 2 map, `screenshots/wiiu/v0.0.27-first-recording.png`).
+
+- 450 capture slots → 374 frames written (7 keyframes); 76 dropped, all `drop_ring` (writer too slow), 0 GPU drops.
+  Effective ~12.5 fps.
+- Encode (downscale + XOR-RLE) 33 ms avg, 39 ms max on core 0.
+- **XOR-RLE barely compresses 3D gameplay: 426 KB avg per frame vs 450 KB raw.** 163 MB for 30 s.
+- SD writer sustained ~5.4 MB/s. File open ahead of time took 240 ms.
+- Bug: the writer re-opened a new file after closing (519 empty `.rwu` files, since deleted); fixed in v0.0.28.
+- FTP download of the 163 MB file took ~2 min (~1.4 MB/s).

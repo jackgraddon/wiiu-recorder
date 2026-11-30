@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.27-rwu");
+WUPS_PLUGIN_VERSION("v0.0.28-rwufix");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -436,6 +436,7 @@ static int writer_main(int argc, void *argv) {
     (void) argv;
     while (!s_stop) {
         if (s_open_req && !s_file_open && !s_file_failed) {
+            s_open_req = false; /* one file per recording (v0.0.27 reopened after close: 519 empty files) */
             writer_open();
             continue;
         }
