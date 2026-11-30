@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.1.4)
+# Using wiiu-recorder (v0.1.5)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -27,6 +27,7 @@
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
 | Stop recording after | 5 / 10 / 15 min | 10 min |
+| Run SD speed test before next recording | turn on; runs once (~30 s), result shown on screen | off |
 | Reset all settings to defaults | turn on, then close the menu | off |
 
 ## Current limits
