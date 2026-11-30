@@ -47,7 +47,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.4.3"
+#define WR_VERSION "v0.5.0-menuprobe"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1569,8 +1569,31 @@ static bool update_recording_state(OSTime now) {
 /* ============================================================================================================
  * GX2 hooks (registered only in game processes)
  * ========================================================================================================== */
+/* System-menu probe (v0.5.0). Our patches use FP_TARGET_PROCESS_ALL, so they may also run inside other processes
+ * (HOME Menu overlay, etc.) while the game is in the background. Pointers to our buffers are only valid in the game
+ * process, so anything else is only counted and described here, never captured. */
+static uint32_t s_game_upid = 0;
+static volatile uint32_t s_foreign_copies[2], s_foreign_swaps, s_foreign_upid, s_foreign_w[2], s_foreign_h[2],
+    s_foreign_fmt[2], s_foreign_aa[2];
+static volatile uint64_t s_foreign_title;
+
+static bool foreign_process(void) {
+    return s_game_upid && OSGetUPID() != s_game_upid;
+}
+
 static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     if (!buffer || (target != GX2_SCAN_TARGET_TV && target != GX2_SCAN_TARGET_DRC)) return;
+    if (foreign_process()) {
+        uint32_t i = target == GX2_SCAN_TARGET_TV ? 0u : 1u;
+        s_foreign_copies[i]++;
+        s_foreign_upid  = OSGetUPID();
+        s_foreign_title = OSGetTitleID();
+        s_foreign_w[i]  = buffer->surface.width;
+        s_foreign_h[i]  = buffer->surface.height;
+        s_foreign_fmt[i] = buffer->surface.format;
+        s_foreign_aa[i]  = buffer->surface.aa;
+        return;
+    }
     uint32_t idx = target == GX2_SCAN_TARGET_TV ? 0u : 1u;
     OSTime now   = OSGetTime();
     s_last_src[idx] = buffer->surface;
@@ -1625,6 +1648,10 @@ static void audio_probe_tick(OSTime now);
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
+    if (foreign_process()) {
+        s_foreign_swaps++;
+        return;
+    }
     audio_probe_tick(OSGetTime());
     for (uint32_t i = 0; i < 2; i++) {
         for (uint32_t k = 0; k < 2; k++) {
@@ -1642,6 +1669,7 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
     VPADReadError err = VPAD_READ_SUCCESS;
     int32_t n = real_VPADRead(chan, buffers, count, outError ? outError : &err);
+    if (foreign_process()) return n;
     if (chan == VPAD_CHAN_0 && n > 0 && buffers && (outError ? *outError : err) == VPAD_READ_SUCCESS) {
         s_pad_hold = buffers[0].hold & 0x000FFFFFu;
         float v[4] = {buffers[0].leftStick.x, buffers[0].leftStick.y, buffers[0].rightStick.x, buffers[0].rightStick.y};
@@ -1873,6 +1901,7 @@ static void reset_for_new_process(void) {
     s_prewarm_started = false;
     s_warm_req = false;
     s_pad_hold = 0;
+    s_game_upid = 0;
     s_ax_installed = false;
     s_ax_prev = NULL;
     s_aud_on = false;
@@ -1934,6 +1963,7 @@ ON_APPLICATION_START() {
     uint64_t title = OSGetTitleID();
     if (!is_game_title(title) || s_patched_game) return;
     s_app_start = OSGetTime();
+    s_game_upid = OSGetUPID();
     if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) {
         wr_log("FunctionPatcher unavailable");
         return;
@@ -1970,10 +2000,17 @@ ON_APPLICATION_REQUESTS_EXIT() {
 ON_RELEASE_FOREGROUND() {
     s_ax_bg = true;
     audio_probe_remove();
-    wr_log("foreground released");
+    wr_log("foreground released (written=%u ring=%u session=%d)", s_written, ring_used(), s_sess);
 }
 
 ON_ACQUIRED_FOREGROUND() {
     s_ax_bg = false;
     wr_log("foreground acquired");
+    wr_log("menu probe: other process upid=%u title=%016llX tv_copies=%u (%ux%u fmt=0x%X aa=%u) drc_copies=%u "
+           "(%ux%u fmt=0x%X aa=%u) swaps=%u",
+           s_foreign_upid, (unsigned long long) s_foreign_title, s_foreign_copies[0], s_foreign_w[0], s_foreign_h[0],
+           s_foreign_fmt[0], s_foreign_aa[0], s_foreign_copies[1], s_foreign_w[1], s_foreign_h[1], s_foreign_fmt[1],
+           s_foreign_aa[1], s_foreign_swaps);
+    wr_log("menu probe: game threads while away: written=%u ring=%u session=%d", s_written, ring_used(), s_sess);
+    s_foreign_copies[0] = s_foreign_copies[1] = s_foreign_swaps = 0;
 }
