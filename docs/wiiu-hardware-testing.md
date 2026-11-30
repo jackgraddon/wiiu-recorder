@@ -193,3 +193,16 @@ Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside 
   recorder code.
 
 Background on WUPS loading, config menus and WHB logging is in [`docs/wiiu-research.md`](wiiu-research.md).
+
+## v0.0.13-bufmeta (passed, 2026-11-30)
+
+Built locally on macOS and installed over FTP (FTP is writable). Super Mario 3D World JPN, with a HOME Menu
+open/close and exit: `fp_add patched=1`, `frames_seen` reached 1988, no freeze or slowdown. `GX2GetLastFrame`
+was stable on every sample:
+
+- TV: `image=0xe3500000 size=3686400 1280x720 pitch=1280 fmt=0x41A (SRGB_R8_G8_B8_A8) tile=1 (LINEAR_ALIGNED)`
+- DRC: `image=0xe38c0000 size=1720320 854x480 pitch=896 fmt=0x41A tile=1`
+
+Both buffers are linear (not tiled) RGBA8, so readback needs no detiling. Only one address per display was ever
+reported. Next step: a rate-limited readback/hash probe (v0.0.14). Note: the UDP listener must accept every
+sender (not `nc -ul`), because each process re-inits WHB UDP from a new source port.
