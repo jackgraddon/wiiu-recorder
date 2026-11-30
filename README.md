@@ -25,6 +25,7 @@ deliberately absent until they are demonstrated on hardware.
 | [`docs/wiiu-hardware-testing.md`](docs/wiiu-hardware-testing.md) | What to collect from a real Wii U for the first probe |
 | [`docs/wiiu-building.md`](docs/wiiu-building.md) | Toolchain, build, install, and test instructions |
 | [`docs/wiiu-research.md`](docs/wiiu-research.md) | Aroma/WUPS and WHB logging notes distilled from the Wii U guide |
+| [`docs/AGENT_HANDOFF.md`](docs/AGENT_HANDOFF.md) | Session snapshot for handing work to another agent |
 | `app/`, `plugin/`, `sysmod/`, `spike/` | Original 3DS code, preserved for reference |
 | `codec/`, `prep/`, `web/`, `stats/`, `tools/`, `third_party/` | Upstream host-side code and bundled components (see inventory) |
 | [`README.3ds-upstream.md`](README.3ds-upstream.md) | Upstream README, preserved unchanged apart from its renamed language cross-link (also `.uk.md`) |
