@@ -422,3 +422,15 @@ GamePad 59 skipped, 15 ring drops). The recording needed ~5.0–5.3 MB/s and the
 v0.1.5 16 MB/s figure (8 MB runs) was likely a short burst (e.g. the card's write cache), not sustained speed.
 v0.1.7 makes GamePad "Half" the default, adds a sustained SD test (128 MB at 512 KB, 64 MB at 128 KB, logged per
 16 MB) and logs the writer's real SD speed (bytes / time inside FSWriteFile).
+
+## v0.1.7 sustained SD test: the SD was never the bottleneck (2026-11-30)
+
+- Sustained: 128 MB at 512 KB = 12.0 MB/s average (16 MB segments 5.6, 15.5, 11.4, 17.2, 17.2, 15.5 MB/s; the
+  first segment is the usual slow start); 64 MB at 128 KB = 13.0 MB/s (12.8–14.6 per segment).
+- During a 51 s two-screen, same-rate recording the writer achieved **~16 MB/s while writing** (`sd_kbps`), with
+  the ring almost always empty (`drop_ring=1`). The recording only needed ~5–5.7 MB/s.
+- The losses (TV 32, GamePad 68 of 771 slots each) were all **busy copy buffers**: one encoder thread at
+  ~24 ms/picture serving two screens at 15 fps each (~72% of a core, sharing core 0 with the game at the lowest
+  priority) fell behind. Earlier "SD-limited" readings (v0.1.4, v0.1.6) were likely this too.
+- v0.1.8: one encoder thread per screen (TV on core 0, GamePad on core 2 with the writer), and the downscaler
+  invalidates only the rows it samples.

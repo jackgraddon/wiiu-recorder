@@ -20,6 +20,7 @@
 #include <coreinit/debug.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/memexpheap.h>
+#include <coreinit/mutex.h>
 #include <coreinit/memheap.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -43,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.7"
+#define WR_VERSION "v0.1.8"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -295,21 +296,24 @@ typedef struct {
 static stream_t s_streams[2]; /* 0 TV, 1 GamePad */
 static const char *const s_stream_name[2] = {"TV", "GamePad"};
 static bool s_shared_ready = false, s_shared_failed = false;
-static uint16_t *s_frame = NULL;
+static uint16_t *s_frame[2] = {NULL, NULL}; /* per-encoder downscale scratch */
 static uint8_t *s_stage  = NULL; /* writer batching buffer */
 static uint32_t s_stage_len = 0;
 static ring_slot_t s_ring[WR_RING_SLOTS];
 static uint32_t s_enc_slot = 0, s_wr_slot = 0;
 
-static volatile bool s_enc_busy = false;
-static uint32_t s_enc_stream = 0, s_enc_buf = 0, s_enc_codec = 1;
-static OSTime s_enc_time = 0;
+/* One encoder thread per screen (v0.1.8): v0.1.7 showed the SD keeping up (~16 MB/s while writing) but a single
+ * encoder at ~24 ms per picture could not serve both screens at 15 fps, so frames were skipped for busy buffers. */
+static volatile bool s_enc_busy[2] = {false, false};
+static uint32_t s_enc_buf[2], s_enc_codec[2] = {1, 1};
+static OSTime s_enc_time[2];
+static OSMutex s_ring_mutex;
 
 static volatile bool s_stop_threads = false;
 static volatile bool s_open_req = false, s_close_req = false;
 static volatile bool s_file_open = false, s_file_failed = false;
 static bool s_warmed_up = false;
-static OSThread *s_encoder = NULL, *s_writer = NULL;
+static OSThread *s_encoder[2] = {NULL, NULL}, *s_writer = NULL;
 
 static rec_state_t s_rec = REC_IDLE;
 static OSTime s_rec_start = 0, s_rec_end = 0;
@@ -387,9 +391,11 @@ static bool ensure_shared(void) {
     if (s_shared_ready) return true;
     if (s_shared_failed) return false;
     s_shared_failed = true;
-    s_frame = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
-    s_stage = mem2_alloc(WR_STAGE_CAP, 64);
-    if (!s_frame || !s_stage) return false;
+    s_frame[0] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
+    s_frame[1] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
+    s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
+    if (!s_frame[0] || !s_frame[1] || !s_stage) return false;
+    OSInitMutex(&s_ring_mutex);
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
         s_ring[i].state = 0;
         s_ring[i].data  = mem2_alloc(32u + WR_RING_CAP, 64);
@@ -457,13 +463,12 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
 }
 
 /* Encoder: point-sample by s_step, convert to RGB565. GPU surfaces are little-endian in memory. */
-static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t mask) {
-    DCInvalidateRange(lin->image, lin->imageSize);
+static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, uint16_t mask) {
     const uint32_t *src = (const uint32_t *) lin->image;
-    uint16_t *dst       = s_frame;
     bool ten_bit        = lin->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
     for (uint32_t y = 0; y < st->out_h; y++) {
         const uint32_t *row = src + (size_t) (y * st->step) * lin->pitch;
+        DCInvalidateRange((void *) row, st->out_w * st->step * 4u); /* only the rows we sample */
         for (uint32_t x = 0; x < st->out_w; x++) {
             uint32_t v = __builtin_bswap32(row[x * st->step]);
             uint32_t r5, g6, b5;
@@ -482,37 +487,42 @@ static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t mask) 
 }
 
 static int encoder_main(int argc, void *argv) {
-    (void) argc;
     (void) argv;
+    uint32_t idx = (uint32_t) argc; /* 0 TV, 1 GamePad */
     while (!s_stop_threads) {
-        if (!__atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&s_enc_busy[idx], __ATOMIC_ACQUIRE)) {
             OSSleepTicks(OSMillisecondsToTicks(2));
             continue;
         }
+        /* Claim the next ring slot (state 2 = being filled) so the writer keeps file order. */
+        OSLockMutex(&s_ring_mutex);
         ring_slot_t *slot = &s_ring[s_enc_slot];
-        if (slot->state != 0) {
-            s_drop_ring++;
-        } else {
-            OSTime t0      = OSGetTime();
-            uint32_t codec = s_enc_codec;
-            const stream_t *st = &s_streams[s_enc_stream];
-            downscale(st, &st->bufs[s_enc_buf].surf, codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
-            size_t n = codec_q565_encode((const uint8_t *) s_frame, st->out_h, st->out_w, st->out_w * 2u,
-                                         slot->data + 32, WR_RING_CAP);
-            if (n == 0) {
-                s_too_big++;
-            } else {
-                slot->seq     = s_encoded + 1u;
-                slot->time_us = (uint32_t) OSTicksToMicroseconds(s_enc_time - s_rec_start);
-                slot->flags   = 1u | (codec << 8) | (s_enc_stream << 16);
-                slot->size    = (uint32_t) n;
-                __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
-                s_enc_slot = (s_enc_slot + 1u) % WR_RING_SLOTS;
-                s_encoded++;
-                s_enc_us_sum += (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
-            }
+        bool claimed      = slot->state == 0;
+        if (claimed) {
+            slot->state = 2;
+            s_enc_slot  = (s_enc_slot + 1u) % WR_RING_SLOTS;
         }
-        __atomic_store_n(&s_enc_busy, false, __ATOMIC_RELEASE);
+        OSUnlockMutex(&s_ring_mutex);
+        if (!claimed) {
+            __atomic_add_fetch(&s_drop_ring, 1u, __ATOMIC_RELAXED);
+        } else {
+            OSTime t0          = OSGetTime();
+            uint32_t codec     = s_enc_codec[idx];
+            const stream_t *st = &s_streams[idx];
+            downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
+                      codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
+            size_t n = codec_q565_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
+                                         slot->data + 32, WR_RING_CAP);
+            /* A too-big frame still occupies its slot (size 0) so the writer's order stays intact; it is skipped. */
+            if (n == 0) __atomic_add_fetch(&s_too_big, 1u, __ATOMIC_RELAXED);
+            slot->seq     = __atomic_add_fetch(&s_encoded, 1u, __ATOMIC_RELAXED);
+            slot->time_us = (uint32_t) OSTicksToMicroseconds(s_enc_time[idx] - s_rec_start);
+            slot->flags   = 1u | (codec << 8) | (idx << 16);
+            slot->size    = (uint32_t) n;
+            __atomic_add_fetch(&s_enc_us_sum, (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0), __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&s_enc_busy[idx], false, __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -703,7 +713,7 @@ static int writer_main(int argc, void *argv) {
             put_be32(r + 12, slot->flags);
             put_be32(r + 16, slot->size);
             memset(r + 20, 0, 12);
-            if (stage_write(r, 32u + slot->size, false)) {
+            if (slot->size && stage_write(r, 32u + slot->size, false)) {
                 s_written++;
                 s_wr_bytes += 32u + slot->size;
             }
@@ -711,7 +721,7 @@ static int writer_main(int argc, void *argv) {
             s_wr_slot = (s_wr_slot + 1u) % WR_RING_SLOTS;
             continue;
         }
-        if (s_close_req && s_file_open && ring_used() == 0 && !s_enc_busy) {
+        if (s_close_req && s_file_open && ring_used() == 0 && !s_enc_busy[0] && !s_enc_busy[1]) {
             writer_close();
             continue;
         }
@@ -720,12 +730,12 @@ static int writer_main(int argc, void *argv) {
     return 0;
 }
 
-static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, OSThreadAttributes core) {
+static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, int arg, OSThreadAttributes core) {
     OSThread *thread = mem2_alloc(sizeof(OSThread), 16);
     uint8_t *stack   = mem2_alloc(WR_THREAD_STACK, 16);
     if (!thread || !stack) return NULL;
     memset(thread, 0, sizeof(OSThread));
-    if (!OSCreateThread(thread, fn, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO, core)) {
+    if (!OSCreateThread(thread, fn, arg, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO, core)) {
         return NULL;
     }
     OSSetThreadName(thread, name);
@@ -775,11 +785,13 @@ static void begin_recording(void) {
         rumble(1, true);
         return;
     }
-    if (!s_encoder) {
+    if (!s_writer) {
         s_stop_threads = false;
-        s_encoder = start_thread("wiiu-recorder encoder", encoder_main, OS_THREAD_ATTRIB_AFFINITY_CPU0);
-        s_writer  = start_thread("wiiu-recorder writer", writer_main, OS_THREAD_ATTRIB_AFFINITY_CPU2);
-        if (!s_encoder || !s_writer) {
+        /* TV encoder on core 0, GamePad encoder + writer on core 2 (the game renders on core 1). */
+        s_encoder[0] = start_thread("wiiu-recorder tv encoder", encoder_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
+        s_encoder[1] = start_thread("wiiu-recorder gamepad encoder", encoder_main, 1, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+        s_writer     = start_thread("wiiu-recorder writer", writer_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+        if (!s_encoder[0] || !s_encoder[1] || !s_writer) {
             notify("wiiu-recorder: couldn't start (not enough memory)");
             rumble(1, true);
             return;
@@ -806,34 +818,32 @@ static void end_recording(const char *why) {
     log_stats("final");
 }
 
-/* Retire GPU copies, free buffers the encoder finished, and hand the oldest ready frame (either screen) on. */
+/* Retire GPU copies, free buffers each encoder finished, and hand each screen's oldest ready frame to its encoder. */
 static void advance_pipeline(void) {
-    bool enc_busy  = __atomic_load_n(&s_enc_busy, __ATOMIC_ACQUIRE);
     OSTime retired = GX2GetRetiredTimeStamp();
-    copy_buf_t *oldest = NULL;
-    uint32_t oldest_stream = 0, oldest_buf = 0;
     for (uint32_t i = 0; i < 2; i++) {
+        bool busy           = __atomic_load_n(&s_enc_busy[i], __ATOMIC_ACQUIRE);
+        copy_buf_t *oldest  = NULL;
+        uint32_t oldest_buf = 0;
         for (uint32_t k = 0; k < 2; k++) {
             copy_buf_t *b = &s_streams[i].bufs[k];
             if (b->state == BUF_GPU) {
                 if (retired >= b->ts) b->state = BUF_READY;
                 else if (++b->wait > WR_COPY_TIMEOUT) b->state = BUF_FREE;
             }
-            if (b->state == BUF_ENC && !enc_busy) b->state = BUF_FREE;
+            if (b->state == BUF_ENC && !busy) b->state = BUF_FREE;
             if (b->state == BUF_READY && (!oldest || b->captured_at < oldest->captured_at)) {
-                oldest        = b;
-                oldest_stream = i;
-                oldest_buf    = k;
+                oldest     = b;
+                oldest_buf = k;
             }
         }
-    }
-    if (!enc_busy && oldest) {
-        s_enc_stream  = oldest_stream;
-        s_enc_buf     = oldest_buf;
-        s_enc_time    = oldest->captured_at;
-        s_enc_codec   = s_rec_codec;
-        oldest->state = BUF_ENC;
-        __atomic_store_n(&s_enc_busy, true, __ATOMIC_RELEASE);
+        if (!busy && oldest) {
+            s_enc_buf[i]   = oldest_buf;
+            s_enc_time[i]  = oldest->captured_at;
+            s_enc_codec[i] = s_rec_codec;
+            oldest->state  = BUF_ENC;
+            __atomic_store_n(&s_enc_busy[i], true, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -975,14 +985,14 @@ static void reset_for_new_process(void) {
     s_seen_src[0] = s_seen_src[1] = false;
     s_shared_ready = s_shared_failed = false;
     memset(s_ring, 0, sizeof(s_ring));
-    s_frame = NULL;
+    s_frame[0] = s_frame[1] = NULL;
     s_stage = NULL;
     s_stage_len = 0;
     s_enc_slot = s_wr_slot = 0;
-    s_enc_busy = false;
+    s_enc_busy[0] = s_enc_busy[1] = false;
     s_stop_threads = s_open_req = s_close_req = s_file_open = s_file_failed = false;
     s_warmed_up = false;
-    s_encoder = s_writer = NULL;
+    s_encoder[0] = s_encoder[1] = s_writer = NULL;
     s_rec = REC_IDLE;
     s_fs_client = NULL;
     s_fs_block = NULL;
