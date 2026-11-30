@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.29-q565");
+WUPS_PLUGIN_VERSION("v0.0.30-abtest");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -151,18 +151,19 @@ static void probe_log(const char *fmt, ...) {
 
 static bool s_hook_seen = false;
 
-/* v0.0.29: two back-to-back 20 s recordings in one play session, to compare codecs on hardware:
- *   window 0: lossless q565      window 1: lossy q565 with 1 low bit dropped per channel ("q1") */
-#define WR_REC_FRAMES     1200u  /* ~20 s each */
-static const uint32_t s_win_start[2] = {1801u, 3601u}; /* ~30 s and ~60 s after the first drawn frame */
-static const uint32_t s_win_codec[2] = {1u, 2u};       /* codec ids, stored in frame flags bits 8-15 */
+/* v0.0.30: one 30 s recording, stored lossless (q565). Every frame is ALSO encoded as lossy q1+q565 into a
+ * scratch buffer (not written) so both codecs are measured on identical frames. Window 1 is disabled. */
+#define WR_REC_FRAMES     1800u  /* ~30 s */
+static const uint32_t s_win_start[2] = {1801u, 0xFFFFFFF0u};
+static const uint32_t s_win_codec[2] = {1u, 1u}; /* codec ids, stored in frame flags bits 8-15 */
+#define WR_WARMUP_BYTES   (4u * 1024u * 1024u) /* written and deleted before the file opens (v0.0.29 start drops) */
 #define WR_CAPTURE_EVERY  4u     /* every 4th TV frame = 15 fps at 60 fps */
 #define WR_OPEN_AHEAD     600u   /* start opening the file ~10 s before recording */
 #define WR_KEYFRAME_EVERY 60u    /* encoded frames */
 #define WR_SMALL_W        640u
 #define WR_SMALL_H        360u
 #define WR_SMALL_PIXELS   (WR_SMALL_W * WR_SMALL_H)
-#define WR_RING_SLOTS     5u
+#define WR_RING_SLOTS     10u
 #define WR_COPY_TIMEOUT_FRAMES 120u
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31
@@ -177,6 +178,8 @@ static bool s_buffers_ready  = false;
 static bool s_buffers_failed = false;
 static uint16_t *s_cur       = NULL;
 static uint16_t *s_prev      = NULL;
+static uint16_t *s_ab_pix    = NULL; /* q1 copy of the frame */
+static uint8_t *s_ab_out     = NULL; /* q1 encode output, discarded */
 
 typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
 static copy_phase_t s_copy_phase = COPY_IDLE;
@@ -219,6 +222,10 @@ static volatile uint32_t s_enc_bytes   = 0;
 static volatile uint32_t s_enc_us_sum  = 0;
 static volatile uint32_t s_enc_us_max  = 0;
 static volatile uint32_t s_scale_us_sum = 0;
+static volatile uint32_t s_q0_us_sum    = 0; /* lossless q565 encode only */
+static volatile uint32_t s_q1_us_sum    = 0; /* lossy: mask copy + q565 encode */
+static volatile uint32_t s_q1_bytes     = 0;
+static volatile uint32_t s_too_big      = 0;
 static volatile uint32_t s_written     = 0;
 static volatile uint32_t s_wr_bytes    = 0;
 static volatile uint32_t s_wr_us       = 0;
@@ -287,8 +294,10 @@ static bool ensure_buffers(const GX2Surface *src) {
     s_linear.image = mem2_alloc(s_linear.imageSize, s_linear.alignment);
     s_cur          = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
     s_prev         = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
-    s_ring_cap     = WR_SMALL_PIXELS * 3u + 64u; /* q565 worst case is 3 bytes per pixel */
-    uint32_t total = s_linear.imageSize + WR_SMALL_PIXELS * 4u;
+    s_ab_pix       = mem2_alloc(WR_SMALL_PIXELS * 2u, 64);
+    s_ab_out       = mem2_alloc(WR_SMALL_PIXELS * 3u + 64u, 64);
+    s_ring_cap     = 400u * 1024u; /* q565 frames averaged ~190-225 KB in 3D (v0.0.29); bigger ones are dropped */
+    uint32_t total = s_linear.imageSize + WR_SMALL_PIXELS * 9u;
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
         s_ring[i].state = 0;
         s_ring[i].data  = mem2_alloc(32u + s_ring_cap, 64);
@@ -298,7 +307,7 @@ static bool ensure_buffers(const GX2Surface *src) {
             return false;
         }
     }
-    if (!s_linear.image || !s_cur || !s_prev) {
+    if (!s_linear.image || !s_cur || !s_prev || !s_ab_pix || !s_ab_out) {
         probe_log("buffer alloc failed linear=%p cur=%p prev=%p", s_linear.image, (void *) s_cur, (void *) s_prev);
         return false;
     }
@@ -338,25 +347,29 @@ static int encoder_main(int argc, void *argv) {
         } else {
             OSTime t0      = OSGetTime();
             uint32_t codec = s_enc_codec;
-            /* q1: clear the lowest bit of R, G and B (RGB565 bits 11, 5 and 0) */
-            downscale_into(s_cur, codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
+            downscale_into(s_cur, 0xFFFFu);
             OSTime t1 = OSGetTime();
             bool key  = true; /* q565 frames are self-contained */
-            size_t n;
-            if (codec == 0u) {
-                key = since_key >= WR_KEYFRAME_EVERY;
-                n   = codec_xrle_encode(key ? NULL : s_prev, s_cur, WR_SMALL_PIXELS, slot->data + 32);
-            } else {
-                /* row-major frame passed as WR_SMALL_H "columns" of WR_SMALL_W pixels */
-                n = codec_q565_encode((const uint8_t *) s_cur, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
-                                      slot->data + 32, s_ring_cap);
+            /* stored: lossless q565 (row-major frame passed as WR_SMALL_H "columns" of WR_SMALL_W pixels) */
+            size_t n = codec_q565_encode((const uint8_t *) s_cur, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
+                                         slot->data + 32, s_ring_cap);
+            OSTime t2 = OSGetTime();
+            /* measured only: lossy q1 (clear the lowest bit of R, G and B) on the identical frame */
+            for (uint32_t i = 0; i < WR_SMALL_PIXELS; i++) {
+                s_ab_pix[i] = s_cur[i] & 0xF7DEu;
             }
+            size_t n1 = codec_q565_encode((const uint8_t *) s_ab_pix, WR_SMALL_H, WR_SMALL_W, WR_SMALL_W * 2u,
+                                          s_ab_out, WR_SMALL_PIXELS * 3u + 64u);
+            OSTime t3 = OSGetTime();
             s_scale_us_sum += (uint32_t) OSTicksToMicroseconds(t1 - t0);
             if (n == 0) {
-                s_drop_ring++;
+                s_too_big++;
                 __atomic_store_n(&s_enc_busy, false, __ATOMIC_RELEASE);
                 continue;
             }
+            s_q0_us_sum += (uint32_t) OSTicksToMicroseconds(t2 - t1);
+            s_q1_us_sum += (uint32_t) OSTicksToMicroseconds(t3 - t2);
+            s_q1_bytes += (uint32_t) n1;
             uint16_t *t = s_prev;
             s_prev      = s_cur;
             s_cur       = t;
@@ -367,7 +380,7 @@ static int encoder_main(int argc, void *argv) {
             slot->size     = (uint32_t) n;
             __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
             s_enc_slot = (s_enc_slot + 1u) % WR_RING_SLOTS;
-            uint32_t us = (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
+            uint32_t us = (uint32_t) OSTicksToMicroseconds(t2 - t0); /* stored path only */
             s_encoded++;
             s_keyframes += key ? 1u : 0u;
             s_enc_bytes += (uint32_t) n;
@@ -416,6 +429,24 @@ static void writer_open(void) {
     }
     FSInitCmdBlock(s_fs_block);
     FSMakeDir(s_fs_client, s_fs_block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
+    /* Warm up the SD path: write and delete a scratch file (v0.0.29 wrote at ~0.5 MB/s for the first seconds). */
+    {
+        OSTime w0       = OSGetTime();
+        FSFileHandle wf = 0;
+        if (FSOpenFile(s_fs_client, s_fs_block, WR_SD_DIR_FS "/warmup.tmp", "w", &wf, FS_ERROR_FLAG_ALL) ==
+            FS_STATUS_OK) {
+            FSFileHandle keep = s_fs_file;
+            s_fs_file         = wf;
+            for (uint32_t done = 0; done < WR_WARMUP_BYTES; done += s_ring_cap) {
+                fs_write(s_ring[0].data, s_ring_cap);
+            }
+            s_fs_file = keep;
+            FSCloseFile(s_fs_client, s_fs_block, wf, FS_ERROR_FLAG_ALL);
+            FSRemove(s_fs_client, s_fs_block, WR_SD_DIR_FS "/warmup.tmp", FS_ERROR_FLAG_ALL);
+        }
+        uint32_t ms = (uint32_t) (OSTicksToMicroseconds(OSGetTime() - w0) / 1000u);
+        probe_log("sd warmup bytes=%u ms=%u kbps=%u", WR_WARMUP_BYTES, ms, ms ? WR_WARMUP_BYTES / ms : 0u);
+    }
     char path[96];
     snprintf(path, sizeof(path), WR_SD_DIR_FS "/rec-%08X.rwu", (unsigned) (OSGetTime() & 0xFFFFFFFFu));
     FSStatus st = FSOpenFile(s_fs_client, s_fs_block, path, "w", &s_fs_file, FS_ERROR_FLAG_ALL);
@@ -511,12 +542,19 @@ static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, OSThrea
 }
 
 static void log_stats(const char *tag, uint32_t n) {
+    static uint32_t last_bytes = 0, last_us = 0;
     uint32_t enc = s_encoded;
-    probe_log("%s n=%u slots=%u enc=%u key=%u written=%u drop_gpu=%u drop_ring=%u avg_kb=%u enc_avg_ms=%u "
-              "enc_max_ms=%u scale_avg_ms=%u ring_peak=%u wr_kbps=%u",
-              tag, n, s_slots_total, enc, s_keyframes, s_written, s_drop_gpu, s_drop_ring,
-              enc ? s_enc_bytes / enc / 1024u : 0u, enc ? s_enc_us_sum / enc / 1000u : 0u, s_enc_us_max / 1000u,
-              enc ? s_scale_us_sum / enc / 1000u : 0u, s_ring_peak, s_wr_us ? (unsigned) ((uint64_t) s_wr_bytes * 1000u / s_wr_us) : 0u);
+    uint32_t dbytes = s_wr_bytes - last_bytes, dus = s_wr_us - last_us;
+    last_bytes = s_wr_bytes;
+    last_us    = s_wr_us;
+    probe_log("%s n=%u slots=%u enc=%u written=%u drop_gpu=%u drop_ring=%u too_big=%u ring_peak=%u", tag, n,
+              s_slots_total, enc, s_written, s_drop_gpu, s_drop_ring, s_too_big, s_ring_peak);
+    probe_log("%s ab lossless_kb=%u lossy_kb=%u scale_ms=%u lossless_ms=%u lossy_ms=%u", tag,
+              enc ? s_enc_bytes / enc / 1024u : 0u, enc ? s_q1_bytes / enc / 1024u : 0u,
+              enc ? s_scale_us_sum / enc / 1000u : 0u, enc ? s_q0_us_sum / enc / 1000u : 0u,
+              enc ? s_q1_us_sum / enc / 1000u : 0u);
+    probe_log("%s sd recent_kbps=%u overall_kbps=%u", tag, dus ? (unsigned) ((uint64_t) dbytes * 1000u / dus) : 0u,
+              s_wr_us ? (unsigned) ((uint64_t) s_wr_bytes * 1000u / s_wr_us) : 0u);
 }
 
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
@@ -559,6 +597,7 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
             /* fresh stats for this window (pipeline is idle between windows) */
             s_slots_total = s_drop_gpu = s_drop_ring = s_encoded = s_keyframes = s_enc_bytes = 0;
             s_enc_us_sum = s_enc_us_max = s_scale_us_sum = s_written = s_wr_bytes = s_wr_us = s_ring_peak = 0;
+            s_q0_us_sum = s_q1_us_sum = s_q1_bytes = s_too_big = 0;
             s_file_failed = false;
             s_open_req    = s_encoder && s_writer;
             probe_log("window %u prepare codec=%u", w, s_win_codec[w]);
@@ -621,6 +660,8 @@ static void capture_reset(void) {
     s_buffers_failed = false;
     s_cur            = NULL;
     s_prev           = NULL;
+    s_ab_pix         = NULL;
+    s_ab_out         = NULL;
     s_copy_phase     = COPY_IDLE;
     s_enc_busy       = false;
     memset(s_ring, 0, sizeof(s_ring));
