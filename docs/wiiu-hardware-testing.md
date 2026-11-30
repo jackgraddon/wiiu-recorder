@@ -392,3 +392,10 @@ SM3DW, TV + GamePad, 15 fps lossless, 23.9 s. Both streams converted cleanly (`â
 - 358 slots per screen, 0 busy drops; 690 of 716 frames written. 26 `drop_ring` drops (~4%), all in the second
   10 s: two screens need ~4.1 MB/s and the SD dipped below that. Encode 19 ms avg per picture.
 - Warm-up 8.6 s this time. Memory for both screens was available in SM3DW.
+
+## v0.1.4: SD-limited two-screen recording (2026-11-30)
+
+- GamePad at the same rate as the TV: 26 s, 784 slots, 27 lost (3.4%): TV 4 skipped, GamePad 17 skipped to protect
+  the TV, 6 ring drops. The scene needed ~5.0 MB/s and the SD delivered ~5.0â€“5.1 MB/s: a bandwidth limit, not
+  buffering.
+- GamePad at **Half**: 28 s, 639 frames written, **0 drops**, ~4.3 MB/s.
