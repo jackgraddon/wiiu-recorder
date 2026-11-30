@@ -414,3 +414,11 @@ SM3DW, TV + GamePad, 15 fps lossless, 23.9 s. Both streams converted cleanly (`�
 
 **The SD card is not the limit: write size is.** The recorder wrote each ~100–250 KB frame record separately and
 got ~5 MB/s, in line with the 128 KB result. v0.1.6 batches records into 512 KB writes. Async writes gave no gain.
+
+## v0.1.6: batching did not raise sustained throughput (2026-11-30)
+
+Both screens at the same rate, 36 s, 512 KB batched writes: 1110 slots, 1016 written (8.5% lost: TV 18,
+GamePad 59 skipped, 15 ring drops). The recording needed ~5.0–5.3 MB/s and the writer did not keep up, so the
+v0.1.5 16 MB/s figure (8 MB runs) was likely a short burst (e.g. the card's write cache), not sustained speed.
+v0.1.7 makes GamePad "Half" the default, adds a sustained SD test (128 MB at 512 KB, 64 MB at 128 KB, logged per
+16 MB) and logs the writer's real SD speed (bytes / time inside FSWriteFile).

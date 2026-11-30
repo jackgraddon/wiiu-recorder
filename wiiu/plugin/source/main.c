@@ -43,7 +43,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.6"
+#define WR_VERSION "v0.1.7"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -98,7 +98,7 @@ static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 afte
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
-static uint32_t s_cfg_gp_div   = 1;   /* GamePad frame rate = TV frame rate / this (1 or 2) */
+static uint32_t s_cfg_gp_div   = 2;   /* GamePad frame rate = TV frame rate / this; half is the default (v0.1.6) */
 
 static WUPSButtonCombo_ComboHandle s_combo_handle = {0};
 static volatile bool s_toggle_request = false;
@@ -176,7 +176,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
                                                    index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "gamepad_rate", "GamePad frame rate", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "gamepad_rate", "GamePad frame rate", 1,
                                                    index_of(s_gp_values, 2, s_cfg_gp_div), s_gp_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
@@ -187,7 +187,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~30 s)",
+        WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
                                             false, on_reset_changed) != WUPSCONFIG_API_RESULT_SUCCESS) {
@@ -205,7 +205,7 @@ static void config_closed(void) {
         s_cfg_max_min     = 10;
         s_cfg_combo       = DEFAULT_COMBO;
         s_cfg_screens     = 2;
-        s_cfg_gp_div      = 1;
+        s_cfg_gp_div      = 2;
         WUPSStorageAPI_StoreItem(NULL, "gamepad_rate", WUPS_STORAGE_ITEM_U32, &s_cfg_gp_div, sizeof(s_cfg_gp_div));
         WUPSStorageAPI_StoreItem(NULL, "screens", WUPS_STORAGE_ITEM_U32, &s_cfg_screens, sizeof(s_cfg_screens));
         WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
@@ -319,6 +319,7 @@ static uint32_t s_rec_codec = 1;
 /* stats, per recording */
 static volatile uint32_t s_drop_ring, s_too_big, s_encoded, s_enc_us_sum, s_written;
 static volatile uint64_t s_wr_bytes;
+static volatile uint64_t s_fs_bytes, s_fs_us; /* bytes and time inside FSWriteFile, for SD capacity */
 static OSTime s_last_stats = 0;
 
 static FSClient *s_fs_client = NULL;
@@ -519,7 +520,10 @@ static int encoder_main(int argc, void *argv) {
 static bool fs_write(const uint8_t *p, uint32_t len) {
     while (len > 0) {
         uint32_t n  = len > WR_IO_CHUNK ? WR_IO_CHUNK : len;
+        OSTime t0   = OSGetTime();
         int32_t got = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) p, 1, n, s_fs_file, 0, FS_ERROR_FLAG_ALL);
+        s_fs_us += OSTicksToMicroseconds(OSGetTime() - t0);
+        s_fs_bytes += n;
         if (got != (int32_t) n) {
             wr_log("write error %d", got);
             return false;
@@ -569,82 +573,50 @@ static bool fs_ready(void) {
     return true;
 }
 
-/* SD speed test: writes BENCH_BYTES per variant to a scratch file and logs MB/s. Variants: synchronous writes of
- * 128 KB / 512 KB / 2 MB, and asynchronous writes of 512 KB / 2 MB with up to 4 commands in flight. */
-#define BENCH_BYTES (8u * 1024u * 1024u)
-#define BENCH_DEPTH 4u
-static volatile uint32_t s_bench_done;
-static volatile int32_t s_bench_err;
-
-static void bench_cb(FSClient *c, FSCmdBlock *b, FSStatus st, uint32_t ctx) {
-    (void) c;
-    (void) b;
-    (void) ctx;
-    if (st < 0) s_bench_err = st;
-    __atomic_add_fetch(&s_bench_done, 1u, __ATOMIC_RELEASE);
-}
-
-static uint32_t bench_variant(uint8_t *buf, uint32_t chunk, uint32_t depth, FSCmdBlock *blocks) {
+/* Sustained write test (v0.1.7): v0.1.5's 8 MB runs reported 16 MB/s for 512 KB writes, but real recordings still
+ * topped out near 5 MB/s, so measure long runs in 16 MB segments to see whether the card slows down over time. */
+static uint32_t bench_sustained(uint8_t *buf, uint32_t chunk, uint32_t total) {
     FSFileHandle fh = 0;
     if (FSOpenFile(s_fs_client, s_fs_block, WR_SD_DIR "/bench.tmp", "w", &fh, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
         return 0;
     }
-    uint32_t count = BENCH_BYTES / chunk;
-    OSTime t0      = OSGetTime();
-    bool ok        = true;
-    if (depth <= 1) {
-        for (uint32_t i = 0; i < count && ok; i++) {
-            ok = FSWriteFile(s_fs_client, s_fs_block, buf, 1, chunk, fh, 0, FS_ERROR_FLAG_ALL) == (int32_t) chunk;
+    const uint32_t seg = 16u * 1024u * 1024u;
+    OSTime t0 = OSGetTime(), ts = t0;
+    uint32_t written = 0, min_kbs = 0xFFFFFFFFu;
+    bool ok = true;
+    while (ok && written < total) {
+        ok = FSWriteFile(s_fs_client, s_fs_block, buf, 1, chunk, fh, 0, FS_ERROR_FLAG_ALL) == (int32_t) chunk;
+        written += chunk;
+        if (written % seg == 0) {
+            OSTime now  = OSGetTime();
+            uint32_t ms = (uint32_t) (OSTicksToMicroseconds(now - ts) / 1000u);
+            uint32_t kbs = ms ? seg / ms : 0u;
+            if (kbs < min_kbs) min_kbs = kbs;
+            wr_log("sd bench chunk=%uK segment_end=%uMB kbps=%u", chunk >> 10, written >> 20, kbs);
+            ts = now;
         }
-    } else {
-        s_bench_done = 0;
-        s_bench_err  = 0;
-        FSAsyncData async = {.callback = bench_cb, .param = 0, .ioMsgQueue = NULL};
-        for (uint32_t i = 0; i < count && ok; i++) {
-            while (i - s_bench_done >= depth) OSSleepTicks(OSMicrosecondsToTicks(200));
-            FSCmdBlock *blk = &blocks[i % depth];
-            FSInitCmdBlock(blk);
-            ok = FSWriteFileAsync(s_fs_client, blk, buf, 1, chunk, fh, 0, FS_ERROR_FLAG_ALL, &async) >= 0;
-        }
-        for (int spins = 0; s_bench_done < count && spins < 50000; spins++) OSSleepTicks(OSMicrosecondsToTicks(200));
-        ok = ok && s_bench_err == 0 && s_bench_done == count;
     }
-    OSTime t1 = OSGetTime();
     FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
-    OSTime t2 = OSGetTime();
     FSRemove(s_fs_client, s_fs_block, WR_SD_DIR "/bench.tmp", FS_ERROR_FLAG_ALL);
-    uint32_t ms  = (uint32_t) (OSTicksToMicroseconds(t2 - t0) / 1000u);
-    uint32_t kbs = ms ? (uint32_t) ((uint64_t) BENCH_BYTES / ms) : 0u;
-    wr_log("sd bench chunk=%uK depth=%u ok=%d write_ms=%u close_ms=%u kbps=%u", chunk >> 10, depth, ok ? 1 : 0,
-           (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u), (unsigned) (OSTicksToMicroseconds(t2 - t1) / 1000u),
-           kbs);
-    return ok ? kbs : 0;
+    uint32_t ms  = (uint32_t) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u);
+    uint32_t avg = ms ? (uint32_t) ((uint64_t) written / ms) : 0u;
+    wr_log("sd bench chunk=%uK total=%uMB ok=%d avg_kbps=%u min_segment_kbps=%u", chunk >> 10, written >> 20,
+           ok ? 1 : 0, avg, min_kbs);
+    return ok ? avg : 0;
 }
 
 static void run_sd_bench(void) {
-    uint8_t *buf       = mem2_alloc(2u * 1024u * 1024u, 256);
-    FSCmdBlock *blocks = mem2_alloc(sizeof(FSCmdBlock) * BENCH_DEPTH, 64);
-    if (!buf || !blocks) {
-        wr_log("sd bench alloc failed");
+    uint8_t *buf = mem2_alloc(512u * 1024u, 256);
+    if (!buf) {
         notify("wiiu-recorder: SD test needs more memory than this game has free");
         return;
     }
-    memset(buf, 0xA5, 2u * 1024u * 1024u);
-    static const uint32_t chunks[] = {128u << 10, 512u << 10, 2u << 20, 512u << 10, 2u << 20};
-    static const uint32_t depths[] = {1, 1, 1, BENCH_DEPTH, BENCH_DEPTH};
-    uint32_t best = 0, best_i = 0;
-    for (uint32_t i = 0; i < 5; i++) {
-        uint32_t kbs = bench_variant(buf, chunks[i], depths[i], blocks);
-        if (kbs > best) {
-            best   = kbs;
-            best_i = i;
-        }
-    }
-    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
-    MEMFreeToExpHeap(mem2, blocks);
-    MEMFreeToExpHeap(mem2, buf);
-    notify("wiiu-recorder: SD test best %u.%u MB/s (%uK x%u)", best / 1024u, (best % 1024u) * 10u / 1024u,
-           chunks[best_i] >> 10, depths[best_i]);
+    memset(buf, 0xA5, 512u * 1024u);
+    uint32_t big   = bench_sustained(buf, 512u * 1024u, 128u * 1024u * 1024u);
+    uint32_t small = bench_sustained(buf, 128u * 1024u, 64u * 1024u * 1024u);
+    MEMFreeToExpHeap(MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2), buf);
+    notify("wiiu-recorder: SD sustained %u.%u MB/s (512K), %u.%u MB/s (128K)", big / 1024u,
+           (big % 1024u) * 10u / 1024u, small / 1024u, (small % 1024u) * 10u / 1024u);
 }
 
 static void writer_open(void) {
@@ -668,9 +640,10 @@ static void writer_open(void) {
     }
     if (s_bench_requested) {
         s_bench_requested = false;
-        notify("wiiu-recorder: testing SD speed (~30 s)...");
+        notify("wiiu-recorder: testing SD speed (~1 min, 192 MB)...");
         run_sd_bench();
     }
+    s_fs_bytes = s_fs_us = 0; /* measure only the recording itself */
     char path[112];
     snprintf(path, sizeof(path), WR_SD_DIR "/%016llX-%08X.rwu", (unsigned long long) OSGetTitleID(),
              (unsigned) (OSTicksToSeconds(OSGetTime()) & 0xFFFFFFFFu));
@@ -770,9 +743,11 @@ static void log_stats(const char *tag) {
     last_bytes   = s_wr_bytes;
     last_t       = now;
     uint32_t enc = s_encoded;
-    wr_log("%s tv=%u/%u gp=%u/%u (slots/skipped) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u kbps=%u ring=%u",
+    uint32_t cap = s_fs_us ? (uint32_t) (s_fs_bytes * 1000u / s_fs_us) : 0u; /* KB/s while actually writing */
+    wr_log("%s tv=%u/%u gp=%u/%u (slots/skipped) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u need_kbps=%u "
+           "sd_kbps=%u ring=%u",
            tag, s_streams[0].slots, s_streams[0].drop_busy, s_streams[1].slots, s_streams[1].drop_busy, s_written,
-           s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u, (unsigned) (s_wr_bytes >> 20), kbs,
+           s_drop_ring, s_too_big, enc ? s_enc_us_sum / enc / 1000u : 0u, (unsigned) (s_wr_bytes >> 20), kbs, cap,
            ring_used());
 }
 
@@ -812,6 +787,7 @@ static void begin_recording(void) {
     }
     for (uint32_t i = 0; i < 2; i++) s_streams[i].slots = s_streams[i].drop_busy = 0;
     s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
+    s_fs_bytes = s_fs_us = 0;
     s_rec_codec   = s_cfg_quality ? 2u : 1u;
     s_interval_us = 1000000u / (s_cfg_fps ? s_cfg_fps : 15u);
     s_file_failed = false;
