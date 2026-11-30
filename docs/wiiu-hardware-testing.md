@@ -237,3 +237,14 @@ a GPU copy into our own linear surface of the same format (`GX2CopySurface`), th
 - 29 samples, 27 distinct hashes; centre pixel colours track gameplay (oranges/blues/black fades).
 - Cost per sample: `GX2DrawDone` wait 2.2–14.3 ms (usually ~13 ms, because it also waits for the game's own queued
   GPU work), CPU hash of 8 rows ~0.9 ms. That is up to about one frame of stall per sample.
+
+## v0.0.19-framesend: first full captured frames (passed, 2026-11-30)
+
+Three 1280×720 TV frames were captured and streamed to a PC over TCP (`tools/wiiu/frame_receiver.py`), and they
+decode to correct images (World 3 map, HUD, Japanese UI) with correct colours. See
+`screenshots/wiiu/v0.0.19-first-frame.png`. The GPU-detile path is proven.
+
+- Transfer: 3.69 MB per frame in 9.0–11.1 s (~3 Mbit/s) with a 256 KB/frame send budget.
+- The user noticed stutter while frames were sending (the `send()` calls run on the game thread); the GPU copy
+  itself was ~2.2 ms in this run. Raw frames over the network are far too slow for video: recording needs a
+  worker thread plus reduced resolution/frame rate and/or compression.
