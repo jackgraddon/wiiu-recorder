@@ -44,7 +44,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.1.9"
+#define WR_VERSION "v0.2.0"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -99,6 +99,8 @@ static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 afte
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
+static bool s_cfg_prewarm    = false; /* warm the SD up ~15 s after a game starts */
+static bool s_cfg_buttons    = true;  /* store GamePad buttons/sticks with each frame */
 static uint32_t s_cfg_gp_div   = 2;   /* GamePad frame rate = TV frame rate / this; half is the default (v0.1.6) */
 
 static WUPSButtonCombo_ComboHandle s_combo_handle = {0};
@@ -136,9 +138,10 @@ static int index_of(const ConfigItemMultipleValuesPair *pairs, int count, uint32
 }
 
 static void on_enabled_changed(ConfigItemBoolean *item, bool value) {
-    (void) item;
-    s_cfg_enabled = value;
-    WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &value, sizeof(value));
+    if (strcmp(item->identifier, "prewarm") == 0) s_cfg_prewarm = value;
+    else if (strcmp(item->identifier, "buttons") == 0) s_cfg_buttons = value;
+    else s_cfg_enabled = value;
+    WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_BOOL, &value, sizeof(value));
 }
 
 static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
@@ -188,6 +191,10 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "buttons", "Record GamePad button presses", true, s_cfg_buttons,
+                                            on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Prepare SD card when a game starts", false,
+                                            s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
@@ -207,6 +214,10 @@ static void config_closed(void) {
         s_cfg_combo       = DEFAULT_COMBO;
         s_cfg_screens     = 2;
         s_cfg_gp_div      = 2;
+        s_cfg_prewarm     = false;
+        s_cfg_buttons     = true;
+        WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
+        WUPSStorageAPI_StoreItem(NULL, "buttons", WUPS_STORAGE_ITEM_BOOL, &s_cfg_buttons, sizeof(s_cfg_buttons));
         WUPSStorageAPI_StoreItem(NULL, "gamepad_rate", WUPS_STORAGE_ITEM_U32, &s_cfg_gp_div, sizeof(s_cfg_gp_div));
         WUPSStorageAPI_StoreItem(NULL, "screens", WUPS_STORAGE_ITEM_U32, &s_cfg_screens, sizeof(s_cfg_screens));
         WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
@@ -275,18 +286,28 @@ typedef struct {
     OSTime ts;
     uint32_t wait;
     OSTime captured_at;
+    uint32_t pad_hold;
+    int8_t pad_sticks[4]; /* left x, left y, right x, right y; -127..127 */
 } copy_buf_t;
 
 typedef struct {
     volatile uint32_t state; /* 0 free, 1 filled */
     uint32_t seq, time_us, flags, size;
+    uint32_t pad_hold;
+    int8_t pad_sticks[4];
     uint8_t *data; /* first 32 bytes reserved for the record header */
 } ring_slot_t;
 
 typedef enum { REC_IDLE, REC_STARTING, REC_RECORDING, REC_STOPPING } rec_state_t;
 
 static bool s_patched_game = false;
-static PatchedFunctionHandle s_patch_handles[2];
+#define WR_PATCHES 3u
+static PatchedFunctionHandle s_patch_handles[WR_PATCHES];
+static volatile uint32_t s_pad_hold = 0;
+static volatile int8_t s_pad_sticks[4];
+static OSTime s_app_start = 0;
+static bool s_prewarm_started = false;
+static volatile bool s_warm_req = false;
 
 typedef struct {
     copy_buf_t bufs[2];
@@ -519,7 +540,10 @@ static int encoder_main(int argc, void *argv) {
             if (n == 0) __atomic_add_fetch(&s_too_big, 1u, __ATOMIC_RELAXED);
             slot->seq     = __atomic_add_fetch(&s_encoded, 1u, __ATOMIC_RELAXED);
             slot->time_us = (uint32_t) OSTicksToMicroseconds(s_enc_time[idx] - s_rec_start);
-            slot->flags   = 1u | (codec << 8) | (idx << 16);
+            const copy_buf_t *src_buf = &st->bufs[s_enc_buf[idx]];
+            slot->flags    = 1u | (codec << 8) | (idx << 16) | (s_cfg_buttons ? 1u << 24 : 0u);
+            slot->pad_hold = src_buf->pad_hold;
+            memcpy(slot->pad_sticks, src_buf->pad_sticks, 4);
             slot->size    = (uint32_t) n;
             __atomic_add_fetch(&s_enc_us_sum, (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0), __ATOMIC_RELAXED);
             __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
@@ -631,25 +655,31 @@ static void run_sd_bench(void) {
            (big % 1024u) * 10u / 1024u, small / 1024u, (small % 1024u) * 10u / 1024u);
 }
 
+/* Write and delete WR_WARMUP_BYTES so the card is past its slow start (see WR_WARMUP_BYTES). Once per process. */
+static void sd_warmup(void) {
+    if (s_warmed_up || !fs_ready()) return;
+    uint8_t *buf = mem2_alloc(WR_IO_CHUNK, 64);
+    if (!buf) return;
+    OSTime w0       = OSGetTime();
+    FSFileHandle wf = 0;
+    if (FSOpenFile(s_fs_client, s_fs_block, WR_SD_DIR "/warmup.tmp", "w", &wf, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
+        for (uint32_t done = 0; done < WR_WARMUP_BYTES; done += WR_IO_CHUNK) {
+            FSWriteFile(s_fs_client, s_fs_block, buf, 1, WR_IO_CHUNK, wf, 0, FS_ERROR_FLAG_ALL);
+        }
+        FSCloseFile(s_fs_client, s_fs_block, wf, FS_ERROR_FLAG_ALL);
+        FSRemove(s_fs_client, s_fs_block, WR_SD_DIR "/warmup.tmp", FS_ERROR_FLAG_ALL);
+    }
+    MEMFreeToExpHeap(MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2), buf);
+    s_warmed_up = true;
+    wr_log("sd warmup ms=%u", (unsigned) (OSTicksToMicroseconds(OSGetTime() - w0) / 1000u));
+}
+
 static void writer_open(void) {
     if (!fs_ready()) {
         s_file_failed = true;
         return;
     }
-    if (!s_warmed_up) {
-        OSTime w0       = OSGetTime();
-        FSFileHandle wf = 0;
-        if (FSOpenFile(s_fs_client, s_fs_block, WR_SD_DIR "/warmup.tmp", "w", &wf, FS_ERROR_FLAG_ALL) == FS_STATUS_OK) {
-            FSFileHandle keep = s_fs_file;
-            s_fs_file         = wf;
-            for (uint32_t done = 0; done < WR_WARMUP_BYTES; done += WR_RING_CAP) fs_write(s_ring[0].data, WR_RING_CAP);
-            s_fs_file = keep;
-            FSCloseFile(s_fs_client, s_fs_block, wf, FS_ERROR_FLAG_ALL);
-            FSRemove(s_fs_client, s_fs_block, WR_SD_DIR "/warmup.tmp", FS_ERROR_FLAG_ALL);
-        }
-        s_warmed_up = true;
-        wr_log("sd warmup ms=%u", (unsigned) (OSTicksToMicroseconds(OSGetTime() - w0) / 1000u));
-    }
+    sd_warmup();
     if (s_bench_requested) {
         s_bench_requested = false;
         notify("wiiu-recorder: testing SD speed (~1 min, 192 MB)...");
@@ -706,6 +736,11 @@ static int writer_main(int argc, void *argv) {
             writer_open();
             continue;
         }
+        if (s_warm_req) {
+            s_warm_req = false;
+            sd_warmup();
+            continue;
+        }
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
             uint8_t *r = slot->data;
@@ -715,6 +750,10 @@ static int writer_main(int argc, void *argv) {
             put_be32(r + 12, slot->flags);
             put_be32(r + 16, slot->size);
             memset(r + 20, 0, 12);
+            if (slot->flags & (1u << 24)) { /* bit 24: +20 GamePad buttons (VPAD hold), +24 sticks LX LY RX RY */
+                put_be32(r + 20, slot->pad_hold);
+                memcpy(r + 24, slot->pad_sticks, 4);
+            }
             if (slot->size && stage_write(r, 32u + slot->size, false)) {
                 s_written++;
                 s_wr_bytes += 32u + slot->size;
@@ -767,6 +806,13 @@ static void log_stats(const char *tag) {
 static GX2Surface s_last_src[2];
 static bool s_seen_src[2] = {false, false};
 
+static bool ensure_writer(void) {
+    if (s_writer) return true;
+    s_stop_threads = false;
+    s_writer = start_thread("wiiu-recorder writer", writer_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+    return s_writer != NULL;
+}
+
 /* Game thread: start a recording (allocates on first use), or stop one. */
 static void begin_recording(void) {
     bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
@@ -787,12 +833,12 @@ static void begin_recording(void) {
         rumble(1, true);
         return;
     }
-    if (!s_writer) {
-        s_stop_threads = false;
+    if (!ensure_writer() || !s_encoder[0]) {
         /* TV encoder on core 0, GamePad encoder + writer on core 2 (the game renders on core 1). */
-        s_encoder[0] = start_thread("wiiu-recorder tv encoder", encoder_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
-        s_encoder[1] = start_thread("wiiu-recorder gamepad encoder", encoder_main, 1, OS_THREAD_ATTRIB_AFFINITY_CPU2);
-        s_writer     = start_thread("wiiu-recorder writer", writer_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+        if (!s_encoder[0]) {
+            s_encoder[0] = start_thread("wiiu-recorder tv encoder", encoder_main, 0, OS_THREAD_ATTRIB_AFFINITY_CPU0);
+            s_encoder[1] = start_thread("wiiu-recorder gamepad encoder", encoder_main, 1, OS_THREAD_ATTRIB_AFFINITY_CPU2);
+        }
         if (!s_encoder[0] || !s_encoder[1] || !s_writer) {
             notify("wiiu-recorder: couldn't start (not enough memory)");
             rumble(1, true);
@@ -863,6 +909,12 @@ static bool update_recording_state(OSTime now) {
     }
     switch (s_rec) {
     case REC_IDLE:
+        if (s_cfg_enabled && s_cfg_prewarm && !s_prewarm_started && !s_warmed_up &&
+            OSTicksToSeconds(now - s_app_start) >= 15) {
+            s_prewarm_started = true; /* only the writer thread and a 512 KB buffer; no recording buffers */
+            if (ensure_writer()) s_warm_req = true;
+            wr_log("prewarm requested");
+        }
         return false;
     case REC_STARTING:
         if (s_file_failed) {
@@ -942,6 +994,8 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
     GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &dst->surf, 0, 0);
     dst->captured_at = now;
+    dst->pad_hold    = s_pad_hold;
+    for (uint32_t k = 0; k < 4; k++) dst->pad_sticks[k] = s_pad_sticks[k];
     dst->wait        = 0;
     dst->state       = BUF_QUEUED;
 }
@@ -968,16 +1022,32 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     }
 }
 
+/* GamePad state for the optional button overlay (v0.2.0). Pro Controllers / Wii Remotes (KPAD) are not covered. */
+DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
+    VPADReadError err = VPAD_READ_SUCCESS;
+    int32_t n = real_VPADRead(chan, buffers, count, outError ? outError : &err);
+    if (chan == VPAD_CHAN_0 && n > 0 && buffers && (outError ? *outError : err) == VPAD_READ_SUCCESS) {
+        s_pad_hold = buffers[0].hold & 0x000FFFFFu;
+        float v[4] = {buffers[0].leftStick.x, buffers[0].leftStick.y, buffers[0].rightStick.x, buffers[0].rightStick.y};
+        for (uint32_t k = 0; k < 4; k++) {
+            float c = v[k] < -1.0f ? -1.0f : (v[k] > 1.0f ? 1.0f : v[k]);
+            s_pad_sticks[k] = (int8_t) (c * 127.0f);
+        }
+    }
+    return n;
+}
+
 /* Library exports, so use the library-export patch type (executable-by-name does not resolve them). */
 static function_replacement_data_t s_patches[] = {
     REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL),
     REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer, LIBRARY_GX2, GX2CopyColorBufferToScanBuffer,
                                  FP_TARGET_PROCESS_ALL),
+    REPLACE_FUNCTION_FOR_PROCESS(VPADRead, LIBRARY_VPAD, VPADRead, FP_TARGET_PROCESS_ALL),
 };
 
 /* Everything above belonged to the previous process (heap, threads, FS client, patches); forget it. */
 static void reset_for_new_process(void) {
-    for (uint32_t i = 0; i < 2; i++) {
+    for (uint32_t i = 0; i < WR_PATCHES; i++) {
         if (s_patch_handles[i]) FunctionPatcher_RemoveFunctionPatch(s_patch_handles[i]);
         s_patch_handles[i] = 0;
     }
@@ -1000,6 +1070,9 @@ static void reset_for_new_process(void) {
     s_fs_block = NULL;
     s_fs_small = NULL;
     s_toggle_request = false;
+    s_prewarm_started = false;
+    s_warm_req = false;
+    s_pad_hold = 0;
 }
 
 static bool is_game_title(uint64_t title) {
@@ -1018,6 +1091,8 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("combo", &s_cfg_combo);
     storage_get_u32("screens", &s_cfg_screens);
     storage_get_u32("gamepad_rate", &s_cfg_gp_div);
+    storage_get_bool("prewarm", &s_cfg_prewarm);
+    storage_get_bool("buttons", &s_cfg_buttons);
     WUPSStorageAPI_SaveStorage(false);
 
     WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};
@@ -1040,12 +1115,13 @@ ON_APPLICATION_START() {
     s_notify_ready = NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
     uint64_t title = OSGetTitleID();
     if (!is_game_title(title) || s_patched_game) return;
+    s_app_start = OSGetTime();
     if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) {
         wr_log("FunctionPatcher unavailable");
         return;
     }
     bool ok = true;
-    for (uint32_t i = 0; i < 2; i++) {
+    for (uint32_t i = 0; i < WR_PATCHES; i++) {
         bool patched = false;
         ok = FunctionPatcher_AddFunctionPatch(&s_patches[i], &s_patch_handles[i], &patched) ==
                  FUNCTION_PATCHER_RESULT_SUCCESS && ok;

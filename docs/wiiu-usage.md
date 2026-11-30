@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.1.5)
+# Using wiiu-recorder (v0.2.0)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **MINUS + right stick click** to start recording. An on-screen notification confirms each
@@ -14,7 +14,8 @@
    python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX.rwu
    ```
 
-   A recording of both screens produces `...-tv.mp4` and `...-gamepad.mp4`.
+   A recording of both screens produces `...-tv.mp4` and `...-gamepad.mp4`. Add `--buttons` to draw the
+   recorded GamePad buttons and sticks in the corner of the TV video.
 
 ## Settings (WUPS menu: L + DPAD-DOWN + MINUS → wiiu-recorder)
 
@@ -22,7 +23,9 @@
 |---|---|---|
 | Recorder enabled | on / off | on |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
-| GamePad frame rate | Same as TV / Half | Same as TV |
+| GamePad frame rate | Same as TV / Half | Half |
+| Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |
+| Prepare SD card when a game starts | on / off: does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | off |
 | Start / stop recording | any button combo | MINUS + right stick click |
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
@@ -30,9 +33,18 @@
 | Run SD speed test before next recording | turn on; runs once (~30 s), result shown on screen | off |
 | Reset all settings to defaults | turn on, then close the menu | off |
 
+## About the SD card
+
+- The first ~20 MB written in a session go slowly on the cards tested, so the first recording after a game starts
+  warms the card up by writing and deleting a 20 MB scratch file (or turn on "Prepare SD card when a game starts").
+  That is negligible wear; recording itself writes ~200–250 MB a minute for both screens, like any video recorder.
+- Use a decent card with free space. If the console loses power mid-recording, the file is cut short but the frames
+  before that still convert.
+
 ## Current limits
 
 - No audio yet.
+- Button overlay covers the GamePad only (not Pro Controllers or Wii Remotes).
 - If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
   smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.
 - Games only: not the Wii U Menu, HOME Menu overlay, or system apps.

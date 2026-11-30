@@ -13,6 +13,9 @@
  * at +24/+28 (0 = not recorded); frame flags bits 16-23 = stream (0 TV, 1 GamePad). Pass the stream to decode:
  *
  *   dist/rwu2raw rec.rwu 1 | ffmpeg ...     # GamePad
+ *   dist/rwu2raw rec.rwu 0 buttons | ...    # TV with a GamePad button overlay (frames with flags bit 24)
+ *
+ * Flags bit 24 (v0.2.0+): record bytes +20..+23 hold the VPAD button mask, +24..+27 the sticks (LX LY RX RY, int8).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +25,62 @@
 #include "codec.h"
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | p[2] << 8 | p[3]; }
+
+/* ---- button overlay: a small GamePad diagram in the bottom-left corner ---- */
+#define RGB(r, g, b) ((uint16_t) (((r) >> 3) << 11 | ((g) >> 2) << 5 | ((b) >> 3)))
+static uint16_t *ov_fb;
+static uint32_t ov_w, ov_h, ov_s; /* frame size, scale (1 at 640 wide) */
+
+static void ov_rect(int x, int y, int w, int h, uint16_t c) {
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++)
+            if (i >= 0 && j >= 0 && (uint32_t) i < ov_w && (uint32_t) j < ov_h) ov_fb[(size_t) j * ov_w + i] = c;
+}
+
+static void ov_disc(int cx, int cy, int r, uint16_t c) {
+    for (int j = -r; j <= r; j++)
+        for (int i = -r; i <= r; i++)
+            if (i * i + j * j <= r * r) ov_rect(cx + i, cy + j, 1, 1, c);
+}
+
+static void draw_buttons(uint16_t *fb, uint32_t w, uint32_t h, uint32_t hold, const int8_t *st) {
+    ov_fb = fb;
+    ov_w  = w;
+    ov_h  = h;
+    ov_s  = w >= 960 ? 2 : 1;
+    const int S = (int) ov_s, x0 = 6 * S, y0 = (int) h - 62 * S;
+    const uint16_t bg = RGB(24, 24, 28), off = RGB(80, 80, 90), on = RGB(255, 210, 40), stick = RGB(230, 230, 240);
+#define C(mask) ((hold & (mask)) ? on : off)
+    ov_rect(x0, y0, 176 * S, 56 * S, bg);
+    /* shoulders */
+    ov_rect(x0 + 4 * S, y0 + 3 * S, 22 * S, 5 * S, C(0x0080));    /* ZL */
+    ov_rect(x0 + 28 * S, y0 + 3 * S, 22 * S, 5 * S, C(0x0020));   /* L */
+    ov_rect(x0 + 126 * S, y0 + 3 * S, 22 * S, 5 * S, C(0x0010));  /* R */
+    ov_rect(x0 + 150 * S, y0 + 3 * S, 22 * S, 5 * S, C(0x0040));  /* ZR */
+    /* left stick */
+    ov_disc(x0 + 22 * S, y0 + 30 * S, 13 * S, (hold & 0x40000) ? on : off);
+    ov_disc(x0 + 22 * S + st[0] * 9 * S / 127, y0 + 30 * S - st[1] * 9 * S / 127, 5 * S, stick);
+    /* d-pad */
+    int dx = x0 + 52 * S, dy = y0 + 44 * S, k = 6 * S;
+    ov_rect(dx, dy - k, k, k, C(0x0200));
+    ov_rect(dx, dy + k, k, k, C(0x0100));
+    ov_rect(dx - k, dy, k, k, C(0x0800));
+    ov_rect(dx + k, dy, k, k, C(0x0400));
+    /* minus / home / plus */
+    ov_rect(x0 + 74 * S, y0 + 26 * S, 6 * S, 4 * S, C(0x0004));
+    ov_disc(x0 + 88 * S, y0 + 28 * S, 3 * S, C(0x0002));
+    ov_rect(x0 + 96 * S, y0 + 26 * S, 6 * S, 4 * S, C(0x0008));
+    /* face buttons */
+    int fx = x0 + 120 * S, fy = y0 + 44 * S, r = 4 * S;
+    ov_disc(fx, fy - 8 * S, r, C(0x2000));       /* X */
+    ov_disc(fx, fy + 8 * S, r, C(0x4000));       /* B */
+    ov_disc(fx - 8 * S, fy, r, C(0x1000));       /* Y */
+    ov_disc(fx + 8 * S, fy, r, C(0x8000));       /* A */
+    /* right stick */
+    ov_disc(x0 + 154 * S, y0 + 30 * S, 13 * S, (hold & 0x20000) ? on : off);
+    ov_disc(x0 + 154 * S + st[2] * 9 * S / 127, y0 + 30 * S - st[3] * 9 * S / 127, 5 * S, stick);
+#undef C
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -58,7 +117,10 @@ int main(int argc, char **argv) {
     size_t n = (size_t) w * h;
     fprintf(stderr, "%u %u %g\n", w, h, fps);
 
-    uint16_t *frame = calloc(n, 2);
+    int buttons = argc > 3 && strcmp(argv[3], "buttons") == 0;
+    uint16_t *frame = calloc(n, 2), *out = calloc(n, 2);
+    uint32_t pad_hold = 0, pad_frames = 0;
+    int8_t pad_sticks[4] = {0};
     int have = 0;
     uint32_t first = 0, decoded = 0, slots = 0, codecs[3] = {0};
     long pos = 32;
@@ -69,6 +131,7 @@ int main(int argc, char **argv) {
             break;
         }
         const uint8_t *payload = d + pos + 32;
+        const uint8_t *rec     = d + pos;
         pos += 32 + size;
         if (((flags >> 16) & 0xFF) != want_stream) continue;
         uint32_t codec = (flags >> 8) & 0xFF;
@@ -87,20 +150,31 @@ int main(int argc, char **argv) {
             fprintf(stderr, "decode error at source frame %u\n", src_n);
             break;
         }
+        if (flags & (1u << 24)) {
+            pad_hold = be32(rec + 20);
+            memcpy(pad_sticks, rec + 24, 4);
+            pad_frames++;
+        }
         if (!have) first = src_n;
         have = 1;
         decoded++;
         codecs[codec]++;
         uint32_t slot = version == 1 ? (uint32_t) ((src_n - first) / (be32(d + 20) / 1000.0 / fps) + 0.5)
                                      : (uint32_t) ((src_n - first) * fps / 1e6 + 0.5);
+        const uint16_t *emit = frame;
+        if (buttons) {
+            memcpy(out, frame, n * 2); /* never draw into `frame`: XOR-RLE deltas need the clean previous frame */
+            draw_buttons(out, w, h, pad_hold, pad_sticks);
+            emit = out;
+        }
         while (slots <= slot) {
-            fwrite(frame, 2, n, stdout); /* host is little-endian: rgb565le */
+            fwrite(emit, 2, n, stdout); /* host is little-endian: rgb565le */
             slots++;
         }
     }
     int has_end = pos + 12 <= len && memcmp(d + pos, "END!", 4) == 0;
-    fprintf(stderr, "decoded %u frames (xrle %u, q565 %u, q565-q1 %u) into %u slots (%.1f s); end record %s\n",
-            decoded, codecs[0], codecs[1], codecs[2], slots, slots / fps,
-            has_end ? "present" : "missing");
+    fprintf(stderr, "decoded %u frames (xrle %u, q565 %u, q565-q1 %u, %u with buttons) into %u slots (%.1f s); "
+            "end record %s\n",
+            decoded, codecs[0], codecs[1], codecs[2], pad_frames, slots, slots / fps, has_end ? "present" : "missing");
     return 0;
 }

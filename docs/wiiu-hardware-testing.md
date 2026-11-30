@@ -440,3 +440,8 @@ v0.1.7 makes GamePad "Half" the default, adds a sustained SD test (128 MB at 512
 Both screens, same rate, 35 s: TV **0 skipped** of 533; GamePad 30 skipped, 26 ring drops — all within the first
 10 s (none after), while the SD was still ramping up (writer 9.7 MB/s in the first 10 s, 12.4–13.5 MB/s after).
 Encode 19–21 ms per picture. v0.1.9 raises the warm-up from 4 MB to 20 MB.
+
+## v0.1.9: zero-drop two-screen recording (2026-11-30)
+
+20 MB warm-up (10.6 s), then 45 s of TV + GamePad at the same rate: 1355 of 1356 frames written (1 GamePad skip),
+SD writer 15.1–15.7 MB/s, encode 16–20 ms per picture.

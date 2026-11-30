@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Convert a wiiu-recorder .rwu recording to MP4. Needs a C compiler (cc) and ffmpeg on PATH.
 
-    python3 tools/wiiu/rwu2mp4.py recording.rwu [out.mp4]
+    python3 tools/wiiu/rwu2mp4.py recording.rwu [out.mp4] [--buttons]
+
+--buttons draws the recorded GamePad buttons and sticks onto the TV video (recordings from v0.2.0 on).
 
 Builds tools/wiiu/rwu2raw.c (with the upstream codec) into dist/rwu2raw on first use, decodes the recording to
 raw RGB565 frames, and pipes them to ffmpeg (H.264, CRF 18). See rwu2raw.c for the .rwu layout.
@@ -38,17 +40,20 @@ def streams(src):
 
 
 def main():
-    src = Path(sys.argv[1])
+    args = [a for a in sys.argv[1:] if a != "--buttons"]
+    buttons = "--buttons" in sys.argv
+    src = Path(args[0])
     ensure_tool()
     rc = 0
     for stream, suffix in streams(src):
-        out = Path(sys.argv[2]) if len(sys.argv) > 2 and suffix == "" else src.with_name(src.stem + suffix + ".mp4")
-        rc = convert(src, stream, out) or rc
+        out = Path(args[1]) if len(args) > 1 and suffix == "" else src.with_name(src.stem + suffix + ".mp4")
+        rc = convert(src, stream, out, buttons and stream == 0) or rc
     return rc
 
 
-def convert(src, stream, out):
-    dec = subprocess.Popen([str(TOOL), str(src), str(stream)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def convert(src, stream, out, buttons=False):
+    cmd = [str(TOOL), str(src), str(stream)] + (["buttons"] if buttons else [])
+    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
     ff = subprocess.Popen(
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
