@@ -23,7 +23,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.11-perproc");
+WUPS_PLUGIN_VERSION("v0.0.12-libexport");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -113,10 +113,11 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
 }
 
-static const uint64_t s_target_title_ids[] = {WR_TARGET_TITLE_ID};
-
-static function_replacement_data_t s_gx2_patch = REPLACE_FUNCTION_OF_EXECUTABLE_BY_FUNCTION_NAME(
-    GX2SwapScanBuffers, s_target_title_ids, 1, "gx2.rpl", "GX2SwapScanBuffers");
+/* GX2SwapScanBuffers is a system-library export, not a function in the game's RPX. The executable-by-name
+ * patch type below fails to resolve it (fp_add reports patched=0), so use the library-export patch type.
+ * Registration is already gated to the target title in ON_APPLICATION_START(), so no UPID filter is needed. */
+static function_replacement_data_t s_gx2_patch = REPLACE_FUNCTION_FOR_PROCESS(
+    GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL);
 
 static PatchedFunctionHandle s_gx2_patch_handle = 0;
 static bool s_gx2_patch_added = false;

@@ -35,10 +35,14 @@ boot-marker and config-stub tests matter.
   patch to all processes and counted `frames_seen=20`, proving the hook works, but also patched the HOME Menu and
   froze the console on a second HOME Menu open. v0.0.7-game used `WUPS_FP_TARGET_PROCESS_GAME` and still reported
   zero, so the WUPS process-class filter does not match the target title in practice.
-- v0.0.8/v0.0.9/v0.0.10 switch to the FunctionPatcherModule API directly. They register a
+- v0.0.8 through v0.0.11 switched to the FunctionPatcherModule API directly. They registered a
   `FUNCTION_PATCHER_REPLACE_FOR_EXECUTABLE_BY_NAME` patch for `gx2.rpl!GX2SwapScanBuffers` restricted to title ID
-  `0005000010106100` (Super Mario 3D World JPN). The module checks `OSGetTitleID()` against an explicit title-ID
-  list before applying, so this patch cannot touch the HOME Menu or other games.
+  `0005000010106100` (Super Mario 3D World JPN). That patch type looks up a symbol in an RPX/RPL symbol table;
+  `GX2SwapScanBuffers` is a system-library export resolved through `OSDynLoad_FindExport`, so `AddFunctionPatch`
+  succeeded (`status=0`) but the patch was never applied (`patched=0`).
+- v0.0.12 keeps the title-gated registration but changes the patch to `REPLACE_FUNCTION_FOR_PROCESS` with
+  `LIBRARY_GX2` and `FP_TARGET_PROCESS_ALL`. Because registration only happens in the target-title process, this
+  does not patch the HOME Menu or other games even though the patch struct itself has no title-ID list.
 - Hardware showed the boot lifecycle block has `app_title_id=0x000500101004E100` (Wii U Menu) and `upid=15`.
   `OSGetUPID()` is therefore not a reliable menu/game discriminator here; the title ID is. v0.0.8 conditioned
   registration on the target title and never registered, v0.0.9 registered only in the menu process, and v0.0.10
@@ -48,9 +52,10 @@ boot-marker and config-stub tests matter.
   sent no UDP packets even if its lifecycle hook ran; it also kept the menu process's `s_gx2_patch_added` flag and
   stale FunctionPatcher handle. v0.0.11 keys all state on `(OSGetUPID(), OSGetTitleID())`, deinitializes/reinitializes
   WHB logging on change, drops the old patch handle/flags, and registers a fresh title-scoped patch when the target
-  title starts.
+  title starts. Hardware confirmed this: the target-title block appeared with a fresh UDP socket, but the patch was
+  still not applied because of the executable-by-name lookup described above.
 - The plugin backend gates lifecycle hooks to UPID 2 and UPID 15 and calls them in both. `WUPS_PLUGIN_NAME()`
-  already pulls in `WUPS_USE_WUT_SOCKETS()`. v0.0.11 logs each WHB backend result after every reinitialization.
+  already pulls in `WUPS_USE_WUT_SOCKETS()`. v0.0.12 logs each WHB backend result after every reinitialization.
 - Backend version-gating and the `_reent` compatibility heuristic reject some old builds. Our `.wups.meta` is
   stamped `wups=0.9.1`, and the installed backend is `v0.4.1`, which supports 0.9.1, so this is not the current
   suspect.

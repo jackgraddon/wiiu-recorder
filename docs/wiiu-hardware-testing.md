@@ -15,7 +15,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
 - The `wiiu-recorder-capture-probe.wps` from the latest
-  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.11-perproc** or newer), or the artifact
+  [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.12-libexport** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
   or a locally built `wiiu/plugin/wiiu-recorder.wps` with `CAPTURE_HOOK=1`.
@@ -61,7 +61,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
    title-specific patch is active. `accepted`/`dropped` stay at zero until actual recording is implemented;
    they are there to catch state-machine errors.
 
-Diagnostics in v0.0.11-perproc:
+Diagnostics in v0.0.12-libexport:
 
 - Every line is sent to **both** Aroma WHB backends: `LoggingModule.wms` (console output) and UDP port 4405.
   `whb_init` reports which backends actually succeeded. The backend does not clear plugin BSS when it re-enters for
@@ -70,12 +70,14 @@ Diagnostics in v0.0.11-perproc:
   Install [`LoggingModule.wms`](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901)
   into `sd:/wiiu/environments/<environment>/modules/` to see these on the console, or run `udplogserver` on your
   PC and allow UDP 4405 to capture them even with no working SD write.
-- The GX2 patch is registered through the **FunctionPatcherModule API** and restricted to title ID
-  `0005000010106100` (Super Mario 3D World JPN), instead of WUPS process-class targets. This avoids patching the
-  HOME Menu; v0.0.6-all patched all processes and froze the console on a second HOME Menu open.
-- FunctionPatcher handles and our own static flags also survive backend re-entry. v0.0.11 drops the previous
-  process's handle/flags and registers the patch when `ON_APPLICATION_START()` sees the target title, so the game
-  process gets its own patch instead of inheriting the menu process's `patched=0` state.
+- The GX2 patch is registered through the **FunctionPatcherModule API** only when `ON_APPLICATION_START()` sees
+  title ID `0005000010106100` (Super Mario 3D World JPN). It is a library-export patch for
+  `LIBRARY_GX2!GX2SwapScanBuffers`; registration is title-gated, so the HOME Menu is not patched. v0.0.6-all patched
+  all processes and froze the console on a second HOME Menu open.
+- v0.0.11 proved the per-process reset works: the game block appeared with `app_title_id=0x0005000010106100`, but
+  `fp_add patched=0` showed that the executable-by-name patch type could not resolve a system-library export.
+  v0.0.12 switches to the library-export patch type. FunctionPatcher handles and our own static flags still need the
+  per-process reset; without it the game process inherits the menu process's `patched=0` state.
 - `boot_title_id`, `app_title_id`, `target_title_id` and `upid` are logged so we can see which process/title produced
   each line. A single `gx2_hook_first_call` line is emitted from the hook to confirm it is running.
 - No filesystem writes are attempted. v0.0.4-fs called raw coreinit FS from `INITIALIZE_PLUGIN()` and hung the
