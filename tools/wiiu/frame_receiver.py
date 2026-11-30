@@ -16,6 +16,7 @@ from pathlib import Path
 
 PORT = 4406
 FMT_R10G10B10A2 = 0x19
+FMT_RGB565 = 0x8  # little-endian u16, written by the v0.0.26+ downscaler
 
 
 def recv_exact(conn, n):
@@ -46,6 +47,22 @@ def to_rgb8(raw, width, height, pitch):
     return b"".join(rows)
 
 
+def rgb565_to_rgb8(raw, width, height, pitch):
+    words = struct.unpack(f"<{pitch * height}H", raw[: pitch * height * 2])
+    rows = []
+    for y in range(height):
+        row = bytearray(1 + width * 3)
+        o = 1
+        for v in words[y * pitch:y * pitch + width]:
+            r, g, b = v >> 11, (v >> 5) & 0x3F, v & 0x1F
+            row[o] = (r << 3) | (r >> 2)
+            row[o + 1] = (g << 2) | (g >> 4)
+            row[o + 2] = (b << 3) | (b >> 2)
+            o += 3
+        rows.append(bytes(row))
+    return b"".join(rows)
+
+
 def write_png(path, width, height, rgb_rows):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
@@ -58,11 +75,12 @@ def write_png(path, width, height, rgb_rows):
 def decode_file(path):
     data = Path(path).read_bytes()
     magic, w, h, pitch, fmt, size = struct.unpack(">4sIIIII", data[:24])
-    if magic != b"WRF1" or fmt != FMT_R10G10B10A2 or len(data) < 24 + size:
-        print(f"{path}: not a complete WRF1 R10G10B10A2 frame", flush=True)
+    if magic != b"WRF1" or fmt not in (FMT_R10G10B10A2, FMT_RGB565) or len(data) < 24 + size:
+        print(f"{path}: not a complete WRF1 frame (fmt 0x{fmt:X})", flush=True)
         return
     out = Path(path).with_suffix(".png")
-    write_png(out, w, h, to_rgb8(data[24:24 + size], w, h, pitch))
+    decode = to_rgb8 if fmt == FMT_R10G10B10A2 else rgb565_to_rgb8
+    write_png(out, w, h, decode(data[24:24 + size], w, h, pitch))
     print(f"{path}: {w}x{h} -> {out}", flush=True)
 
 

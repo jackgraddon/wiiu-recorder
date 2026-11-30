@@ -43,7 +43,7 @@
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Diagnostic Wii U recorder probe; counts GX2 swaps, records no video");
-WUPS_PLUGIN_VERSION("v0.0.25-control");
+WUPS_PLUGIN_VERSION("v0.0.26-downscale");
 WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -120,24 +120,91 @@ static void probe_log(const char *fmt, ...) {
 }
 
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
-/* Probe only: count swap calls. Do not copy framebuffers here until the capture path has been measured. */
+/* ---------------------------------------------------------------------------------------------------------------
+ * Capture pipeline (v0.0.26). Proven on hardware so far:
+ *   - GX2CopyColorBufferToScanBuffer gives the game's TV color buffer once per frame: 1280x720, 2D-tiled,
+ *     R10G10B10A2 (v0.0.15).
+ *   - GX2CopySurface into our own linear surface detiles it on the GPU; the target must come from the game's MEM2
+ *     heap, because MEMAllocFromDefaultHeapEx inside a plugin returns Aroma mapped memory the GPU cannot write
+ *     (v0.0.17/18).
+ *   - The game thread only queues the copy; the swap hook records the GPU timestamp and a later frame hands the
+ *     buffer to the worker once GX2GetRetiredTimeStamp() passes it (v0.0.21: ~0.7 ms on the game thread).
+ *   - SD writes work from the worker via coreinit FS (v0.0.23), but only at ~2-6 MB/s.
+ *
+ * v0.0.26 adds downscaling. GX2 has no scaling copy, and a shader draw would need a shader toolchain plus saving
+ * and restoring the game's GPU state, so the worker downscales on the CPU instead: point-sample every 2nd pixel of
+ * every 2nd row into 640x360 RGB565 (460,800 bytes, 1/8 of the source). For a 10 s window it tries to capture
+ * every 4th TV frame (~15 fps), counting drops when the pipeline is still busy, and logs a summary each second.
+ * Three of the small frames are saved to SD as WRF1 files (format 0x8 = RGB565) for visual checks.
+ * ------------------------------------------------------------------------------------------------------------- */
 static bool s_hook_seen = false;
 
-#define WR_META_LOG_INTERVAL 60u
+#define WR_WINDOW_FIRST   1801u /* ~30 s after the first drawn frame */
+#define WR_WINDOW_FRAMES  600u  /* ~10 s */
+#define WR_CAPTURE_EVERY  4u    /* every 4th TV frame = ~15 fps at 60 fps */
+#define WR_SAVE_AT_0      1u    /* capture indexes (1-based) saved to SD */
+#define WR_SAVE_AT_1      75u
+#define WR_SAVE_AT_2      150u
+#define WR_SMALL_W        640u
+#define WR_SMALL_H        360u
+#define WR_FMT_RGB565     0x8u
+#define WR_COPY_TIMEOUT_FRAMES 120u
+#define WR_THREAD_STACK   (64u * 1024u)
+#define WR_THREAD_PRIO    31 /* lowest application priority */
+#define WR_IO_CHUNK       (64u * 1024u)
+#define WR_SD_DIR_FS      "/vol/external01/wiiu-recorder"
 
-#define WR_HASH_ROWS 8u
-
-/* v0.0.16: the game renders each screen into one fixed, 2D-tiled R10G10B10A2 color buffer (v0.0.15). Once per
- * WR_META_LOG_INTERVAL TV copies, have the GPU detile it into our own linear surface of the same format, wait
- * for the GPU, and hash a few rows on the CPU. TV only for now, to keep the heap cost to one ~3.7 MB buffer. */
 static uint32_t s_copy_calls[2];
+
+/* GPU copy target (full-size linear R10G10B10A2) */
 static GX2Surface s_linear;
 static bool s_linear_ready  = false;
 static bool s_linear_failed = false;
-static bool s_logged_first_copy = false;
 
-/* v0.0.16 crashed on the first sample, during the loading screen. Start later and log each step once. */
-#define WR_SAMPLE_START_FRAME 1200u
+/* Downscaled output */
+static uint16_t *s_small = NULL;
+
+typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
+static copy_phase_t s_copy_phase = COPY_IDLE;
+static OSTime s_copy_ts          = 0;
+static uint32_t s_copy_wait      = 0;
+
+/* Worker */
+static OSThread *s_worker        = NULL;
+static volatile bool s_job_ready = false; /* game thread raises, worker clears */
+static volatile bool s_stop      = false;
+static uint32_t s_job_index      = 0;    /* 1-based capture index, written before s_job_ready */
+
+/* Stats (game thread writes captured/dropped; worker writes convert timings) */
+static uint32_t s_captured        = 0;
+static uint32_t s_dropped         = 0;
+static volatile uint32_t s_conv_sum_us = 0;
+static volatile uint32_t s_conv_max_us = 0;
+static volatile uint32_t s_conv_count  = 0;
+
+/* FS */
+static FSClient *s_fs_client  = NULL;
+static FSCmdBlock *s_fs_block = NULL;
+static uint8_t *s_fs_header   = NULL;
+
+static void *mem2_alloc(uint32_t size, uint32_t align) {
+    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    void *p            = mem2 ? MEMAllocFromExpHeapEx(mem2, size, (int) align) : NULL;
+    uintptr_t a        = (uintptr_t) p;
+    if (p && (a < 0x10000000u || a + size > 0x50000000u)) {
+        probe_log("mem2_alloc outside MEM2 %p", p); /* never hand a non-MEM2 pointer to the GPU */
+        MEMFreeToExpHeap(mem2, p);
+        return NULL;
+    }
+    return p;
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t) (v >> 24);
+    p[1] = (uint8_t) (v >> 16);
+    p[2] = (uint8_t) (v >> 8);
+    p[3] = (uint8_t) v;
+}
 
 static bool ensure_linear(const GX2Surface *src) {
     if (s_linear_ready) {
@@ -156,181 +223,54 @@ static bool ensure_linear(const GX2Surface *src) {
     s_linear.aa        = GX2_AA_MODE1X;
     s_linear.use       = GX2_SURFACE_USE_TEXTURE;
     s_linear.tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
-    probe_log("step calc w=%u h=%u fmt=0x%X", src->width, src->height, (unsigned) src->format);
     GX2CalcSurfaceSizeAndAlignment(&s_linear);
-    /* v0.0.17 froze in GX2DrawDone: inside a plugin, MEMAllocFromDefaultHeapEx is redirected to Aroma's mapped
-     * memory (0x80xxxxxx), which the GPU cannot write. Allocate from the game's own MEM2 heap instead, and refuse
-     * anything outside the MEM2 range so a bad pointer never reaches the GPU. */
-    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
-    probe_log("step alloc size=%u align=%u mem2=%p", s_linear.imageSize, s_linear.alignment, (void *) mem2);
-    s_linear.image = mem2 ? MEMAllocFromExpHeapEx(mem2, s_linear.imageSize, (int) s_linear.alignment) : NULL;
-    uintptr_t addr = (uintptr_t) s_linear.image;
-    if (s_linear.image && (addr < 0x10000000u || addr + s_linear.imageSize > 0x50000000u)) {
-        probe_log("linear_alloc outside MEM2 image=%p; not using it", s_linear.image);
-        MEMFreeToExpHeap(mem2, s_linear.image);
-        s_linear.image = NULL;
-    }
-    probe_log("linear_alloc image=%p size=%u align=%u pitch=%u", s_linear.image, s_linear.imageSize,
-              s_linear.alignment, s_linear.pitch);
-    if (!s_linear.image) {
+    s_linear.image = mem2_alloc(s_linear.imageSize, s_linear.alignment);
+    s_small        = mem2_alloc(WR_SMALL_W * WR_SMALL_H * 2u, 64);
+    probe_log("buffers linear=%p (%u B, pitch %u) small=%p", s_linear.image, s_linear.imageSize, s_linear.pitch,
+              (void *) s_small);
+    if (!s_linear.image || !s_small || src->format != GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2 ||
+        src->width != WR_SMALL_W * 2u || src->height != WR_SMALL_H * 2u) {
+        probe_log("capture unsupported fmt=0x%X %ux%u", (unsigned) src->format, src->width, src->height);
         s_linear_failed = true;
         return false;
     }
-    memset(s_linear.image, 0, s_linear.imageSize);
-    DCFlushRange(s_linear.image, s_linear.imageSize);
     s_linear_ready = true;
     return true;
 }
 
-/* v0.0.21: the game thread no longer waits for the GPU (v0.0.18-v0.0.20 called GX2DrawDone, a 2-14 ms stall).
- * It only queues the copy. The swap hook records the GPU timestamp of the command buffer that contains it, and
- * a later frame hands the buffer to the worker once GX2GetRetiredTimeStamp() shows the GPU has finished. */
-typedef enum { COPY_IDLE, COPY_QUEUED, COPY_IN_FLIGHT } copy_phase_t;
-
-static volatile copy_phase_t s_copy_phase = COPY_IDLE;
-static OSTime s_copy_ts                   = 0;
-static uint32_t s_copy_n                  = 0;
-static uint32_t s_copy_wait_frames        = 0;
-static bool s_copy_send                   = false;
-#define WR_COPY_TIMEOUT_FRAMES 120u
-
-static bool issue_copy(const GX2ColorBuffer *buffer, uint32_t n, bool send) {
-    const GX2Surface *src = &buffer->surface;
-    if (src->aa != GX2_AA_MODE1X || !ensure_linear(src)) {
-        probe_log("copy skip aa=%d ready=%d", (int) src->aa, s_linear_ready ? 1 : 0);
-        return false;
-    }
-    OSTime t0 = OSGetTime();
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
-    GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
-    OSTime t1 = OSGetTime();
-    if (!s_logged_first_copy) {
-        s_logged_first_copy = true;
-        probe_log("copy first queued src=%p issue_us=%u", src->image, (unsigned) OSTicksToMicroseconds(t1 - t0));
-    }
-    s_copy_n           = n;
-    s_copy_send        = send;
-    s_copy_wait_frames = 0;
-    s_copy_phase       = COPY_QUEUED;
-    return true;
-}
-
-/* Runs on the worker thread after the GPU has retired the copy. */
-static void analyse_linear(uint32_t n, uint32_t wait_frames) {
+/* Worker: point-sample 2x2 -> RGB565 (stored little-endian, like the GPU's own formats). */
+static void downscale(void) {
     OSTime t0 = OSGetTime();
     DCInvalidateRange(s_linear.image, s_linear.imageSize);
-    uint32_t stride = s_linear.pitch * 4u; /* R10G10B10A2 is 32 bits per pixel */
-    uint32_t hash   = 2166136261u;         /* FNV-1a */
-    for (uint32_t i = 0; i < WR_HASH_ROWS; i++) {
-        uint32_t y         = (s_linear.height - 1u) * i / (WR_HASH_ROWS - 1u);
-        const uint8_t *row = (const uint8_t *) s_linear.image + (size_t) y * stride;
-        for (uint32_t x = 0; x < s_linear.width * 4u; x++) {
-            hash = (hash ^ row[x]) * 16777619u;
+    const uint32_t *src = (const uint32_t *) s_linear.image;
+    uint32_t pitch      = s_linear.pitch;
+    uint16_t *dst       = s_small;
+    for (uint32_t y = 0; y < WR_SMALL_H; y++) {
+        const uint32_t *row = src + (size_t) (y * 2u) * pitch;
+        for (uint32_t x = 0; x < WR_SMALL_W; x++) {
+            uint32_t v   = __builtin_bswap32(row[x * 2u]); /* R bits 0-9, G 10-19, B 20-29 */
+            uint32_t r5  = (v & 0x3FFu) >> 5;
+            uint32_t g6  = ((v >> 10) & 0x3FFu) >> 4;
+            uint32_t b5  = ((v >> 20) & 0x3FFu) >> 5;
+            uint16_t px  = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
+            *dst++       = __builtin_bswap16(px);
         }
     }
-    uint32_t px = ((const uint32_t *) ((const uint8_t *) s_linear.image +
-                                       (size_t) (s_linear.height / 2u) * stride))[s_linear.width / 2u];
-    uint32_t le = __builtin_bswap32(px); /* GPU little-endian: R bits 0-9, G 10-19, B 20-29 */
-    probe_log("sample tv n=%u hash=%08X rgb8=%02X%02X%02X wait_frames=%u worker_us=%u", n, hash,
-              (le & 0x3FF) >> 2, ((le >> 10) & 0x3FF) >> 2, ((le >> 20) & 0x3FF) >> 2, wait_frames,
-              (unsigned) OSTicksToMicroseconds(OSGetTime() - t0));
-}
-
-/* v0.0.20: stream a few complete TV frames to a PC for visual verification, from a low-priority worker thread so
- * the game thread never touches the network (v0.0.19 sent on the game thread and stuttered). The game thread only
- * does the GPU copy into the linear buffer and raises a request; the buffer is not refreshed until the worker is
- * done with it. Protocol: "WRF1" + width, height, pitch, format, byte count (big-endian u32 each), then the raw
- * R10G10B10A2 surface. Receiver: tools/wiiu/frame_receiver.py. */
-#define WR_FRAME_HOST     "10.0.0.174"
-#define WR_FRAME_PORT     4406
-#define WR_FRAME_FIRST    1801u /* ~30 s in, past loading */
-#define WR_FRAME_SPACING  600u  /* ~10 s apart */
-#define WR_FRAME_COUNT    0u /* v0.0.25 control run: no frame events at all */
-#define WR_SEND_CHUNK     (64u * 1024u)
-#define WR_THREAD_STACK   (64u * 1024u)
-#define WR_THREAD_PRIO    31 /* lowest application priority */
-
-static OSThread *s_send_thread    = NULL;
-static uint8_t *s_send_stack      = NULL;
-static volatile bool s_send_busy  = false; /* set by game thread, cleared by worker */
-static volatile bool s_send_stop  = false;
-static uint32_t s_frames_requested = 0;
-static uint32_t s_job_n            = 0; /* written by the game thread before s_send_busy is raised */
-static uint32_t s_job_wait         = 0;
-static bool s_job_send             = false;
-
-static void put_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t) (v >> 24);
-    p[1] = (uint8_t) (v >> 16);
-    p[2] = (uint8_t) (v >> 8);
-    p[3] = (uint8_t) v;
-}
-
-static bool send_all(int fd, const uint8_t *p, uint32_t len) {
-    while (len > 0) {
-        int n = send(fd, p, len > WR_SEND_CHUNK ? WR_SEND_CHUNK : len, 0);
-        if (n <= 0) {
-            return false;
-        }
-        p += n;
-        len -= (uint32_t) n;
+    uint32_t us = (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0);
+    s_conv_sum_us += us;
+    s_conv_count++;
+    if (us > s_conv_max_us) {
+        s_conv_max_us = us;
     }
-    return true;
 }
-
-static __attribute__((unused)) void send_one_frame(uint32_t index) {
-    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
-    uint8_t header[24];
-    memcpy(header, "WRF1", 4);
-    put_be32(header + 4, s_linear.width);
-    put_be32(header + 8, s_linear.height);
-    put_be32(header + 12, s_linear.pitch);
-    put_be32(header + 16, (uint32_t) s_linear.format);
-    put_be32(header + 20, payload);
-
-    OSTime t0 = OSGetTime();
-    int fd    = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        probe_log("frame_send frame=%u end=socket errno=%d", index, errno);
-        return;
-    }
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(WR_FRAME_PORT);
-    addr.sin_addr.s_addr = inet_addr(WR_FRAME_HOST);
-    bool ok = connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0;
-    if (!ok) {
-        probe_log("frame_send frame=%u end=connect errno=%d", index, errno);
-    } else {
-        ok = send_all(fd, header, sizeof(header)) && send_all(fd, (const uint8_t *) s_linear.image, payload);
-        probe_log("frame_send frame=%u end=%s bytes=%u ms=%u errno=%d", index, ok ? "ok" : "send_error",
-                  payload + 24u, (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u), ok ? 0 : errno);
-    }
-    close(fd);
-}
-
-/* v0.0.23: v0.0.22 wrote via newlib fopen/fwrite at 1.4-4.2 MB/s and still stuttered. Write with coreinit FS
- * directly (big aligned writes, no newlib layer) and try a different pacing for each of the three frames, so the
- * user's "did frame N stutter?" tells us whether I/O rate is the trigger:
- *   frame 1: 1 MB writes, no pause (max speed)
- *   frame 2: 256 KB writes, 8 ms pause after each (~30 MB/s cap, spread out)
- *   frame 3: 64 KB writes, 8 ms pause after each (~8 MB/s cap)
- * The worker now runs at the lowest priority on core 0 (it was core 2). */
-#define WR_SD_DIR_FS "/vol/external01/wiiu-recorder"
-
-static FSClient *s_fs_client   = NULL;
-static FSCmdBlock *s_fs_block  = NULL;
-static uint8_t *s_fs_header    = NULL; /* 64-byte aligned copy of the 24-byte header */
 
 static bool ensure_fs(void) {
     if (s_fs_client) {
         return true;
     }
-    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
-    FSClient *client   = MEMAllocFromExpHeapEx(mem2, sizeof(FSClient), 64);
-    FSCmdBlock *block  = MEMAllocFromExpHeapEx(mem2, sizeof(FSCmdBlock), 64);
-    uint8_t *hdr       = MEMAllocFromExpHeapEx(mem2, 64, 64);
+    FSClient *client  = mem2_alloc(sizeof(FSClient), 64);
+    FSCmdBlock *block = mem2_alloc(sizeof(FSCmdBlock), 64);
+    uint8_t *hdr      = mem2_alloc(64, 64);
     if (!client || !block || !hdr) {
         probe_log("fs alloc failed");
         return false;
@@ -342,137 +282,93 @@ static bool ensure_fs(void) {
         return false;
     }
     FSInitCmdBlock(block);
-    FSStatus mk = FSMakeDir(client, block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
-    probe_log("fs ready mkdir=%d core=%u", mk, OSGetCoreId());
+    FSMakeDir(client, block, WR_SD_DIR_FS, FS_ERROR_FLAG_ALL);
     s_fs_client = client;
     s_fs_block  = block;
     s_fs_header = hdr;
     return true;
 }
 
-/* v0.0.24: all three v0.0.23 pacing profiles stuttered, so pacing is not the trigger. Isolate the cause, one
- * candidate per frame event (~30 s / ~40 s / ~50 s after the first drawn frame):
- *   1: no I/O at all - read the whole 3.7 MB buffer and copy it into a second MEM2 buffer (memory bandwidth)
- *   2: tiny I/O - open, write 64 KB, close (does any SD access stutter?)
- *   3: full 3.7 MB write in 64 KB pieces with 30 ms pauses (~2 MB/s, spread over ~2 s) */
-static uint8_t *s_scratch = NULL;
-
-static void memory_only_pass(uint32_t index) {
-    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
-    if (!s_scratch) {
-        s_scratch = MEMAllocFromExpHeapEx(MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2), payload, 64);
-    }
-    if (!s_scratch) {
-        probe_log("isolate frame=%u memory scratch alloc failed", index);
-        return;
-    }
-    OSTime t0 = OSGetTime();
-    memcpy(s_scratch, s_linear.image, payload);
-    OSTime t1 = OSGetTime();
-    probe_log("isolate frame=%u mode=memory_only bytes=%u ms=%u", index, payload,
-              (unsigned) (OSTicksToMicroseconds(t1 - t0) / 1000u));
-}
-
-static void write_frame(uint32_t index, uint32_t total, uint32_t chunk, uint32_t pause) {
+static void save_small(uint32_t index) {
     if (!ensure_fs()) {
         return;
     }
-    uint32_t payload = s_linear.pitch * s_linear.height * 4u;
-    if (total > payload) {
-        total = payload;
-    }
+    uint32_t payload = WR_SMALL_W * WR_SMALL_H * 2u;
     memset(s_fs_header, 0, 64);
     memcpy(s_fs_header, "WRF1", 4);
-    put_be32(s_fs_header + 4, s_linear.width);
-    put_be32(s_fs_header + 8, s_linear.height);
-    put_be32(s_fs_header + 12, s_linear.pitch);
-    put_be32(s_fs_header + 16, (uint32_t) s_linear.format);
-    put_be32(s_fs_header + 20, total);
+    put_be32(s_fs_header + 4, WR_SMALL_W);
+    put_be32(s_fs_header + 8, WR_SMALL_H);
+    put_be32(s_fs_header + 12, WR_SMALL_W);
+    put_be32(s_fs_header + 16, WR_FMT_RGB565);
+    put_be32(s_fs_header + 20, payload);
 
     char path[96];
-    snprintf(path, sizeof(path), WR_SD_DIR_FS "/frame-%u.wrf", index);
+    snprintf(path, sizeof(path), WR_SD_DIR_FS "/small-%03u.wrf", index);
     OSTime t0       = OSGetTime();
     FSFileHandle fh = 0;
-    FSStatus st     = FSOpenFile(s_fs_client, s_fs_block, path, "w", &fh, FS_ERROR_FLAG_ALL);
-    if (st != FS_STATUS_OK) {
-        probe_log("isolate frame=%u end=open status=%d", index, st);
+    if (FSOpenFile(s_fs_client, s_fs_block, path, "w", &fh, FS_ERROR_FLAG_ALL) != FS_STATUS_OK) {
+        probe_log("save index=%u open failed", index);
         return;
     }
-    int32_t wrote = FSWriteFile(s_fs_client, s_fs_block, s_fs_header, 1, 24, fh, 0, FS_ERROR_FLAG_ALL);
-    bool ok       = wrote == 24;
-    for (uint32_t off = 0; ok && off < total; off += chunk) {
-        uint32_t len = total - off > chunk ? chunk : total - off;
-        wrote = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) s_linear.image + off, 1, len, fh, 0,
-                            FS_ERROR_FLAG_ALL);
-        ok    = wrote == (int32_t) len;
-        if (pause) {
-            OSSleepTicks(OSMillisecondsToTicks(pause));
-        }
+    bool ok = FSWriteFile(s_fs_client, s_fs_block, s_fs_header, 1, 24, fh, 0, FS_ERROR_FLAG_ALL) == 24;
+    for (uint32_t off = 0; ok && off < payload; off += WR_IO_CHUNK) {
+        uint32_t len = payload - off > WR_IO_CHUNK ? WR_IO_CHUNK : payload - off;
+        ok = FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) s_small + off, 1, len, fh, 0, FS_ERROR_FLAG_ALL) ==
+             (int32_t) len;
     }
-    FSStatus cst = FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
-    probe_log("isolate frame=%u mode=sd bytes=%u chunk=%u pause=%u end=%s close=%d total_ms=%u", index, total,
-              chunk, pause, ok ? "ok" : "error", cst, (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u));
+    FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
+    probe_log("save index=%u %s ms=%u", index, ok ? "ok" : "error",
+              (unsigned) (OSTicksToMicroseconds(OSGetTime() - t0) / 1000u));
 }
 
-static void save_one_frame(uint32_t index) {
-    switch ((index - 1u) % 3u) {
-    case 0: memory_only_pass(index); break;
-    case 1: write_frame(index, 64u * 1024u, 64u * 1024u, 0u); break;
-    default: write_frame(index, 0xFFFFFFFFu, 64u * 1024u, 30u); break;
-    }
-}
-
-static int send_thread_main(int argc, void *argv) {
+static int worker_main(int argc, void *argv) {
     (void) argc;
     (void) argv;
-    uint32_t done = 0;
-    while (!s_send_stop) {
-        if (s_send_busy) {
-            analyse_linear(s_job_n, s_job_wait);
-            if (s_job_send) {
-                save_one_frame(++done);
-            }
-            __atomic_store_n(&s_send_busy, false, __ATOMIC_RELEASE);
-        } else {
-            OSSleepTicks(OSMillisecondsToTicks(10));
+    while (!s_stop) {
+        if (!__atomic_load_n(&s_job_ready, __ATOMIC_ACQUIRE)) {
+            OSSleepTicks(OSMillisecondsToTicks(2));
+            continue;
         }
+        uint32_t index = s_job_index;
+        downscale();
+        if (index == WR_SAVE_AT_0 || index == WR_SAVE_AT_1 || index == WR_SAVE_AT_2) {
+            save_small(index);
+        }
+        __atomic_store_n(&s_job_ready, false, __ATOMIC_RELEASE);
     }
     return 0;
 }
 
-static bool ensure_send_thread(void) {
-    if (s_send_thread) {
+static bool ensure_worker(void) {
+    if (s_worker) {
         return true;
     }
-    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
-    if (!mem2) {
-        return false;
-    }
-    OSThread *thread = MEMAllocFromExpHeapEx(mem2, sizeof(OSThread), 16);
-    uint8_t *stack   = MEMAllocFromExpHeapEx(mem2, WR_THREAD_STACK, 16);
+    OSThread *thread = mem2_alloc(sizeof(OSThread), 16);
+    uint8_t *stack   = mem2_alloc(WR_THREAD_STACK, 16);
     if (!thread || !stack) {
-        probe_log("send_thread alloc failed thread=%p stack=%p", (void *) thread, (void *) stack);
-        if (thread) MEMFreeToExpHeap(mem2, thread);
-        if (stack) MEMFreeToExpHeap(mem2, stack);
+        probe_log("worker alloc failed");
         return false;
     }
     memset(thread, 0, sizeof(OSThread));
-    s_send_stop = false;
-    s_send_busy = false;
-    if (!OSCreateThread(thread, send_thread_main, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK,
-                        WR_THREAD_PRIO, OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
-        probe_log("send_thread create failed");
-        MEMFreeToExpHeap(mem2, thread);
-        MEMFreeToExpHeap(mem2, stack);
+    s_stop      = false;
+    s_job_ready = false;
+    if (!OSCreateThread(thread, worker_main, 0, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO,
+                        OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
+        probe_log("worker create failed");
         return false;
     }
-    OSSetThreadName(thread, "wiiu-recorder send");
+    OSSetThreadName(thread, "wiiu-recorder worker");
     OSDetachThread(thread);
     OSResumeThread(thread);
-    s_send_thread = thread;
-    s_send_stack  = stack;
-    probe_log("send_thread started prio=%d core=0 game_core=%u", WR_THREAD_PRIO, OSGetCoreId());
+    s_worker = thread;
+    probe_log("worker started prio=%d core=0 game_core=%u", WR_THREAD_PRIO, OSGetCoreId());
     return true;
+}
+
+static void log_window_stats(uint32_t n) {
+    uint32_t count = s_conv_count;
+    probe_log("window n=%u captured=%u dropped=%u conv_avg_us=%u conv_max_us=%u", n, s_captured, s_dropped,
+              count ? s_conv_sum_us / count : 0u, s_conv_max_us);
 }
 
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer, GX2ScanTarget target) {
@@ -483,40 +379,47 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
         return;
     }
 
+    /* Hand a finished GPU copy to the worker. */
     if (s_copy_phase == COPY_IN_FLIGHT) {
-        s_copy_wait_frames++;
+        s_copy_wait++;
         if (GX2GetRetiredTimeStamp() >= s_copy_ts) {
-            /* The GPU has finished writing the linear buffer: hand it to the worker. */
-            s_job_n      = s_copy_n;
-            s_job_wait   = s_copy_wait_frames;
-            s_job_send   = s_copy_send;
+            s_job_index  = ++s_captured;
             s_copy_phase = COPY_IDLE;
-            __atomic_store_n(&s_send_busy, true, __ATOMIC_RELEASE);
-        } else if (s_copy_wait_frames > WR_COPY_TIMEOUT_FRAMES) {
-            probe_log("copy timeout n=%u ts=%llu retired=%llu", s_copy_n, (unsigned long long) s_copy_ts,
+            __atomic_store_n(&s_job_ready, true, __ATOMIC_RELEASE);
+        } else if (s_copy_wait > WR_COPY_TIMEOUT_FRAMES) {
+            probe_log("copy timeout ts=%llu retired=%llu", (unsigned long long) s_copy_ts,
                       (unsigned long long) GX2GetRetiredTimeStamp());
             s_copy_phase = COPY_IDLE;
         }
-        return;
-    }
-    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_send_busy, __ATOMIC_ACQUIRE)) {
-        return; /* a copy is queued, or the worker still owns the linear buffer */
     }
 
-    bool want_frame = s_frames_requested < WR_FRAME_COUNT && n >= WR_FRAME_FIRST &&
-                      (n - WR_FRAME_FIRST) % WR_FRAME_SPACING == 0;
-    if (n % 600u == 0) {
-        probe_log("tick n=%u", n); /* ~10 s markers to line the log up with a stopwatch */
-    }
-    if (!want_frame && !(n >= WR_SAMPLE_START_FRAME && n % WR_META_LOG_INTERVAL == 1)) {
+    if (n < WR_WINDOW_FIRST || n >= WR_WINDOW_FIRST + WR_WINDOW_FRAMES) {
+        if (n == WR_WINDOW_FIRST + WR_WINDOW_FRAMES) {
+            log_window_stats(n);
+            probe_log("window done");
+        }
         return;
     }
-    if (!ensure_send_thread()) {
+    if ((n - WR_WINDOW_FIRST) % 60u == 59u) {
+        log_window_stats(n);
+    }
+    if ((n - WR_WINDOW_FIRST) % WR_CAPTURE_EVERY != 0) {
         return;
     }
-    if (issue_copy(buffer, n, want_frame) && want_frame) {
-        s_frames_requested++;
+    /* A capture slot: skip (and count a drop) if the previous frame is still in the GPU or with the worker. */
+    if (s_copy_phase != COPY_IDLE || __atomic_load_n(&s_job_ready, __ATOMIC_ACQUIRE)) {
+        s_dropped++;
+        return;
     }
+    const GX2Surface *src = &buffer->surface;
+    if (src->aa != GX2_AA_MODE1X || !ensure_linear(src) || !ensure_worker()) {
+        s_dropped++;
+        return;
+    }
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU, s_linear.image, s_linear.imageSize);
+    GX2CopySurface(src, buffer->viewMip, buffer->viewFirstSlice, &s_linear, 0, 0);
+    s_copy_wait  = 0;
+    s_copy_phase = COPY_QUEUED;
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
@@ -532,6 +435,36 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
                   (unsigned long long) OSGetTitleID());
     }
     wr_state_on_frame(&s_state, WR_DISPLAY_TV);
+}
+
+/* Everything above lived in the previous process's heap/threads; forget it on a process or title change. */
+static void capture_reset(void) {
+    s_hook_seen     = false;
+    s_copy_calls[0] = 0;
+    s_copy_calls[1] = 0;
+    s_linear_ready  = false;
+    s_linear_failed = false;
+    s_small         = NULL;
+    s_copy_phase    = COPY_IDLE;
+    s_worker        = NULL;
+    s_job_ready     = false;
+    s_stop          = false;
+    s_captured      = 0;
+    s_dropped       = 0;
+    s_conv_sum_us   = 0;
+    s_conv_max_us   = 0;
+    s_conv_count    = 0;
+    s_fs_client     = NULL;
+    s_fs_block      = NULL;
+    s_fs_header     = NULL;
+}
+
+static void capture_on_exit(void) {
+    s_stop = true; /* let the worker leave its loop before the process is torn down */
+    if (s_fs_client && !s_job_ready) {
+        FSDelClient(s_fs_client, FS_ERROR_FLAG_ALL);
+        s_fs_client = NULL;
+    }
 }
 
 /* Both are system-library exports, so use the library-export patch type (executable-by-name fails to resolve).
@@ -555,24 +488,7 @@ static void reset_title_patch(void) {
         }
     }
     s_gx2_patch_added = false;
-    s_hook_seen       = false;
-    s_copy_calls[0]   = 0;
-    s_copy_calls[1]   = 0;
-    /* A heap block from the previous process is not valid here; allocate again on first sample. */
-    s_linear_ready      = false;
-    s_linear_failed     = false;
-    s_logged_first_copy = false;
-    /* The worker thread, its stack and its socket belonged to the previous process. */
-    s_send_thread      = NULL;
-    s_send_stack       = NULL;
-    s_send_busy        = false;
-    s_send_stop        = false;
-    s_frames_requested = 0;
-    s_copy_phase       = COPY_IDLE;
-    s_fs_client        = NULL; /* FS client/cmd block lived in the previous process's heap */
-    s_fs_block         = NULL;
-    s_fs_header        = NULL;
-    s_scratch          = NULL;
+    capture_reset();
 }
 
 static void install_title_patch(void) {
@@ -665,11 +581,7 @@ ON_ACQUIRED_FOREGROUND() {
 
 ON_APPLICATION_REQUESTS_EXIT() {
 #if WIIU_RECORDER_ENABLE_CAPTURE_HOOK
-    s_send_stop = true; /* let the worker leave its loop before the process is torn down */
-    if (s_fs_client && !s_send_busy) {
-        FSDelClient(s_fs_client, FS_ERROR_FLAG_ALL);
-        s_fs_client = NULL;
-    }
+    capture_on_exit();
 #endif
     wr_state_stop(&s_state);
     log_state("app_requests_exit");
