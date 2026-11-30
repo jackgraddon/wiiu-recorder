@@ -345,3 +345,19 @@ Two 20 s windows in one session, 640×360 @ 15 fps target. Both converted cleanl
 - Both windows kept up at 15 fps once warmed up; every drop happened at the start of a window, while the SD writer
   was slow (as low as 0.5 MB/s at first, ~5.2 MB/s later), with the 5-slot ring full.
 - The windows recorded different scenes, so their sizes are not directly comparable (window 1 had more motion).
+
+## v0.0.30: same-frame lossless vs lossy A/B (2026-11-30)
+
+Every captured frame was encoded both ways; only lossless was written. 30 s window, file complete (END! record).
+
+- **Size on identical frames: lossless q565 ~240 KB, lossy q1+q565 ~205 KB** (lossy only ~15% smaller on console,
+  vs ~30% in the offline set).
+- **Time: downscale 19 ms, lossless encode 10 ms, lossy 18 ms** (separate mask pass + encode).
+- SD warm-up wrote 4 MB at only 588 KB/s (7.1 s) — the slow start is real and the warm-up absorbed it. During
+  recording the SD sustained **6.2–6.7 MB/s**, ring peak 2 of 10, `drop_ring=0`.
+- 319 of 450 frames written. All drops were `drop_gpu` (encoder still busy when the next slot came): doing both
+  encodes (~47 ms/frame) plus the single shared copy buffer serialises the pipeline. Not a codec or SD limit.
+- UDP lost the end-of-recording log lines; the file itself was fine.
+
+Decision: **lossless q565 is the default** (better quality, only ~15% bigger, faster to encode, and 15 fps lossless
+≈ 3.6 MB/s is well within the SD's ~6.5 MB/s). Lossy stays a later option for higher frame rates/resolutions.
