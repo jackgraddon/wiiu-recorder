@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.4"
+#define WR_VERSION "v0.6.5"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1560,9 +1560,47 @@ static bool s_manual_pending = false;  /* record pressed while the session was s
 static OSTime s_last_save_press = 0;
 #define WR_CLIP_DEBOUNCE_MS 1500u
 
+/* Memory guard (v0.6.5). Everything comes from the game's own MEM2 heap. Mario Kart 8 froze the console the moment
+ * Replay started, right after the recorder took ~18 MB (TV + GamePad + shared buffers) - most likely the game then
+ * failed an allocation of its own. Before the first allocation, check what the game has free and keep a margin for
+ * it; if the full set doesn't fit, record the TV only; if that doesn't fit either, don't record. */
+#define WR_MEM_MARGIN (16u * 1024u * 1024u)
+
+static uint32_t shared_bytes(void) {
+    return WR_MAX_PIXELS * 4u + WR_STAGE_CAP + WR_AUD_FRAMES * 4u + WR_AUD_BLOCKS * 8u + WR_AUD_BLOCK * 1000u * 4u +
+           8000u + WR_RING_SLOTS * (32u + WR_RING_CAP) + 4u * WR_THREAD_STACK + WR_IO_CHUNK + 64u * 1024u;
+}
+
+static uint32_t stream_bytes(uint32_t i) {
+    return s_seen_src[i] ? 2u * s_last_src[i].width * s_last_src[i].height * 4u + 64u * 1024u : 0u;
+}
+
+/* Decides which screens fit; returns false if not even one does. */
+static bool memory_check(bool want[2]) {
+    if (s_shared_ready && (s_streams[0].ready || !want[0]) && (s_streams[1].ready || !want[1])) return true;
+    MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
+    uint32_t free      = mem2 ? MEMGetAllocatableSizeForExpHeapEx(mem2, 64) : 0u;
+    uint32_t need      = (s_shared_ready ? 0u : shared_bytes()) + (want[0] && !s_streams[0].ready ? stream_bytes(0) : 0u) +
+                    (want[1] && !s_streams[1].ready ? stream_bytes(1) : 0u);
+    wr_log("memory: game heap largest free block %u KB, recorder needs %u KB (+%u KB margin)", free >> 10, need >> 10,
+           WR_MEM_MARGIN >> 10);
+    if (free >= need + WR_MEM_MARGIN) return true;
+    if (want[0] && want[1] && !s_streams[1].ready && free >= need - stream_bytes(1) + WR_MEM_MARGIN) {
+        want[1] = false;
+        notify("wiiu-recorder: low memory in this game - recording the TV only");
+        return true;
+    }
+    notify("wiiu-recorder: this game doesn't have enough free memory to record");
+    return false;
+}
+
 static bool start_session(bool manual) {
     bool want[2] = {s_cfg_screens != 1u, s_cfg_screens != 0u};
     bool any     = false;
+    if (!memory_check(want)) {
+        rumble(1, true);
+        return false;
+    }
     if (!ensure_shared()) {
         notify("wiiu-recorder: couldn't start (not enough memory)");
         rumble(1, true);
@@ -2075,7 +2113,7 @@ static int16_t *s_aud_ring = NULL;                  /* allocated with the record
 static OSTime *s_aud_time = NULL;                    /* capture time of each 144-frame block */
 static volatile uint32_t s_aud_w = 0, s_aud_r = 0;   /* frames written by the callback / read by the writer */
 static volatile bool s_aud_on = false;
-static volatile uint32_t s_aud_dropped = 0, s_aud_bad = 0;
+static volatile uint32_t s_aud_dropped = 0, s_aud_bad = 0, s_aud_bad_layout = 0;
 static volatile int32_t s_aud_peak[6];
 
 static bool plausible_ptr(uint32_t a) {
@@ -2163,6 +2201,7 @@ static void ax_tv_cb(void *arg) {
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
     if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
         s_aud_bad++;
+        s_aud_bad_layout = w[1]; /* Mario Kart 8 rejected every block in v0.6.4: find out why */
         return;
     }
     for (uint32_t c = 0; c < nch && c < 6; c++) { /* diagnostics: per-channel peaks, every 8th sample */
@@ -2458,8 +2497,8 @@ static void audio_probe_tick(OSTime now) {
         s_axd_prev = cur;
         s_ax_regcb(AX_DEVICE_TYPE_DRC, ax_drc_cb);
     }
-    wr_log("audio: calls/s=%u bad=%u captured=%u dropped=%u peaks=%d %d %d %d %d %d", s_ax_calls / (secs ? secs : 1),
-           s_aud_bad, s_aud_w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
+    wr_log("audio: calls/s=%u bad=%u (layout %08X) captured=%u dropped=%u peaks=%d %d %d %d %d %d",
+           s_ax_calls / (secs ? secs : 1), s_aud_bad, s_aud_bad_layout, s_aud_w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
            s_aud_peak[4], s_aud_peak[5]);
     for (int c = 0; c < 6; c++) s_aud_peak[c] = 0;
     s_ax_calls = 0;

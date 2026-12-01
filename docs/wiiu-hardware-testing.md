@@ -609,3 +609,13 @@ Save combo pressed inside HOME 4.5 s into the session → "marker added in HOME 
 moved, 1 copied). The clip was short only because Replay had just started, but the notification said "last 0:02"
 (part-boundary arithmetic). v0.6.4 reports press time minus the clip's first frame, and says "(all recorded so far)"
 when Replay had less history than its full length.
+
+## v0.6.4: Mario Kart 8 froze the console when Replay started (2026-11-30)
+
+Launched from the GamePad quick-start menu. Log: audio tap installed but **every** MK8 audio block was rejected
+(`bad` ≈ 333/s: a different final-mix layout), then TV + GamePad buffers were allocated, "Replay on" was shown and
+the console froze within a second. `.work/seg-000001.rwu` was created but 0 bytes; the SD log had nothing from the
+session (crashed before the 5 s flush). The ~15 s SD warm-up did not happen (its 512 KB buffer is allocated after
+the ~18 MB of recording buffers), which points at the game heap running out: the recorder took ~18 MB and MK8 then
+failed an allocation of its own. v0.6.5 checks the game's free heap before allocating (16 MB margin), falls back
+to TV-only, or refuses with a notification, and logs the rejected audio layout.
