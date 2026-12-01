@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.2"
+#define WR_VERSION "v0.7.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -169,7 +169,8 @@ static volatile int s_fb_wpad = -1; /* Wii Remote channel that pressed the last 
 static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
-static ConfigItemMultipleValuesPair s_quality_values[] = {{0, "Lossless"}, {1, "Smaller (slightly lossy)"}};
+static ConfigItemMultipleValuesPair s_quality_values[] = {
+    {0, "Lossless"}, {1, "Smaller (slightly lossy)"}, {2, "Fast (lossy, for busy games)"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
 static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (saves SD bandwidth)"}};
 static ConfigItemMultipleValuesPair s_replay_values[] = {{0, "Off"}, {15, "15 s"}, {30, "30 s"}, {60, "1 min"}, {120, "2 min"}};
@@ -275,7 +276,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 0,
-                                                   index_of(s_quality_values, 2, s_cfg_quality), s_quality_values, 2,
+                                                   index_of(s_quality_values, 3, s_cfg_quality), s_quality_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
@@ -1057,14 +1058,31 @@ static int encoder_main(int argc, void *argv) {
             OSTime t0          = OSGetTime();
             uint32_t codec     = s_enc_codec[idx];
             const stream_t *st = &s_streams[idx];
-            uint32_t stage = s_dbg_stage;
+            uint32_t stage = s_dbg_stage == 1u || s_dbg_stage == 2u ? s_dbg_stage : 0u; /* speed tests only */
             if (stage != 1u) {
                 downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
                           codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
             }
-            size_t n = stage ? 0u
-                             : codec_q565_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
-                                                 slot->data + 32, WR_RING_CAP);
+            size_t n = 0;
+            if (stage) {
+            } else if (codec == 3u) {
+                /* v0.7.3 "Fast": c420 (the 3DS project's 4:2:0 codec, ~8x faster than q565, 1 byte/pixel, ~30 dB).
+                 * It reads pixel pairs as little-endian 32-bit words and writes little-endian words: swap each
+                 * pair's halves going in (big-endian CPU) and byte-swap the words coming out. Image rows play the
+                 * role of the 3DS's columns. */
+                uint32_t *w32 = (uint32_t *) s_frame[idx];
+                uint32_t pairs = st->out_w * st->out_h / 2u;
+                for (uint32_t i = 0; i < pairs; i++) w32[i] = (w32[i] << 16) | (w32[i] >> 16);
+                if (st->out_w * st->out_h <= WR_RING_CAP) {
+                    n = codec_c420_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
+                                          slot->data + 32);
+                    uint32_t *o = (uint32_t *) (slot->data + 32);
+                    for (uint32_t i = 0; i < n / 4u; i++) o[i] = __builtin_bswap32(o[i]);
+                }
+            } else {
+                n = codec_q565_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
+                                      slot->data + 32, WR_RING_CAP);
+            }
             /* A too-big frame still occupies its slot (size 0) so the writer's order stays intact; it is skipped. */
             if (n == 0 && !stage) __atomic_add_fetch(&s_too_big, 1u, __ATOMIC_RELAXED);
             slot->seq     = __atomic_add_fetch(&s_encoded, 1u, __ATOMIC_RELAXED);
@@ -1941,7 +1959,7 @@ static bool start_session(bool manual) {
     }
     for (uint32_t i = 0; i < 2; i++) s_streams[i].slots = s_streams[i].drop_busy = 0;
     s_drop_ring = s_too_big = s_encoded = s_enc_us_sum = s_written = 0;
-    s_rec_codec        = s_cfg_quality ? 2u : 1u;
+    s_rec_codec        = s_cfg_quality == 2u ? 3u : s_cfg_quality ? 2u : 1u;
     s_interval_us      = 1000000u / (s_cfg_fps ? s_cfg_fps : 15u);
     s_replay_window_us = s_cfg_replay_s * 1000000u;
     s_keep_at_open     = manual;

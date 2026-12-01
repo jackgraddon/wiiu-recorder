@@ -115,12 +115,13 @@ static int scan_part(const char *path, int want_thumb, uint16_t *thumb, uint32_t
             *t_last = t;
             any     = 1;
             uint32_t codec = (flags >> 8) & 0xFF, stream = (flags >> 16) & 0xFF;
-            if (want_thumb && !got_thumb && stream == 0 && (codec == 1 || codec == 2) && tv_w && tv_h &&
+            if (want_thumb && !got_thumb && stream == 0 && (codec >= 1 && codec <= 3) && tv_w && tv_h &&
                 tv_w * tv_h <= 1280u * 720u) {
                 uint8_t *payload = malloc(size);
                 uint16_t *frame  = malloc(tv_w * tv_h * 2u);
                 if (payload && frame && fread(payload, 1, size, f) == size &&
-                    codec_q565_decode(payload, size, frame, tv_w * tv_h) == 0) {
+                    (codec == 3 ? codec_c420_decode(payload, size, frame, tv_h, tv_w)
+                                : codec_q565_decode(payload, size, frame, tv_w * tv_h)) == 0) {
                     uint32_t lum = 0;
                     for (int y = 0; y < THUMB_H; y++)
                         for (int x = 0; x < THUMB_W; x++) {
@@ -470,8 +471,9 @@ static void player_decode_pending(player_t *p) {
     uint32_t codec = (p->pend_flags >> 8) & 0xFF, key = p->pend_flags & 1u, n = p->tv_w * p->tv_h;
     p->have_pending = 0;
     if (!ensure_buf(p, p->pend_size) || fread(p->buf, 1, p->pend_size, p->f) != p->pend_size) return;
-    int rc = codec == 0 ? codec_xrle_decode(p->buf, p->pend_size, p->frame, n, (int) key)
-                        : codec_q565_decode(p->buf, p->pend_size, p->frame, n);
+    int rc = codec == 0   ? codec_xrle_decode(p->buf, p->pend_size, p->frame, n, (int) key)
+             : codec == 3 ? codec_c420_decode(p->buf, p->pend_size, p->frame, p->tv_h, p->tv_w)
+                          : codec_q565_decode(p->buf, p->pend_size, p->frame, n);
     if (rc == 0) SDL_UpdateTexture(p->tex, NULL, p->frame, p->tv_w * 2);
     p->shown_time = p->pend_time;
 }

@@ -5,7 +5,7 @@
  *   dist/rwu2raw rec.rwu | ffmpeg -f rawvideo -pix_fmt rgb565le -s 640x360 -r 15 -i - out.mp4
  *
  * Frame flags: bit 0 keyframe, bits 8-15 codec (0 XOR-RLE vs previous frame, 1 q565, 2 q565 of a frame with
- * 1 low bit dropped per channel; 1 and 2 decode the same way). Prints "W H FPS" and a summary to stderr.
+ * 1 low bit dropped per channel; 1 and 2 decode the same way; 3 c420 4:2:0, 1 byte/pixel, v0.7.3 "Fast"). Prints "W H FPS" and a summary to stderr.
  *
  * Header v1 (probe builds): fps x1000 at +20, capture interval in source frames at +24; frame field +8 is the
  * source frame number. Header v2 (v0.1.0+): target fps at +20, source size at +24/+28; frame field +8 is the
@@ -271,6 +271,8 @@ int main(int argc, char **argv) {
                 rc = codec_xrle_decode(payload, size, frame, n, key);
             } else if (codec <= 2) {
                 rc = codec_q565_decode(payload, size, frame, n);
+            } else if (codec == 3) { /* c420 (v0.7.3 "Fast"): image rows are the codec's columns */
+                rc = codec_c420_decode(payload, size, frame, h, w);
             } else {
                 fprintf(stderr, "unknown codec %u\n", codec);
                 break;
