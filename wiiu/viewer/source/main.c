@@ -1,4 +1,4 @@
-/* wiiu-recorder Viewer v0.1: library screen.
+/* wiiu-recorder Viewer v0.2: library screen and player.
  *
  * Lists the recordings the plugin wrote to sd:/wiiu-recorder/ (newest first) with a thumbnail, the game's name,
  * date, length and a "clip" badge for Replay clips. Thumbnails and lengths are made here, not by the plugin: on
@@ -337,8 +337,207 @@ static void draw_library(int sel, int top_row) {
         strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
         text(s_small, date, x, y + 198, GREY, TILE_W);
     }
-    text(s_small, "+ Rescan   HOME Exit", GRID_X, SCREEN_H - 34, GREY, SCREEN_W);
+    text(s_small, "A Play   + Rescan   HOME Exit", GRID_X, SCREEN_H - 34, GREY, SCREEN_W);
     SDL_RenderPresent(s_ren);
+}
+
+/* ---- player (v0.2) -------------------------------------------------------------------------------------------
+ * Plays the TV stream of a recording with its TV audio, reading the parts in order straight from the SD card.
+ * A pause/play, L/R back/forward one part (5 s), B back to the library. Frames are shown when their capture
+ * time comes up on the playback clock; audio is queued to SDL as its records are read. */
+typedef struct {
+    char dir[160];
+    char (*parts)[32];
+    int nparts, part;
+    FILE *f;
+    uint32_t tv_w, tv_h, codec_ok;
+    uint16_t *frame;
+    uint8_t *buf;
+    uint32_t buf_cap;
+    SDL_Texture *tex;
+    SDL_AudioDeviceID audio;
+    uint32_t audio_rate;
+    int have_pending;           /* a FRAM header read but not yet due */
+    uint32_t pend_time, pend_flags, pend_size;
+    int64_t clock_base_rec;     /* recording time (us) at clock_base_wall; -1 = set on the next frame */
+    uint64_t clock_base_wall;   /* SDL_GetTicks64 ms */
+    uint32_t first_time, shown_time;
+    int paused, ended;
+} player_t;
+
+static int player_open_part(player_t *p, int k) {
+    if (p->f) fclose(p->f);
+    p->f = NULL;
+    if (k < 0 || k >= p->nparts) return 0;
+    char path[200];
+    snprintf(path, sizeof path, "%s/%s", p->dir, p->parts[k]);
+    p->f = fopen(path, "rb");
+    if (!p->f) return 0;
+    setvbuf(p->f, NULL, _IOFBF, 256 * 1024);
+    uint8_t h[32];
+    if (fread(h, 1, 32, p->f) != 32 || memcmp(h, "RWU1", 4) != 0) return 0;
+    uint32_t w = be32(h + 8), hh = be32(h + 12);
+    if (!p->frame || w != p->tv_w || hh != p->tv_h) {
+        if (w * hh == 0 || w * hh > 1280u * 720u) return 0;
+        free(p->frame);
+        if (p->tex) SDL_DestroyTexture(p->tex);
+        p->tv_w  = w;
+        p->tv_h  = hh;
+        p->frame = calloc(w * hh, 2);
+        p->tex   = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, w, hh);
+    }
+    p->part         = k;
+    p->have_pending = 0;
+    return 1;
+}
+
+static int ensure_buf(player_t *p, uint32_t n) {
+    if (n <= p->buf_cap) return 1;
+    uint8_t *b = realloc(p->buf, n);
+    if (!b) return 0;
+    p->buf     = b;
+    p->buf_cap = n;
+    return 1;
+}
+
+/* Reads records until a TV frame header is pending; queues audio and skips other records on the way. 0 = end. */
+static int player_next_frame(player_t *p) {
+    while (!p->have_pending) {
+        uint8_t h[16];
+        if (!p->f || fread(h, 1, 16, p->f) != 16 || memcmp(h, "END!", 4) == 0) {
+            if (!player_open_part(p, p->part + 1)) return 0;
+            continue;
+        }
+        if (memcmp(h, "FRAM", 4) == 0) {
+            uint8_t r[16];
+            if (fread(r, 1, 16, p->f) != 16) return 0;
+            uint32_t flags = be32(h + 12), size = be32(r);
+            if (((flags >> 16) & 0xFF) != 0) {
+                fseek(p->f, size, SEEK_CUR);
+                continue;
+            }
+            p->pend_time    = be32(h + 8);
+            p->pend_flags   = flags;
+            p->pend_size    = size;
+            p->have_pending = 1;
+        } else if (memcmp(h, "AUDI", 4) == 0) {
+            uint32_t frames = be32(h + 8), chw = be32(h + 12);
+            uint32_t bytes  = frames * (chw & 0xFFFF) * 2u;
+            uint32_t stream = (chw >> 16) & 0xFF, rate = (chw >> 24) * 1000u;
+            if (!rate) rate = 48000u;
+            if (stream != 0 || (chw & 0xFFFF) != 2 || !ensure_buf(p, bytes) || fread(p->buf, 1, bytes, p->f) != bytes) {
+                fseek(p->f, bytes, SEEK_CUR);
+                continue;
+            }
+            if (!p->audio || rate != p->audio_rate) {
+                if (p->audio) SDL_CloseAudioDevice(p->audio);
+                SDL_AudioSpec want = {0};
+                want.freq          = (int) rate;
+                want.format        = AUDIO_S16MSB; /* the records are big-endian, like the Wii U */
+                want.channels      = 2;
+                want.samples       = 1024;
+                p->audio           = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+                p->audio_rate      = rate;
+                if (p->audio) SDL_PauseAudioDevice(p->audio, p->paused);
+            }
+            if (p->audio) SDL_QueueAudio(p->audio, p->buf, bytes);
+        } else if (memcmp(h, "MARK", 4) == 0) {
+            continue;
+        } else {
+            if (!player_open_part(p, p->part + 1)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void player_decode_pending(player_t *p) {
+    uint32_t codec = (p->pend_flags >> 8) & 0xFF, key = p->pend_flags & 1u, n = p->tv_w * p->tv_h;
+    p->have_pending = 0;
+    if (!ensure_buf(p, p->pend_size) || fread(p->buf, 1, p->pend_size, p->f) != p->pend_size) return;
+    int rc = codec == 0 ? codec_xrle_decode(p->buf, p->pend_size, p->frame, n, (int) key)
+                        : codec_q565_decode(p->buf, p->pend_size, p->frame, n);
+    if (rc == 0) SDL_UpdateTexture(p->tex, NULL, p->frame, p->tv_w * 2);
+    p->shown_time = p->pend_time;
+}
+
+static void player_seek_part(player_t *p, int k) {
+    if (k < 0) k = 0;
+    if (k >= p->nparts) k = p->nparts - 1;
+    if (p->audio) SDL_ClearQueuedAudio(p->audio);
+    player_open_part(p, k);
+    p->clock_base_rec = -1;
+    p->ended          = 0;
+}
+
+static void play_recording(const rec_t *r) {
+    static char parts[256][32];
+    player_t p;
+    memset(&p, 0, sizeof p);
+    p.parts = parts;
+    snprintf(p.dir, sizeof p.dir, "%s/%s", ROOT, r->name);
+    p.nparts         = list_parts(p.dir, parts, 256);
+    p.clock_base_rec = -1;
+    if (p.nparts == 0 || !player_open_part(&p, 0)) return;
+    int first = 1;
+    for (;;) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev))
+            if (ev.type == SDL_QUIT) goto out;
+        VPADStatus vs;
+        VPADReadError err;
+        if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) == 1 && err == VPAD_READ_SUCCESS) {
+            uint32_t t = vs.trigger;
+            if (t & VPAD_BUTTON_B) break;
+            if (t & VPAD_BUTTON_A) {
+                p.paused = !p.paused;
+                if (p.audio) SDL_PauseAudioDevice(p.audio, p.paused);
+                p.clock_base_rec = -1; /* resume from the frame on screen */
+                if (p.ended) {
+                    player_seek_part(&p, 0);
+                    p.paused = 0;
+                }
+            }
+            if (t & (VPAD_BUTTON_R | VPAD_BUTTON_RIGHT)) player_seek_part(&p, p.part + 1);
+            if (t & (VPAD_BUTTON_L | VPAD_BUTTON_LEFT)) player_seek_part(&p, p.part - (p.shown_time > 0 ? 1 : 0));
+        }
+        uint64_t now = SDL_GetTicks64();
+        while (!p.paused && !p.ended) {
+            if (!player_next_frame(&p)) {
+                p.ended = 1;
+                break;
+            }
+            if (first) {
+                p.first_time = p.pend_time;
+                first        = 0;
+            }
+            if (p.clock_base_rec < 0) {
+                p.clock_base_rec  = p.pend_time;
+                p.clock_base_wall = now;
+            }
+            int64_t rec_now = p.clock_base_rec + (int64_t) (now - p.clock_base_wall) * 1000;
+            if ((int64_t) p.pend_time > rec_now) break;
+            player_decode_pending(&p);
+        }
+        SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+        SDL_RenderClear(s_ren);
+        if (p.tex) SDL_RenderCopy(s_ren, p.tex, NULL, NULL);
+        if (p.paused || p.ended) {
+            uint32_t el = (p.shown_time - p.first_time) / 1000u;
+            char bar[96];
+            snprintf(bar, sizeof bar, "%s  %u:%02u / %u:%02u    A %s   L/R -/+5 s   B Back",
+                     p.ended ? "Ended" : "Paused", el / 60000, el / 1000 % 60, r->duration_ms / 60000,
+                     r->duration_ms / 1000 % 60, p.ended ? "Replay" : "Play");
+            fill(0, SCREEN_H - 56, SCREEN_W, 56, 0, 0, 0);
+            text(s_small, bar, GRID_X, SCREEN_H - 44, WHITE, SCREEN_W);
+        }
+        SDL_RenderPresent(s_ren);
+    }
+out:
+    if (p.audio) SDL_CloseAudioDevice(p.audio);
+    if (p.f) fclose(p.f);
+    if (p.tex) SDL_DestroyTexture(p.tex);
+    free(p.frame);
+    free(p.buf);
 }
 
 int main(int argc, char **argv) {
@@ -370,6 +569,7 @@ int main(int argc, char **argv) {
             if (t & (VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT)) sel--;
             if (t & (VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN)) sel += COLS;
             if (t & (VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP)) sel -= COLS;
+            if ((t & VPAD_BUTTON_A) && sel < s_nrecs) play_recording(&s_recs[sel]);
             if (t & VPAD_BUTTON_PLUS) {
                 for (int i = 0; i < s_nrecs; i++)
                     if (s_recs[i].tex) SDL_DestroyTexture(s_recs[i].tex);
