@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.1"
+#define WR_VERSION "v0.7.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -702,6 +702,11 @@ static struct {
     uint32_t draws;
 } s_gs;
 
+static void swap_words(void *dst, const uint32_t *src, uint32_t bytes) {
+    uint32_t *d = dst;
+    for (uint32_t i = 0; i < bytes / 4u; i++) d[i] = __builtin_bswap32(src[i]);
+}
+
 static bool gs_init(void) {
     if (s_gs.ready) return true;
     if (s_gs.failed) return false;
@@ -717,11 +722,14 @@ static bool gs_init(void) {
         wr_log("gpu downscale: alloc failed");
         return false;
     }
-    memcpy(vsp, s_gs_vs_code, sizeof(s_gs_vs_code));
-    memcpy(psp, s_gs_ps_code, sizeof(s_gs_ps_code));
+    /* Shader programs are stored little-endian (each 32-bit word byte-swapped), like compiled .gsh programs:
+     * libgui's Texture2DShader starts with 0x00008009, our CALL_FS 0x09800000 swapped. v0.7.0 stored them
+     * as-is, so the GPU ran garbage and hung for ~2 s per draw. */
+    swap_words(vsp, s_gs_vs_code, sizeof(s_gs_vs_code));
+    swap_words(psp, s_gs_ps_code, sizeof(s_gs_ps_code));
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, vsp, sizeof(s_gs_vs_code));
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, psp, sizeof(s_gs_ps_code));
-    memcpy(psn, s_gs_ps_notex_code, sizeof(s_gs_ps_notex_code));
+    swap_words(psn, s_gs_ps_notex_code, sizeof(s_gs_ps_notex_code));
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, psn, sizeof(s_gs_ps_notex_code));
 
     memset(&s_gs.vs, 0, sizeof(s_gs.vs));
