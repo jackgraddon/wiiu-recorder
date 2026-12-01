@@ -1,5 +1,6 @@
 /* Mac preview stand-ins for the Wii U-only calls the viewer makes.
- * Keys: arrows = D-pad, Return = A, Escape/Backspace = B, Q/E = L/R, P = +. */
+ * Keys: arrows = D-pad, Return = A, Escape/Backspace = B, X / Y, Q/E = L/R, Z/C = ZL/ZR, P = +, M = -.
+ * Clicking in the GamePad window is a touch. */
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,11 +50,31 @@ int VPADRead(VPADChan chan, VPADStatus *s, uint32_t count, VPADReadError *error)
     if (k[SDL_SCANCODE_Q]) hold |= VPAD_BUTTON_L;
     if (k[SDL_SCANCODE_E]) hold |= VPAD_BUTTON_R;
     if (k[SDL_SCANCODE_P]) hold |= VPAD_BUTTON_PLUS;
+    if (k[SDL_SCANCODE_M]) hold |= VPAD_BUTTON_MINUS;
+    if (k[SDL_SCANCODE_X]) hold |= VPAD_BUTTON_X;
+    if (k[SDL_SCANCODE_Y]) hold |= VPAD_BUTTON_Y;
+    if (k[SDL_SCANCODE_Z]) hold |= VPAD_BUTTON_ZL;
+    if (k[SDL_SCANCODE_C]) hold |= VPAD_BUTTON_ZR;
     memset(s, 0, sizeof *s);
     s->hold    = hold;
     s->trigger = hold & ~prev;
     s->release = prev & ~hold;
     prev       = hold;
+    int mx, my;
+    SDL_Window *w = SDL_GetMouseFocus();
+    if (w && (SDL_GetMouseState(&mx, &my) & SDL_BUTTON_LMASK) && SDL_GetWindowTitle(w) &&
+        strstr(SDL_GetWindowTitle(w), "GamePad")) {
+        int ww, wh;
+        SDL_GetWindowSize(w, &ww, &wh);
+        s->tpNormal.touched = 1;
+        s->tpNormal.x       = (uint16_t) (mx * 1280 / ww);
+        s->tpNormal.y       = (uint16_t) (my * 720 / wh);
+    }
     *error     = VPAD_READ_SUCCESS;
     return 1;
+}
+
+void VPADGetTPCalibratedPoint(VPADChan chan, VPADTouchData *out, const VPADTouchData *in) {
+    (void) chan;
+    *out = *in; /* the stub already reports 1280x720 coordinates */
 }

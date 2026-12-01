@@ -92,3 +92,16 @@ Menu names are kept short (v0.8.1); this table says what each one does.
 - Needs game memory for the first recording in a session: ~11 MB for the TV, ~3.3 MB more for the GamePad. If a
   screen can't be set up, a notification says so and the other screen is still recorded.
 - Source formats supported: R10G10B10A2, RGBA8 and sRGB RGBA8 TV buffers without MSAA.
+
+## Viewer app (optional)
+
+`wiiu-recorder-viewer.wuhb` in `sd:/wiiu/apps/` shows up on the Wii U Menu as **Recorder Viewer**.
+
+- Library: A play, X details, Y favorite, + sort & filter, - select (then A to select, X for actions on the
+  selection: tag, favorite, delete). The header shows the sort/filter and free SD space.
+- Details (X): play, edit title, edit tags, favorite, delete (with confirmation; frees the space at once).
+- Player: A pause, L/R 5 s, ZL/ZR 30 s, X jump to a marker (10 s before it), Y switch TV/GamePad audio, B back. The
+  TV shows the TV video and the GamePad its own video.
+- Keyboard: D-pad + A or touch; B delete, X shift, Y space, + done, - cancel.
+- Each recording folder gets an `info.txt` (title, tags, favorite, game, length, size, resolution, codec, markers).
+  `tools/wiiu/rwu2mp4.py` copies the title, game and tags into the MP4's metadata.

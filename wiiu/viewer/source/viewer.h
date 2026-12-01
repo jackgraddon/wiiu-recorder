@@ -1,0 +1,116 @@
+/* wiiu-recorder Viewer: shared declarations (v0.4).
+ *
+ * library.c  recordings on the SD card, their info files, sorting/filtering, delete
+ * ui.c       drawing on both screens, input, menus, dialogs, on-screen keyboard
+ * player.c   playback (TV and GamePad videos, audio, markers, seeking)
+ * main.c     the library screen
+ */
+#pragma once
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include <stdint.h>
+#include <time.h>
+
+#ifndef ROOT /* the Mac preview (desktop/) points this at a local folder */
+#define ROOT "fs:/vol/external01/wiiu-recorder"
+#endif
+#define THUMBDIR   ROOT "/.viewer/thumbs"
+#define THUMB_W    320
+#define THUMB_H    180
+#define MAX_RECS   512
+#define MAX_MARKS  32
+#define SCREEN_W   1280
+#define SCREEN_H   720
+
+/* ---- library.c -------------------------------------------------------------------------------------------------
+ * Each recording folder gets an info file, `info.txt` (key=value lines, UTF-8), owned by this app and read by
+ * tools/wiiu/rwu2mp4.py. User fields: title, tags (comma-separated), favorite. Derived fields (recomputed when the
+ * folder's part count changes): game, title_id, kind, length_ms, parts, bytes, tv, gamepad, codec, markers (ms from
+ * the first frame, comma-separated). */
+typedef struct {
+    char name[96];      /* folder name: <title id>-<id>[-replayN] */
+    char game[64];      /* game name, or the title ID */
+    char title[64];     /* user title ("" = none) */
+    char tags[128];     /* user tags, comma-separated */
+    int favorite;
+    int clip;
+    time_t mtime;
+    uint32_t duration_ms;
+    uint32_t nparts;
+    uint64_t bytes;
+    uint32_t tv_w, tv_h, gp_w, gp_h;
+    uint32_t codec;     /* of the first TV frame: 0 xrle, 1 q565, 2 q565 smaller, 3 c420 */
+    uint32_t marks[MAX_MARKS], nmarks;
+    int has_thumb;
+    int selected;       /* select mode */
+    uint16_t thumb[THUMB_W * THUMB_H];
+    SDL_Texture *tex[2]; /* per screen: each renderer has its own textures */
+} rec_t;
+
+extern rec_t *g_recs;
+extern int g_nrecs;
+
+void library_scan(void (*progress)(int done, int total));
+int library_save_info(rec_t *r);                /* writes info.txt; 0 on failure */
+int library_delete(rec_t *r);                   /* removes the folder and its thumbnail; 0 on failure */
+int list_parts(const char *dir, char (*parts)[32], int max);
+const char *codec_name(uint32_t codec);
+const char *rec_label(const rec_t *r);          /* title if set, else the game */
+int tags_has(const char *tags, const char *tag);
+void tags_add(char *tags, size_t cap, const char *tag);
+void tags_remove(char *tags, const char *tag);
+int sd_space(uint64_t *free_b, uint64_t *total_b);
+uint32_t be32(const uint8_t *p);
+
+/* Views: indices into g_recs after sorting and filtering. */
+enum { SORT_NEWEST, SORT_OLDEST, SORT_LONGEST, SORT_SHORTEST, SORT_GAME, SORT_TITLE, SORT_COUNT };
+enum { KIND_ALL, KIND_CLIPS, KIND_RECORDINGS, KIND_COUNT };
+typedef struct {
+    int sort, kind, favorites;
+    char game[64], tag[48]; /* "" = any */
+} view_opts_t;
+extern view_opts_t g_view_opts;
+extern int g_view[MAX_RECS], g_nview;
+void view_rebuild(void);
+const char *sort_name(int s);
+const char *kind_name(int k);
+int distinct_games(const char **out, int max);
+int distinct_tags(char (*out)[48], int max);
+
+/* ---- ui.c ------------------------------------------------------------------------------------------------------ */
+extern SDL_Renderer *g_rens[2], *g_ren;
+extern int g_scr;
+extern TTF_Font *g_font, *g_small, *g_tiny;
+extern volatile int g_quit;
+extern const SDL_Color WHITE, GREY, DARK, ACCENT, GOLD, RED;
+
+void use_screen(int i);
+void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w);
+int text_w(TTF_Font *font, const char *str);
+void fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b);
+void fill_a(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void star(int cx, int cy, int r, SDL_Color c);
+void fmt_time(uint32_t ms, char *out, size_t cap);
+void fmt_bytes(uint64_t b, char *out, size_t cap);
+
+/* Buttons with D-pad/stick auto-repeat. Returns 0 when the app should quit. */
+typedef struct {
+    uint32_t trig, hold;
+    int touched, tx, ty; /* GamePad touch, in 1280x720 */
+} input_t;
+int input_poll(input_t *in);
+
+/* Draws `draw(ctx)` on both screens and presents (GamePad first; the TV's present waits for vsync). */
+void present_both(void (*draw)(void *ctx), void *ctx);
+
+/* Modal widgets drawn over `under(ctx)`. They return -1 on cancel (B) or quit. */
+int ui_menu(const char *title, const char **items, int n, int sel, void (*under)(void *), void *ctx);
+int ui_confirm(const char *title, const char *msg, const char *yes, void (*under)(void *), void *ctx);
+int ui_keyboard(const char *prompt, const char *hint, char *buf, size_t cap, void (*under)(void *), void *ctx);
+void ui_toast(const char *msg); /* shown at the bottom for ~2 s by the library screen */
+extern char g_toast[96];
+extern uint64_t g_toast_until;
+
+/* ---- player.c -------------------------------------------------------------------------------------------------- */
+void play_recording(rec_t *r);
+void idle_audio(int on);

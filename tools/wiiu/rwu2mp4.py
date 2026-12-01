@@ -78,6 +78,32 @@ def main():
     return rc
 
 
+def read_info(src):
+    """The Viewer app's info.txt in a recording folder (title, tags, game, ...), as a dict; {} if there is none."""
+    info = {}
+    path = src / "info.txt" if src.is_dir() else None
+    if path and path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                info[k.strip()] = v.strip()
+    return info
+
+
+def metadata_args(src):
+    """ffmpeg -metadata options from info.txt: title (or the game), the game as artist, tags as comment/keywords."""
+    info = read_info(src)
+    args = []
+    title = info.get("title") or info.get("game")
+    if title:
+        args += ["-metadata", f"title={title}"]
+    if info.get("game"):
+        args += ["-metadata", f"artist={info['game']}", "-metadata", f"album={info['game']}"]
+    if info.get("tags"):
+        args += ["-metadata", f"comment=Tags: {info['tags']}", "-metadata", f"keywords={info['tags']}"]
+    return args
+
+
 def extract_audio(src, stream):
     """Write the recording's audio (v0.4.2+) aligned to `stream` into a temp s16be file: (path or None, rate)."""
     tmp = tempfile.NamedTemporaryFile(suffix=".pcm", delete=False)
@@ -100,7 +126,8 @@ def convert(src, stream, out, buttons=False, marks=None):
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
          "-r", fps, "-i", "-"]
         + (["-f", "s16be", "-ar", str(rate), "-ac", "2", "-i", str(pcm), "-c:a", "aac", "-b:a", "192k"] if pcm else [])
-        + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", str(out)],
+        + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"] + metadata_args(src)
+        + ["-movflags", "+use_metadata_tags", str(out)],
         stdin=dec.stdout)
     dec.stdout.close()
     lines = dec.stderr.read().decode().strip().splitlines()
