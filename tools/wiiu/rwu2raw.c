@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
     uint32_t pad_hold = 0, pad_frames = 0;
     int8_t pad_sticks[4] = {0};
     int have = 0, has_end = 0;
-    uint32_t first = 0, decoded = 0, slots = 0, codecs[3] = {0};
+    uint32_t first = 0, decoded = 0, slots = 0, codecs[4] = {0};
     uint32_t v1_interval = 1;
     uint32_t marks[256], mark_count = 0;
     uint64_t audio_out = 0, audio_frames_in = 0;
@@ -315,9 +315,9 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < mark_count; i++) {
         fprintf(stderr, "MARK %.2f\n", have && marks[i] > first ? (marks[i] - first) / 1e6 : 0.0);
     }
-    fprintf(stderr, "decoded %u frames from %d file(s) (xrle %u, q565 %u, q565-q1 %u, %u with buttons) into %u "
+    fprintf(stderr, "decoded %u frames from %d file(s) (xrle %u, q565 %u, q565-q1 %u, c420 %u, %u with buttons) into %u "
             "slots (%.1f s); end record %s\n",
-            decoded, argc - first_file, codecs[0], codecs[1], codecs[2], pad_frames, slots, fps ? slots / fps : 0.0,
+            decoded, argc - first_file, codecs[0], codecs[1], codecs[2], codecs[3], pad_frames, slots, fps ? slots / fps : 0.0,
             has_end ? "present" : "missing");
     return 0;
 }
