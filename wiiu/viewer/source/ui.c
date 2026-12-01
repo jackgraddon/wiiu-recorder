@@ -126,21 +126,44 @@ void fill_a(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t
     SDL_RenderFillRect(g_ren, &rc);
 }
 
-/* A five-pointed star (favorites), drawn as triangles so it doesn't depend on the font having a glyph. */
+/* Filled polygon by scanlines (even-odd), drawn with plain rectangles. v0.5 used SDL_RenderGeometry for the round
+ * button icons and the star; the Wii U renderer hung on launch with it, so shapes are rows of rectangles now. */
+static void fill_poly(const float *px, const float *py, int n, SDL_Color c) {
+    float ymin = py[0], ymax = py[0];
+    for (int i = 1; i < n; i++) {
+        if (py[i] < ymin) ymin = py[i];
+        if (py[i] > ymax) ymax = py[i];
+    }
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+    for (int y = (int) ymin; y <= (int) ymax; y++) {
+        float yc = y + 0.5f, xs[16];
+        int k = 0;
+        for (int i = 0; i < n && k < 16; i++) {
+            float y0 = py[i], y1 = py[(i + 1) % n], x0 = px[i], x1 = px[(i + 1) % n];
+            if ((y0 <= yc && y1 > yc) || (y1 <= yc && y0 > yc)) xs[k++] = x0 + (yc - y0) * (x1 - x0) / (y1 - y0);
+        }
+        for (int i = 1; i < k; i++) /* sort the few crossings */
+            for (int j = i; j > 0 && xs[j - 1] > xs[j]; j--) {
+                float t = xs[j];
+                xs[j] = xs[j - 1], xs[j - 1] = t;
+            }
+        for (int i = 0; i + 1 < k; i += 2) {
+            SDL_Rect r = {(int) (xs[i] + 0.5f), y, (int) (xs[i + 1] + 0.5f) - (int) (xs[i] + 0.5f), 1};
+            if (r.w > 0) SDL_RenderFillRect(g_ren, &r);
+        }
+    }
+}
+
+/* A five-pointed star (favorites), drawn so it doesn't depend on the font having a glyph. */
 void star(int cx, int cy, int r, SDL_Color c) {
-    SDL_Vertex v[11];
+    float px[10], py[10];
     for (int i = 0; i < 10; i++) {
-        float a  = (float) M_PI / 2 + i * (float) M_PI / 5, rr = i & 1 ? r * 0.45f : (float) r;
-        v[i + 1] = (SDL_Vertex) {{cx + rr * cosf(a), cy - rr * sinf(a)}, c, {0, 0}};
+        float a = (float) M_PI / 2 + i * (float) M_PI / 5, rr = i & 1 ? r * 0.45f : (float) r;
+        px[i]   = cx + rr * cosf(a);
+        py[i]   = cy - rr * sinf(a);
     }
-    v[0]       = (SDL_Vertex) {{(float) cx, (float) cy}, c, {0, 0}};
-    int idx[30];
-    for (int i = 0; i < 10; i++) {
-        idx[i * 3]     = 0;
-        idx[i * 3 + 1] = 1 + i;
-        idx[i * 3 + 2] = 1 + (i + 1) % 10;
-    }
-    SDL_RenderGeometry(g_ren, NULL, v, 11, idx, 30);
+    fill_poly(px, py, 10, c);
 }
 
 void fmt_time(uint32_t ms, char *out, size_t cap) {
@@ -173,15 +196,14 @@ void hit_add(int x, int y, int w, int h, uint32_t mask) {
 }
 
 static void circle(int cx, int cy, int r, SDL_Color c) {
-    SDL_Vertex v[26];
-    int idx[72];
-    v[0] = (SDL_Vertex) {{(float) cx, (float) cy}, c, {0, 0}};
-    for (int i = 0; i < 24; i++) {
-        float a  = i * 2 * (float) M_PI / 24;
-        v[i + 1] = (SDL_Vertex) {{cx + r * cosf(a), cy + r * sinf(a)}, c, {0, 0}};
-        idx[i * 3] = 0, idx[i * 3 + 1] = 1 + i, idx[i * 3 + 2] = 1 + (i + 1) % 24;
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+    for (int dy = -r; dy < r; dy++) { /* one rectangle per row */
+        float yc = dy + 0.5f;
+        int hw   = (int) (sqrtf((float) (r * r) - yc * yc) + 0.5f);
+        SDL_Rect row = {cx - hw, cy + dy, 2 * hw, 1};
+        SDL_RenderFillRect(g_ren, &row);
     }
-    SDL_RenderGeometry(g_ren, NULL, v, 25, idx, 72);
 }
 
 /* A GamePad button drawn as an icon: round for A/B/X/Y/+/-, a pill for L/R/ZL/ZR. Returns its width. */
