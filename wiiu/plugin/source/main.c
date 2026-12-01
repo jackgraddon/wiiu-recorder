@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.6"
+#define WR_VERSION "v0.8.0"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -137,6 +137,7 @@ static void wr_log(const char *fmt, ...) {
 
 static bool s_cfg_enabled      = true;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
+static uint32_t s_cfg_res      = 0;   /* v0.8.0: 0 standard (640x360 TV, 426x240 GamePad), 1 high (960x540, 640x360) */
 static uint32_t s_cfg_quality  = 2;   /* 0 lossless (q565), 1 smaller (q565, 1 low bit/channel dropped), 2 fast (c420; default since v0.7.6) */
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
@@ -169,6 +170,8 @@ static volatile int s_fb_wpad = -1; /* Wii Remote channel that pressed the last 
 static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
+static ConfigItemMultipleValuesPair s_res_values[] = {{0, "Standard (TV 640x360)"},
+                                                      {1, "High (TV 960x540, GamePad 640x360)"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {
     {0, "Lossless"}, {1, "Smaller (slightly lossy)"}, {2, "Fast (lossy, for busy games)"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
@@ -214,6 +217,7 @@ static void on_enabled_changed(ConfigItemBoolean *item, bool value) {
 
 static void on_multi_changed(ConfigItemMultipleValues *item, uint32_t value) {
     if (strcmp(item->identifier, "fps") == 0) s_cfg_fps = value;
+    else if (strcmp(item->identifier, "res") == 0) s_cfg_res = value;
     else if (strcmp(item->identifier, "quality") == 0) s_cfg_quality = value;
     else if (strcmp(item->identifier, "max_minutes") == 0) s_cfg_max_min = value;
     else if (strcmp(item->identifier, "screens") == 0) s_cfg_screens = value;
@@ -275,6 +279,9 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "res", "Resolution (takes effect when the game restarts)", 0,
+                                                   index_of(s_res_values, 2, s_cfg_res), s_res_values, 2,
+                                                   on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 2,
                                                    index_of(s_quality_values, 3, s_cfg_quality), s_quality_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -304,6 +311,7 @@ static void config_closed(void) {
         s_reset_requested = false;
         s_cfg_enabled     = true;
         s_cfg_fps         = 15;
+        s_cfg_res         = 0;
         s_cfg_quality     = 2;
         s_cfg_max_min     = 10;
         s_cfg_combo       = DEFAULT_COMBO;
@@ -339,6 +347,7 @@ static void config_closed(void) {
         WUPSStorageAPI_StoreItem(NULL, "screens", WUPS_STORAGE_ITEM_U32, &s_cfg_screens, sizeof(s_cfg_screens));
         WUPSStorageAPI_StoreItem(NULL, "enabled", WUPS_STORAGE_ITEM_BOOL, &s_cfg_enabled, sizeof(s_cfg_enabled));
         WUPSStorageAPI_StoreItem(NULL, "fps", WUPS_STORAGE_ITEM_U32, &s_cfg_fps, sizeof(s_cfg_fps));
+        WUPSStorageAPI_StoreItem(NULL, "res", WUPS_STORAGE_ITEM_U32, &s_cfg_res, sizeof(s_cfg_res));
         WUPSStorageAPI_StoreItem(NULL, "quality", WUPS_STORAGE_ITEM_U32, &s_cfg_quality, sizeof(s_cfg_quality));
         WUPSStorageAPI_StoreItem(NULL, "max_minutes", WUPS_STORAGE_ITEM_U32, &s_cfg_max_min, sizeof(s_cfg_max_min));
         WUPSStorageAPI_StoreItem(NULL, "combo", WUPS_STORAGE_ITEM_U32, &s_cfg_combo, sizeof(s_cfg_combo));
@@ -408,9 +417,13 @@ static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_Co
  *   end          "END!", frames written, frames dropped, 0, 0   (missing if the game was killed mid-recording)
  * ========================================================================================================== */
 #define WR_MAX_W          640u
-#define WR_MAX_PIXELS     (640u * 360u)  /* buffers are sized for this; bigger outputs are refused */
+#define WR_MAX_PIXELS     (960u * 540u)  /* v0.8.0 High; the per-process buffers are sized by s_max_pixels */
 #define WR_RING_SLOTS     10u /* absorbs SD dips; v0.1.3 dropped 4% with 8 slots and two screens */
-#define WR_RING_CAP       (400u * 1024u) /* q565 3D frames averaged ~240 KB at 640x360; larger ones are dropped */
+/* Ring slot payload: q565 frames averaged ~240 KB at 640x360 (larger ones are dropped); High needs 518 KB for c420. */
+#define WR_RING_CAP_STD   (400u * 1024u)
+#define WR_RING_CAP_HIGH  (640u * 1024u)
+static uint32_t s_ring_cap = WR_RING_CAP_STD, s_max_pixels = 640u * 360u, s_res_active = 0; /* fixed per process */
+#define WR_RING_CAP       s_ring_cap
 #define WR_THREAD_STACK   (64u * 1024u)
 #define WR_THREAD_PRIO    31
 #define WR_IO_CHUNK       (512u * 1024u)
@@ -642,8 +655,12 @@ static bool ensure_shared(void) {
     if (s_shared_ready) return true;
     if (s_shared_failed) return false;
     s_shared_failed = true;
-    s_frame[0] = cpu_alloc(WR_MAX_PIXELS * 2u);
-    s_frame[1] = cpu_alloc(WR_MAX_PIXELS * 2u);
+    /* The resolution is fixed for the process at its first recording: the buffers below are sized for it. */
+    s_res_active = s_cfg_res == 1u ? 1u : 0u;
+    s_max_pixels = s_res_active ? 960u * 540u : 640u * 360u;
+    s_ring_cap   = s_res_active ? WR_RING_CAP_HIGH : WR_RING_CAP_STD;
+    s_frame[0]   = cpu_alloc(s_max_pixels * 2u);
+    s_frame[1]   = cpu_alloc(s_max_pixels * 2u);
     s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
     s_ar_tv.ring  = cpu_alloc(s_ar_tv.frames * 4u);
     s_ar_drc.ring = cpu_alloc(s_ar_drc.frames * 4u);
@@ -864,10 +881,19 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
     st->step    = (st->src_w + WR_MAX_W - 1u) / WR_MAX_W;
     st->out_w   = st->src_w / st->step;
     st->out_h   = st->src_h / st->step;
-    while (st->out_w * st->out_h > WR_MAX_PIXELS) {
+    while (st->out_w * st->out_h > 640u * 360u) {
         st->step++;
         st->out_w = st->src_w / st->step;
         st->out_h = st->src_h / st->step;
+    }
+    if (s_res_active) { /* v0.8.0 High: TV up to 960 wide, GamePad up to 640, same aspect (any scale factor) */
+        uint32_t cap = idx == 0 ? 960u : 640u;
+        st->out_w    = st->src_w < cap ? st->src_w : cap;
+        st->out_h    = st->src_h * st->out_w / st->src_w;
+        while (st->out_w * st->out_h > s_max_pixels) {
+            st->out_w -= 16u;
+            st->out_h = st->src_h * st->out_w / st->src_w;
+        }
     }
     st->out_w &= ~1u; /* H.264 4:2:0 needs even sizes (854x480 GamePad / 2 = 427) */
     st->out_h &= ~1u;
@@ -967,14 +993,17 @@ static const uint8_t s_lin2srgb[1024] = {
 /* Encoder: point-sample by s_step, convert to RGB565. GPU surfaces are little-endian in memory. */
 static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, uint16_t mask) {
     const uint32_t *src = (const uint32_t *) lin->image;
-    uint32_t step       = st->gpu && lin->width == st->out_w ? 1u : st->step; /* GPU already downscaled */
+    /* v0.8.0: any scale factor (High is 1280 -> 960): source x = x * width / out_w, in 16.16 fixed point. GPU
+     * buffers are already out_w wide (1:1); HOME's full-size copies and the CPU fallback are scaled here. */
+    uint32_t fx         = (lin->width << 16) / st->out_w, fy = (lin->height << 16) / st->out_h;
+    uint32_t step       = fx == 0x10000u ? 1u : 2u; /* only used to recognize the GPU's own buffers below */
     bool ten_bit        = lin->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
     bool bgr            = st->bgr && step == 1u && lin->width == st->out_w; /* not HOME's full-size copies */
     for (uint32_t y = 0; y < st->out_h; y++) {
-        const uint32_t *row = src + (size_t) (y * step) * lin->pitch;
-        DCInvalidateRange((void *) row, st->out_w * step * 4u); /* only the rows we sample */
+        const uint32_t *row = src + (size_t) ((y * fy) >> 16) * lin->pitch;
+        DCInvalidateRange((void *) row, lin->width * 4u); /* only the rows we sample */
         for (uint32_t x = 0; x < st->out_w; x++) {
-            uint32_t v = __builtin_bswap32(row[x * step]);
+            uint32_t v = __builtin_bswap32(row[(x * fx) >> 16]);
             uint32_t r5, g6, b5;
             if (ten_bit) { /* R bits 0-9, G 10-19, B 20-29 */
                 r5 = s_lin2srgb[v & 0x3FFu] >> 3;
@@ -1095,6 +1124,7 @@ static int encoder_main(int argc, void *argv) {
                  * bytes B, G, R from offsets 1-3 of each pixel; our buffer holds B, G, R, A at 0-3 (red/blue swapped
                  * by the draw), so start one byte early. It only ever reads offsets >= 1 from that pointer. */
                 DCInvalidateRange(gsurf->image, gsurf->imageSize);
+                if (st->out_w * st->out_h <= s_ring_cap)
                 n = codec_c420_encode_888((const uint8_t *) gsurf->image - 1, st->out_h, st->out_w,
                                           gsurf->pitch * 4u, 4u, slot->data + 32);
                 uint32_t *o = (uint32_t *) (slot->data + 32);
@@ -1107,7 +1137,7 @@ static int encoder_main(int argc, void *argv) {
                 uint32_t *w32 = (uint32_t *) s_frame[idx];
                 uint32_t pairs = st->out_w * st->out_h / 2u;
                 for (uint32_t i = 0; i < pairs; i++) w32[i] = (w32[i] << 16) | (w32[i] >> 16);
-                if (st->out_w * st->out_h <= WR_RING_CAP) {
+                if (st->out_w * st->out_h <= s_ring_cap) {
                     n = codec_c420_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
                                           slot->data + 32);
                     uint32_t *o = (uint32_t *) (slot->data + 32);
@@ -2014,8 +2044,8 @@ static bool start_session(bool manual) {
     s_saved_event      = 0;
     s_open_req         = true;
     s_sess             = SESS_STARTING;
-    wr_log("session start manual=%d replay_s=%u fps=%u quality=%u tv=%d gamepad=%d debug_stage=%u", manual,
-           s_cfg_replay_s, s_cfg_fps, s_cfg_quality, s_streams[0].wanted, s_streams[1].wanted, s_dbg_stage);
+    wr_log("session start manual=%d replay_s=%u fps=%u quality=%u res=%u tv=%d gamepad=%d debug_stage=%u", manual,
+           s_cfg_replay_s, s_cfg_fps, s_cfg_quality, s_res_active, s_streams[0].wanted, s_streams[1].wanted, s_dbg_stage);
     if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
     return true;
 }
@@ -2939,6 +2969,7 @@ INITIALIZE_PLUGIN() {
     log_init_for_process();
     storage_get_bool("enabled", &s_cfg_enabled);
     storage_get_u32("fps", &s_cfg_fps);
+    storage_get_u32("res", &s_cfg_res);
     storage_get_u32("quality", &s_cfg_quality);
     storage_get_u32("max_minutes", &s_cfg_max_min);
     storage_get_u32("combo", &s_cfg_combo);
