@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.0"
+#define WR_VERSION "v0.7.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -148,7 +148,8 @@ static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: 
  * nothing written), 2 copy + downscale only. Separates the GPU copy's cost from the CPU's in busy games. */
 static uint32_t s_dbg_stage = 0;
 static ConfigItemMultipleValuesPair s_dbg_values[] = {
-    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}, {3, "Old full-size copy"}};
+    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}, {3, "Old full-size copy"},
+    {4, "GPU test: state switch only"}, {5, "GPU test: draw, no texture"}, {6, "GPU test: draw, 8-bit target"}};
 static void on_dbg_changed(ConfigItemMultipleValues *item, uint32_t value) {
     (void) item;
     s_dbg_stage = value;
@@ -286,7 +287,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Save debug log to SD card", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Debug: speed test (until reboot)", 0,
-                                                   index_of(s_dbg_values, 4, s_dbg_stage), s_dbg_values, 4,
+                                                   index_of(s_dbg_values, 7, s_dbg_stage), s_dbg_values, 7,
                                                    on_dbg_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -685,13 +686,16 @@ static const uint32_t s_gs_ps_code[] = {
     0,          0,          0,          0,          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0x00000010, 0xF00D1000, 0x68800000, 0x00000000};
 
+/* Debug (v0.7.1): pixel shader without the texture fetch, exporting the interpolated UV as the color. */
+static const uint32_t s_gs_ps_notex_code[] = {0x00000000, 0x94200688};
+
 static GX2ContextState *volatile s_game_ctx; /* the game's current context state (hook) */
 static volatile bool s_gs_own_ctx;           /* our own GX2SetContextState calls are not the game's */
 static struct {
     bool ready, failed;
     GX2ContextState *ctx;
     GX2VertexShader vs;
-    GX2PixelShader ps;
+    GX2PixelShader ps, ps_notex;
     GX2FetchShader fs;
     GX2Sampler sampler;
     float *verts;
@@ -704,11 +708,12 @@ static bool gs_init(void) {
     s_gs.failed = true;
     void *vsp = mem2_alloc(sizeof(s_gs_vs_code), GX2_SHADER_PROGRAM_ALIGNMENT);
     void *psp = mem2_alloc(sizeof(s_gs_ps_code), GX2_SHADER_PROGRAM_ALIGNMENT);
+    void *psn = mem2_alloc(sizeof(s_gs_ps_notex_code), GX2_SHADER_PROGRAM_ALIGNMENT);
     uint32_t fs_size = GX2CalcFetchShaderSizeEx(2, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
     void *fsp   = mem2_alloc(fs_size, GX2_SHADER_PROGRAM_ALIGNMENT);
     s_gs.verts  = mem2_alloc(16 * sizeof(float), GX2_VERTEX_BUFFER_ALIGNMENT);
     s_gs.ctx    = mem2_alloc(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
-    if (!vsp || !psp || !fsp || !s_gs.verts || !s_gs.ctx) {
+    if (!vsp || !psp || !psn || !fsp || !s_gs.verts || !s_gs.ctx) {
         wr_log("gpu downscale: alloc failed");
         return false;
     }
@@ -716,6 +721,8 @@ static bool gs_init(void) {
     memcpy(psp, s_gs_ps_code, sizeof(s_gs_ps_code));
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, vsp, sizeof(s_gs_vs_code));
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, psp, sizeof(s_gs_ps_code));
+    memcpy(psn, s_gs_ps_notex_code, sizeof(s_gs_ps_notex_code));
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, psn, sizeof(s_gs_ps_notex_code));
 
     memset(&s_gs.vs, 0, sizeof(s_gs.vs));
     s_gs.vs.regs.sq_pgm_resources_vs = 3u | (1u << 8); /* 3 GPRs, stack 1 */
@@ -746,6 +753,9 @@ static bool gs_init(void) {
     s_gs.ps.size                       = sizeof(s_gs_ps_code);
     s_gs.ps.program                    = psp;
     s_gs.ps.mode                       = GX2_SHADER_MODE_UNIFORM_REGISTER;
+    s_gs.ps_notex                      = s_gs.ps;
+    s_gs.ps_notex.size                 = sizeof(s_gs_ps_notex_code);
+    s_gs.ps_notex.program              = psn;
 
     GX2AttribStream attribs[2];
     memset(attribs, 0, sizeof(attribs));
@@ -795,8 +805,14 @@ static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
     GX2InitTextureRegs(&tex);
     GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->surface.image, src->surface.imageSize);
 
-    s_gs_own_ctx = true;
+    uint32_t test = s_dbg_stage;
+    s_gs_own_ctx  = true;
     GX2SetContextState(s_gs.ctx);
+    if (test == 4u) { /* state switch only */
+        GX2SetContextState(game);
+        s_gs_own_ctx = false;
+        return true;
+    }
     GX2SetColorBuffer(&dst->cb, GX2_RENDER_TARGET_0);
     GX2SetViewport(0, 0, (float) dst->surf.width, (float) dst->surf.height, 0.0f, 1.0f);
     GX2SetScissor(0, 0, dst->surf.width, dst->surf.height);
@@ -807,7 +823,7 @@ static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_REGISTER);
     GX2SetFetchShader(&s_gs.fs);
     GX2SetVertexShader(&s_gs.vs);
-    GX2SetPixelShader(&s_gs.ps);
+    GX2SetPixelShader(test == 5u ? &s_gs.ps_notex : &s_gs.ps);
     GX2SetPixelTexture(&tex, 0);
     GX2SetPixelSampler(&s_gs.sampler, 0);
     GX2SetAttribBuffer(0, 16 * sizeof(float), 4 * sizeof(float), s_gs.verts);
@@ -816,6 +832,8 @@ static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
     GX2SetContextState(game);
     s_gs_own_ctx = false;
     s_gs.draws++;
+    if (s_gs.draws <= 3u) wr_log("gpu downscale: draw %u test=%u %ux%u fmt=0x%X", s_gs.draws, test, dst->surf.width,
+                                 dst->surf.height, (unsigned) dst->surf.format);
     return true;
 }
 
@@ -857,7 +875,7 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
         l->height    = st->gpu ? st->out_h : src->height;
         l->depth     = 1;
         l->mipLevels = 1;
-        l->format    = src->format;
+        l->format    = st->gpu && s_dbg_stage == 6u ? GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 : src->format;
         l->aa        = GX2_AA_MODE1X;
         l->use       = st->gpu ? (GX2SurfaceUse) (GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER)
                                : GX2_SURFACE_USE_TEXTURE;
