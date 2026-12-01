@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.8"
+#define WR_VERSION "v0.5.9"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2125,12 +2125,29 @@ static void hax_peaks(uint32_t dev, const uint32_t *w) {
     }
 }
 
+/* v0.5.8: inside HOME, the TV mix peaked ~11500 and the GamePad (DRC) mix ~12800, and the user heard the HOME
+ * navigation sounds from the GamePad. So the recording gets TV + GamePad mixed: the DRC callback keeps its latest
+ * 144-frame block, and the TV callback adds it in. */
+static int16_t s_hdrc_block[WR_AUD_BLOCK * 2];
+static volatile uint32_t s_hdrc_seq = 0, s_hdrc_used = 0;
+
 static void ax_home_drc_cb(void *arg) {
     if (s_hax_drc_prev) s_hax_drc_prev(arg);
     s_hax_drc_calls++;
     const uint32_t *w = (const uint32_t *) arg;
-    if (w) s_hax_drc_layout = w[1];
+    if (!w || !plausible_ptr(w[0])) return;
+    s_hax_drc_layout = w[1];
     hax_peaks(1, w);
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    if (nch < 2 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) return;
+    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
+    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
+    for (uint32_t i = 0; i < nsmp; i++) {
+        s_hdrc_block[i * 2]     = sat16(l[i]);
+        s_hdrc_block[i * 2 + 1] = sat16(r[i]);
+    }
+    s_hdrc_seq++;
 }
 static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
 static ax_regcb_fn s_hax_reg = NULL;
@@ -2154,9 +2171,13 @@ static void ax_home_cb(void *arg) {
     const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
     uint32_t wpos    = s_haud_w;
     int16_t *dst     = &s_haud_ring[(wpos % WR_HAUD_FRAMES) * 2];
+    bool add_drc     = s_hdrc_seq != s_hdrc_used; /* a fresh GamePad block since the last TV block */
+    s_hdrc_used      = s_hdrc_seq;
     for (uint32_t i = 0; i < nsmp; i++) {
-        dst[i * 2]     = sat16(l[i]);
-        dst[i * 2 + 1] = sat16(r[i]);
+        int32_t dl     = add_drc ? s_hdrc_block[i * 2] : 0;
+        int32_t dr     = add_drc ? s_hdrc_block[i * 2 + 1] : 0;
+        dst[i * 2]     = sat16(l[i] + dl);
+        dst[i * 2 + 1] = sat16(r[i] + dr);
     }
     s_haud_time[(wpos / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] = OSGetTime();
     __atomic_store_n(&s_haud_w, wpos + nsmp, __ATOMIC_RELEASE);

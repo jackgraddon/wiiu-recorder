@@ -578,3 +578,10 @@ The whole 16:25–16:27 game session's UDP lines (including the HOME audio probe
 closed", so the probe result is unknown. The save-clip combo pressed inside HOME never reached the game (expected:
 it is handled on the game's thread). v0.5.8 also writes every log line to `sd:/wiiu-recorder/wiiu-recorder.log`
 (ring in plugin memory, appended by the writer every 5 s and at session close).
+
+## v0.5.8: SD log works; where HOME audio goes (2026-11-30)
+
+`sd:/wiiu-recorder/wiiu-recorder.log` had the full session. Inside HOME: TV mix layout `00060090`, channels 0/1 peak
+11539 (others 0); GamePad (DRC) mix layout `00040090` (4 ch × 144), channels 0/1 peak 12779. Re-chaining worked
+(`reinstalls=1` on the second visit, 1791 calls). The user heard HOME navigation sounds from the GamePad, not the TV.
+v0.5.9 records HOME audio as TV + GamePad mixed.
