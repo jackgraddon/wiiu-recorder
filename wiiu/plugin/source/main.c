@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.8.1"
+#define WR_VERSION "v0.8.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -169,14 +169,14 @@ static volatile int s_fb_wpad = -1; /* Wii Remote channel that pressed the last 
 static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
-static ConfigItemMultipleValuesPair s_res_values[] = {{0, "Standard"}, {1, "High"}};
+static ConfigItemMultipleValuesPair s_res_values[] = {{0, "Standard (TV 640x360)"}, {1, "High (TV 960x540)"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {
-    {0, "Lossless"}, {1, "Smaller"}, {2, "Fast"}};
+    {0, "Lossless"}, {1, "Smaller (slightly lossy)"}, {2, "Fast (lossy, for busy games)"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
-static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Full"}, {2, "Half"}};
+static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (less SD use)"}};
 static ConfigItemMultipleValuesPair s_replay_values[] = {{0, "Off"}, {15, "15 s"}, {30, "30 s"}, {60, "1 min"}, {120, "2 min"}};
-static ConfigItemMultipleValuesPair s_fresh_values[] = {{0, "Allow"}, {1, "No overlap"}};
-static ConfigItemMultipleValuesPair s_recsave_values[] = {{0, "Clip"}, {1, "Marker"}, {2, "Both"}};
+static ConfigItemMultipleValuesPair s_fresh_values[] = {{0, "Allow (full length)"}, {1, "Start after last clip"}};
+static ConfigItemMultipleValuesPair s_recsave_values[] = {{0, "Save a clip"}, {1, "Add a marker"}, {2, "Clip + marker"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -277,7 +277,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "res", "Resolution (on restart)", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "res", "Resolution (on game restart)", 0,
                                                    index_of(s_res_values, 2, s_cfg_res), s_res_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 2,
