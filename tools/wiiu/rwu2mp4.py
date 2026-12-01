@@ -79,26 +79,27 @@ def main():
 
 
 def extract_audio(src, stream):
-    """Write the recording's audio (v0.4.2+) aligned to `stream` into a temp s16be file; None if there is none."""
+    """Write the recording's audio (v0.4.2+) aligned to `stream` into a temp s16be file: (path or None, rate)."""
     tmp = tempfile.NamedTemporaryFile(suffix=".pcm", delete=False)
     with tmp:
         res = subprocess.run([str(TOOL), "-a", "-s", str(stream)] + [str(p) for p in parts(src)], stdout=tmp,
                              stderr=subprocess.PIPE)
     if res.returncode != 0 or Path(tmp.name).stat().st_size == 0:
         Path(tmp.name).unlink()
-        return None
-    return Path(tmp.name)
+        return None, 48000
+    rate = next((int(l.split()[1]) for l in res.stderr.decode().splitlines() if l.startswith("AUDIO_RATE ")), 48000)
+    return Path(tmp.name), rate
 
 
 def convert(src, stream, out, buttons=False, marks=None):
-    pcm = extract_audio(src, stream)
+    pcm, rate = extract_audio(src, stream)
     cmd = [str(TOOL), "-s", str(stream)] + (["-b"] if buttons else []) + [str(p) for p in parts(src)]
     dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
     ff = subprocess.Popen(
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
          "-r", fps, "-i", "-"]
-        + (["-f", "s16be", "-ar", "48000", "-ac", "2", "-i", str(pcm), "-c:a", "aac", "-b:a", "192k"] if pcm else [])
+        + (["-f", "s16be", "-ar", str(rate), "-ac", "2", "-i", str(pcm), "-c:a", "aac", "-b:a", "192k"] if pcm else [])
         + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", str(out)],
         stdin=dec.stdout)
     dec.stdout.close()

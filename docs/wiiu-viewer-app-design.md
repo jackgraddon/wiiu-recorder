@@ -8,7 +8,7 @@ Goals, from the user: browse and play recordings on the console, and share them 
 ## What it works with
 
 - Recordings: `sd:/wiiu-recorder/<title id>-<time>/part-NNNN.rwu` (manual recordings) and `…-replayN/` (clips).
-  Each part is a self-contained `.rwu` (v3 header; FRAM q565 frames for stream 0 TV / 1 GamePad; AUDI 48 kHz
+  Each part is a self-contained `.rwu` (v3 header; FRAM q565 frames for stream 0 TV / 1 GamePad; AUDI 48 or 32 kHz
   stereo s16be per stream; MARK markers). Older single-file `.rwu` recordings too.
 - Frames are q565 (lossless, per-frame) at 640×360 (TV) / 426×240 (GamePad), 10–20 fps. Decoding one frame is
   cheap on the Wii U CPU (the plugin encodes at ~10 ms/frame; decode is simpler).

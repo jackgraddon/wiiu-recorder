@@ -18,7 +18,7 @@
  *
  * AUDI records (v0.4.2+): "AUDI", capture time (us), frames, channels (2; bits 16-23 = stream since v0.6.1:
  * 0 TV audio, 1 GamePad audio), then frames x 2 big-endian int16 at
- * 48 kHz. With -a, the tool writes the audio instead of video: raw s16be stereo PCM aligned to the first video frame
+ * the record's rate: bits 24-31 of the channels word in kHz (v0.6.7+; 0 = 48 kHz, e.g. 32 in Mario Kart 8). With -a, the tool writes the audio instead of video: raw s16be stereo PCM aligned to the first video frame
  * of the chosen stream (gaps become silence), for muxing with that stream's video.
  *
  * MARK records (v0.3.6+, 16 bytes: "MARK", time in microseconds, 0, 0) are markers added while recording; they are
@@ -142,6 +142,7 @@ int main(int argc, char **argv) {
     uint32_t v1_interval = 1;
     uint32_t marks[256], mark_count = 0;
     uint64_t audio_out = 0, audio_frames_in = 0;
+    uint32_t audio_rate = 0; /* output rate: the first matching AUDI record's */
     uint32_t audio_stream = want_stream; /* GamePad video: its own audio if the file has any, else the TV audio */
     static const uint8_t silence[4 * 1024] = {0};
 
@@ -219,10 +220,13 @@ int main(int argc, char **argv) {
             if (pos + 16 <= len && memcmp(d + pos, "AUDI", 4) == 0) {
                 uint32_t t = be32(d + pos + 4), frames = be32(d + pos + 8), ch = be32(d + pos + 12) & 0xFFFF;
                 uint32_t astream = (be32(d + pos + 12) >> 16) & 0xFF;
+                uint32_t arate   = (be32(d + pos + 12) >> 24) * 1000u;
+                if (!arate) arate = 48000u;
+                if (astream == audio_stream && !audio_rate) audio_rate = arate;
                 long bytes = (long) frames * ch * 2;
                 if (pos + 16 + bytes > len) break;
                 if (audio_mode && have && ch == 2 && astream == audio_stream && t >= first) {
-                    uint64_t at = (uint64_t) ((t - first) * 48000.0 / 1e6 + 0.5);
+                    uint64_t at = (uint64_t) ((t - first) * (double) audio_rate / 1e6 + 0.5);
                     while (audio_out < at) { /* gap before this chunk: silence */
                         uint64_t n = at - audio_out > 1024 ? 1024 : at - audio_out;
                         fwrite(silence, 4, (size_t) n, stdout);
@@ -301,8 +305,9 @@ int main(int argc, char **argv) {
         free(d);
     }
     if (audio_mode) {
+        fprintf(stderr, "AUDIO_RATE %u\n", audio_rate ? audio_rate : 48000u);
         fprintf(stderr, "audio: %llu frames in records, %llu written (%.1f s)\n", (unsigned long long) audio_frames_in,
-                (unsigned long long) audio_out, audio_out / 48000.0);
+                (unsigned long long) audio_out, audio_out / (double) (audio_rate ? audio_rate : 48000u));
         return 0;
     }
     for (uint32_t i = 0; i < mark_count; i++) {

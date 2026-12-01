@@ -49,7 +49,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.6"
+#define WR_VERSION "v0.6.7"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -474,24 +474,26 @@ static volatile uint64_t s_fs_bytes, s_fs_us; /* bytes and time inside FSWriteFi
 static OSTime s_last_stats = 0;
 
 /* Audio capture state (defined with the audio code further down; tentative definitions here for the writer). */
-#define WR_AUD_BLOCK   144u
-/* v0.4.2's 1.2 s ring lost ~2.8 s of audio at the start of a session, while the SD was still slow; 6 s now. */
-#define WR_AUD_BLOCKS  2000u                         /* 6 s of audio: 1.15 MB, from MEM2 with the other buffers */
-#define WR_AUD_FRAMES  (WR_AUD_BLOCK * WR_AUD_BLOCKS)
-#define WR_AUD_FLUSH   (WR_AUD_BLOCK * 32u)          /* write in ~96 ms chunks */
-static volatile uint32_t s_aud_w, s_aud_r;
-static volatile bool s_aud_on;
-static bool s_ax_installed;
-static int16_t *s_aud_ring;
-static OSTime *s_aud_time;
+/* Audio rings (v0.6.7). Each audio source keeps a ring of 16-bit stereo frames plus a small table of
+ * (frame position, capture time) for every callback block, so blocks of any size and any sample rate work: SM3DW
+ * delivers 144 samples per 3 ms callback (48 kHz), Mario Kart 8 96 (32 kHz). Rate = samples per block / 3 ms. */
+#define WR_AUD_BLOCK  144u                 /* the largest block we expect (48 kHz) */
+#define WR_AUD_FLUSH  4608u                /* frames per AUDI record (~96 ms at 48 kHz) */
+#define WR_AUD_TIMES  2048u                /* callback timestamps kept (~6.8 s at 333 callbacks/s) */
 typedef struct {
     int16_t *ring;
-    OSTime *time;
-    uint32_t blocks;
-    volatile uint32_t w, r;
-    uint32_t stream;
+    uint32_t frames;                       /* ring size in stereo frames */
+    volatile uint32_t w, r;                /* frames written / read */
+    uint32_t stream;                       /* 0 TV audio, 1 GamePad audio */
+    volatile uint32_t rate;                /* sample rate of the source (0 until the first block) */
+    uint32_t tpos[WR_AUD_TIMES];
+    OSTime ttime[WR_AUD_TIMES];
+    volatile uint32_t tn;
 } aring_t;
-static aring_t s_ar_drc  = {NULL, NULL, 1000u, 0, 0, 1};          /* game GamePad mix, 3 s, allocated with buffers */
+static aring_t s_ar_tv  = {.frames = 288000u, .stream = 0}; /* game TV mix, 6 s at 48 kHz (plugin heap) */
+static aring_t s_ar_drc = {.frames = 144000u, .stream = 1}; /* game GamePad mix, 3 s (plugin heap) */
+static volatile bool s_aud_on;
+static bool s_ax_installed;
 
 static FSClient *s_fs_client = NULL;
 static FSCmdBlock *s_fs_block = NULL;
@@ -619,10 +621,8 @@ static bool ensure_shared(void) {
     s_frame[0] = cpu_alloc(WR_MAX_PIXELS * 2u);
     s_frame[1] = cpu_alloc(WR_MAX_PIXELS * 2u);
     s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
-    s_aud_ring = cpu_alloc(WR_AUD_FRAMES * 4u);
-    s_aud_time = cpu_alloc(WR_AUD_BLOCKS * sizeof(OSTime));
-    s_ar_drc.ring = cpu_alloc(WR_AUD_BLOCK * s_ar_drc.blocks * 4u);
-    s_ar_drc.time = cpu_alloc(s_ar_drc.blocks * sizeof(OSTime));
+    s_ar_tv.ring  = cpu_alloc(s_ar_tv.frames * 4u);
+    s_ar_drc.ring = cpu_alloc(s_ar_drc.frames * 4u);
     if (!s_frame[0] || !s_frame[1] || !s_stage) return false;
     OSInitMutex(&s_ring_mutex);
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
@@ -1005,13 +1005,11 @@ static bool seg_open(void) {
     return stage_write(h, 32, false);
 }
 
-static bool audio_flush(bool all);
-static bool home_audio_flush(bool all);
-static bool drc_audio_flush(bool all);
+static bool audio_flush_all(bool all);
 
 static void seg_close(void) {
     if (!s_seg_open) return;
-    while (audio_flush(true) || home_audio_flush(true) || drc_audio_flush(true)) { /* audio up to now: this part */
+    while (audio_flush_all(true)) { /* audio up to now belongs to this part */
     }
     uint8_t *e = s_fs_small;
     memset(e, 0, 64);
@@ -1436,7 +1434,7 @@ static int writer_main(int argc, void *argv) {
             continue;
         }
         if (s_file_open && s_seg_open &&
-            (audio_flush(false) || home_audio_flush(false) || drc_audio_flush(false))) {
+            audio_flush_all(false)) {
             continue;
         }
         ring_slot_t *slot = &s_ring[s_wr_slot];
@@ -1874,7 +1872,7 @@ static bool update_recording_state(OSTime now) {
         } else if (s_file_open) {
             s_sess                    = SESS_ON;
             s_rec_start               = now;
-            s_aud_r                   = s_aud_w; /* audio starts with the session */
+            s_ar_tv.r                 = s_ar_tv.w; /* audio starts with the session */
             s_ar_drc.r                = s_ar_drc.w;
             s_aud_on                  = s_ax_installed;
             s_manual_start            = now;
@@ -2154,13 +2152,9 @@ static volatile uint32_t s_ax_calls = 0;
 static OSTime s_ax_last_log = 0;
 
 /* Audio capture (v0.4.2). Layout of the final-mix argument, from the v0.4.1 probe in SM3DW (sndcore2, 48 kHz,
- * ~333 calls/s): word 0 = pointer to an array of per-channel pointers, each to 144 int32 samples (16-bit range);
- * word 1 = channels << 16 | samples (0x00060090: 6 channels x 144); word 2 = devices << 16 | output channels.
- * Channels 0 and 1 (front left/right) are kept as 16-bit stereo in a ring that the writer drains into AUDI records. */
-static int16_t *s_aud_ring = NULL;                  /* allocated with the recording buffers */
-static OSTime *s_aud_time = NULL;                    /* capture time of each 144-frame block */
-static volatile uint32_t s_aud_w = 0, s_aud_r = 0;   /* frames written by the callback / read by the writer */
-static volatile bool s_aud_on = false;
+ * ~333 calls/s): word 0 = pointer to an array of per-channel pointers, each to N int32 samples (16-bit range);
+ * word 1 = channels << 16 | samples (0x00060090: 6 x 144 in SM3DW; 0x00060060: 6 x 96 in Mario Kart 8);
+ * word 2 = devices << 16 | output channels. Channels 0 and 1 (front left/right) are recorded as 16-bit stereo. */
 static volatile uint32_t s_aud_dropped = 0, s_aud_bad = 0, s_aud_bad_layout = 0;
 static volatile int32_t s_aud_peak[6];
 
@@ -2172,38 +2166,52 @@ static inline int16_t sat16(int32_t v) {
     return (int16_t) (v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
 
-/* GamePad (DRC) audio rings (v0.6.1): GamePad speaker sound goes only into the GamePad video, so it is stored as its
- * own audio stream (AUDI channel field bits 16-23 = stream, as for frames). One ring for the game's DRC mix (game
- * heap) and one for the HOME Menu's (plugin memory, so the HOME process can fill it). */
-#define WR_HDRC_BLOCKS 400u
-static int16_t s_hdrc_ring[WR_AUD_BLOCK * WR_HDRC_BLOCKS * 2];
-static OSTime s_hdrc_time[WR_HDRC_BLOCKS];
-static aring_t s_ar_hdrc = {s_hdrc_ring, s_hdrc_time, WR_HDRC_BLOCKS, 0, 0, 1}; /* HOME GamePad mix, 1.2 s */
-
-static void aring_put(aring_t *a, const uint32_t *w) {
-    if (!a->ring || !w || !plausible_ptr(w[0])) return;
+/* Callback side: append one block (channels 0/1 of a final-mix argument), optionally adding another block of the
+ * same size (HOME: GamePad sound into the TV audio). Rejects layouts we don't understand. */
+static bool aring_put(aring_t *a, const uint32_t *w, const int16_t *mix) {
+    if (!a->ring || !w || !plausible_ptr(w[0])) return false;
     uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
-    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) return;
+    if (nch < 2 || nch > 8 || nsmp < 32u || nsmp > 1024u || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
+        return false;
+    }
     const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
     const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
-    uint32_t frames  = WR_AUD_BLOCK * a->blocks, wpos = a->w;
-    int16_t *dst     = &a->ring[(wpos % frames) * 2];
+    uint32_t wpos    = a->w;
     for (uint32_t i = 0; i < nsmp; i++) {
-        dst[i * 2]     = sat16(l[i]);
-        dst[i * 2 + 1] = sat16(r[i]);
+        int16_t *dst = &a->ring[((wpos + i) % a->frames) * 2];
+        dst[0]       = sat16(l[i] + (mix ? mix[i * 2] : 0));
+        dst[1]       = sat16(r[i] + (mix ? mix[i * 2 + 1] : 0));
     }
-    a->time[(wpos / WR_AUD_BLOCK) % a->blocks] = OSGetTime();
+    uint32_t k             = a->tn % WR_AUD_TIMES;
+    a->tpos[k]             = wpos;
+    a->ttime[k]            = OSGetTime();
+    a->rate                = nsmp * 1000u / 3u; /* one callback per 3 ms: 144 -> 48000, 96 -> 32000 */
+    __atomic_store_n(&a->tn, a->tn + 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&a->w, wpos + nsmp, __ATOMIC_RELEASE);
+    return true;
 }
 
+/* Capture time of frame `pos`: the latest recorded block start at or before it, plus the frames since. */
+static OSTime aring_time(const aring_t *a, uint32_t pos) {
+    uint32_t tn = __atomic_load_n(&a->tn, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < WR_AUD_TIMES && i < tn; i++) {
+        uint32_t k = (tn - 1u - i) % WR_AUD_TIMES;
+        if ((int32_t) (pos - a->tpos[k]) >= 0) {
+            return a->ttime[k] + OSMicrosecondsToTicks((uint64_t) (pos - a->tpos[k]) * 1000000u / (a->rate ? a->rate : 48000u));
+        }
+    }
+    return OSGetTime();
+}
+
+/* Writer side: AUDI record = "AUDI", capture time of the first frame (us, session-relative like frame times),
+ * frame count, then a word: 2 channels | stream << 16 | sample rate in kHz << 24 (0 = 48 in older files), then
+ * frames x 2 big-endian int16. Writes at least WR_AUD_FLUSH frames unless `all`. */
 static bool aring_flush(aring_t *a, bool all) {
     if (!s_seg_open || !a->ring) return false;
-    uint32_t frames = WR_AUD_BLOCK * a->blocks;
     uint32_t w = __atomic_load_n(&a->w, __ATOMIC_ACQUIRE), r = a->r;
-    if (w - r > frames - WR_AUD_BLOCK * 4u) {
-        uint32_t nr = w - frames / 2u;
-        nr -= nr % WR_AUD_BLOCK;
+    if (w - r > a->frames - 2048u) { /* the writer fell behind: skip to the newer half */
+        uint32_t nr = w - a->frames / 2u;
         s_aud_dropped += nr - r;
         r = nr;
     }
@@ -2216,20 +2224,26 @@ static bool aring_flush(aring_t *a, bool all) {
     uint8_t *h = s_fs_small;
     memset(h, 0, 64);
     memcpy(h, "AUDI", 4);
-    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(a->time[(r / WR_AUD_BLOCK) % a->blocks] - s_rec_start));
+    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(aring_time(a, r) - s_rec_start));
     put_be32(h + 8, avail);
-    put_be32(h + 12, 2u | (a->stream << 16));
+    put_be32(h + 12, 2u | (a->stream << 16) | ((a->rate / 1000u) << 24));
     stage_write(h, 16, false);
-    uint32_t start = r % frames, first = avail;
-    if (start + first > frames) first = frames - start;
+    uint32_t start = r % a->frames, first = avail;
+    if (start + first > a->frames) first = a->frames - start;
     stage_write((const uint8_t *) &a->ring[start * 2], first * 4u, false);
     if (first < avail) stage_write((const uint8_t *) &a->ring[0], (avail - first) * 4u, false);
     a->r = r + avail;
     return true;
 }
 
-static bool drc_audio_flush(bool all) {
-    return aring_flush(&s_ar_drc, all) || aring_flush(&s_ar_hdrc, all);
+/* HOME Menu rings live in plugin memory (shared across processes): TV + GamePad mix, and GamePad alone. */
+static int16_t s_htv_ring[57600u * 2u], s_hdrc_ring[57600u * 2u];
+static aring_t s_ar_htv  = {.ring = s_htv_ring, .frames = 57600u, .stream = 0};
+static aring_t s_ar_hdrc = {.ring = s_hdrc_ring, .frames = 57600u, .stream = 1};
+
+static bool audio_flush_all(bool all) {
+    return aring_flush(&s_ar_tv, all) || aring_flush(&s_ar_htv, all) || aring_flush(&s_ar_drc, all) ||
+           aring_flush(&s_ar_hdrc, all);
 }
 
 static AXDeviceFinalMixCallback s_axd_prev = NULL; /* game's DRC callback */
@@ -2237,7 +2251,7 @@ static AXDeviceFinalMixCallback s_axd_prev = NULL; /* game's DRC callback */
 static void ax_drc_cb(void *arg) {
     if (s_axd_prev) s_axd_prev(arg);
     if (s_ax_bg || !s_aud_on || !s_streams[1].wanted) return;
-    aring_put(&s_ar_drc, (const uint32_t *) arg);
+    aring_put(&s_ar_drc, (const uint32_t *) arg, NULL);
 }
 
 static void ax_tv_cb(void *arg) {
@@ -2247,9 +2261,9 @@ static void ax_tv_cb(void *arg) {
     if (!w || s_ax_bg || !plausible_ptr(w[0])) return;
     uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
-    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
+    if (nch < 2 || nch > 8 || nsmp < 32u || nsmp > 1024u || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
         s_aud_bad++;
-        s_aud_bad_layout = w[1]; /* Mario Kart 8 rejected every block in v0.6.4: find out why */
+        s_aud_bad_layout = w[1];
         return;
     }
     for (uint32_t c = 0; c < nch && c < 6; c++) { /* diagnostics: per-channel peaks, every 8th sample */
@@ -2262,51 +2276,10 @@ static void ax_tv_cb(void *arg) {
         }
         s_aud_peak[c] = pk;
     }
-    if (!s_aud_on || !s_aud_ring) return;
-    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
-    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
-    uint32_t wpos    = s_aud_w;
-    int16_t *dst     = &s_aud_ring[(wpos % WR_AUD_FRAMES) * 2];
-    for (uint32_t i = 0; i < nsmp; i++) {
-        dst[i * 2]     = sat16(l[i]);
-        dst[i * 2 + 1] = sat16(r[i]);
-    }
-    s_aud_time[(wpos / WR_AUD_BLOCK) % WR_AUD_BLOCKS] = OSGetTime();
-    __atomic_store_n(&s_aud_w, wpos + nsmp, __ATOMIC_RELEASE);
+    if (!s_aud_on) return;
+    aring_put(&s_ar_tv, w, NULL);
 }
 
-/* Writer: append buffered audio to the open part as AUDI records: "AUDI", capture time of the first sample (us,
- * session-relative like frame times), frame count, channel count (2), then frames x 2 big-endian int16 (48 kHz).
- * Writes at least WR_AUD_FLUSH frames unless `all`. Returns true if it wrote something. */
-static bool audio_flush(bool all) {
-    if (!s_seg_open) return false;
-    uint32_t w = __atomic_load_n(&s_aud_w, __ATOMIC_ACQUIRE), r = s_aud_r;
-    if (w - r > WR_AUD_FRAMES - WR_AUD_BLOCK * 4u) { /* the writer fell behind: skip to the newer half */
-        uint32_t nr = w - WR_AUD_FRAMES / 2u;
-        nr -= nr % WR_AUD_BLOCK;
-        s_aud_dropped += nr - r;
-        r = nr;
-    }
-    uint32_t avail = w - r;
-    if (avail > WR_AUD_FLUSH) avail = WR_AUD_FLUSH;
-    if (avail == 0 || (!all && avail < WR_AUD_FLUSH)) {
-        s_aud_r = r;
-        return false;
-    }
-    uint8_t *h = s_fs_small;
-    memset(h, 0, 64);
-    memcpy(h, "AUDI", 4);
-    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(s_aud_time[(r / WR_AUD_BLOCK) % WR_AUD_BLOCKS] - s_rec_start));
-    put_be32(h + 8, avail);
-    put_be32(h + 12, 2);
-    stage_write(h, 16, false);
-    uint32_t start = r % WR_AUD_FRAMES, first = avail;
-    if (start + first > WR_AUD_FRAMES) first = WR_AUD_FRAMES - start;
-    stage_write((const uint8_t *) &s_aud_ring[start * 2], first * 4u, false);
-    if (first < avail) stage_write((const uint8_t *) &s_aud_ring[0], (avail - first) * 4u, false);
-    s_aud_r = r + avail;
-    return true;
-}
 
 static bool ax_resolve(void) {
     static const char *const libs[] = {"sndcore2.rpl", "snd_core.rpl"};
@@ -2336,11 +2309,6 @@ static bool ax_resolve(void) {
  * The tap stays installed in the resident HOME process but only records while the game is in the background with a
  * session running; the game's writer stores it as ordinary AUDI records on the same timeline.
  * ------------------------------------------------------------------------------------------------------------- */
-#define WR_HAUD_BLOCKS 400u /* ~1.2 s */
-#define WR_HAUD_FRAMES (WR_AUD_BLOCK * WR_HAUD_BLOCKS)
-static int16_t s_haud_ring[WR_HAUD_FRAMES * 2];
-static OSTime s_haud_time[WR_HAUD_BLOCKS];
-static volatile uint32_t s_haud_w = 0, s_haud_r = 0;
 static volatile bool s_home_audio_on = false;
 static volatile bool s_hax_installed = false;
 static AXDeviceFinalMixCallback s_hax_prev = NULL;
@@ -2386,7 +2354,7 @@ static void ax_home_drc_cb(void *arg) {
     hax_peaks(1, w);
     uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
-    if (nch >= 2 && nsmp == WR_AUD_BLOCK && plausible_ptr(chs[0]) && plausible_ptr(chs[1])) {
+    if (nch >= 2 && nsmp <= WR_AUD_BLOCK && plausible_ptr(chs[0]) && plausible_ptr(chs[1])) {
         const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
         const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
         for (uint32_t i = 0; i < nsmp; i++) {
@@ -2395,7 +2363,7 @@ static void ax_home_drc_cb(void *arg) {
         }
         s_hdrc_seq++;
     }
-    if (s_home_audio_on && s_streams[1].wanted) aring_put(&s_ar_hdrc, w);
+    if (s_home_audio_on && s_streams[1].wanted) aring_put(&s_ar_hdrc, w, NULL);
 }
 
 static void ax_home_cb(void *arg) {
@@ -2407,23 +2375,14 @@ static void ax_home_cb(void *arg) {
     hax_peaks(0, w);
     uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
-    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
+    if (nch < 2 || nch > 8 || nsmp < 32u || nsmp > 1024u || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
         s_hax_bad++;
         return;
     }
     if (!s_home_audio_on) return;
-    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
-    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
-    uint32_t wpos    = s_haud_w;
-    int16_t *dst     = &s_haud_ring[(wpos % WR_HAUD_FRAMES) * 2];
-    bool add_drc     = s_hdrc_seq != s_hdrc_used; /* a fresh GamePad block since the last TV block */
-    s_hdrc_used      = s_hdrc_seq;
-    for (uint32_t i = 0; i < nsmp; i++) {
-        dst[i * 2]     = sat16(l[i] + (add_drc ? s_hdrc_block[i * 2] : 0));
-        dst[i * 2 + 1] = sat16(r[i] + (add_drc ? s_hdrc_block[i * 2 + 1] : 0));
-    }
-    s_haud_time[(wpos / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] = OSGetTime();
-    __atomic_store_n(&s_haud_w, wpos + nsmp, __ATOMIC_RELEASE);
+    bool add_drc = s_hdrc_seq != s_hdrc_used && nsmp <= WR_AUD_BLOCK; /* a fresh GamePad block since the last one */
+    s_hdrc_used  = s_hdrc_seq;
+    aring_put(&s_ar_htv, w, add_drc ? s_hdrc_block : NULL);
 }
 
 /* Runs in the HOME Menu process (from our swap hook). Function pointers are resolved there, per process. */
@@ -2469,36 +2428,6 @@ static void home_audio_tick(void) {
     }
 }
 
-/* Writer: same as audio_flush, for the HOME ring. */
-static bool home_audio_flush(bool all) {
-    if (!s_seg_open) return false;
-    uint32_t w = __atomic_load_n(&s_haud_w, __ATOMIC_ACQUIRE), r = s_haud_r;
-    if (w - r > WR_HAUD_FRAMES - WR_AUD_BLOCK * 4u) {
-        uint32_t nr = w - WR_HAUD_FRAMES / 2u;
-        nr -= nr % WR_AUD_BLOCK;
-        s_aud_dropped += nr - r;
-        r = nr;
-    }
-    uint32_t avail = w - r;
-    if (avail > WR_AUD_FLUSH) avail = WR_AUD_FLUSH;
-    if (avail == 0 || (!all && avail < WR_AUD_FLUSH)) {
-        s_haud_r = r;
-        return false;
-    }
-    uint8_t *h = s_fs_small;
-    memset(h, 0, 64);
-    memcpy(h, "AUDI", 4);
-    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(s_haud_time[(r / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] - s_rec_start));
-    put_be32(h + 8, avail);
-    put_be32(h + 12, 2);
-    stage_write(h, 16, false);
-    uint32_t start = r % WR_HAUD_FRAMES, first = avail;
-    if (start + first > WR_HAUD_FRAMES) first = WR_HAUD_FRAMES - start;
-    stage_write((const uint8_t *) &s_haud_ring[start * 2], first * 4u, false);
-    if (first < avail) stage_write((const uint8_t *) &s_haud_ring[0], (avail - first) * 4u, false);
-    s_haud_r = r + avail;
-    return true;
-}
 
 static void audio_probe_remove(void) {
     if (s_ax_installed && s_ax_regcb) {
@@ -2546,7 +2475,7 @@ static void audio_probe_tick(OSTime now) {
         s_ax_regcb(AX_DEVICE_TYPE_DRC, ax_drc_cb);
     }
     wr_log("audio: calls/s=%u bad=%u (layout %08X) captured=%u dropped=%u peaks=%d %d %d %d %d %d",
-           s_ax_calls / (secs ? secs : 1), s_aud_bad, s_aud_bad_layout, s_aud_w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
+           s_ax_calls / (secs ? secs : 1), s_aud_bad, s_aud_bad_layout, s_ar_tv.w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
            s_aud_peak[4], s_aud_peak[5]);
     for (int c = 0; c < 6; c++) s_aud_peak[c] = 0;
     s_ax_calls = 0;
@@ -2608,12 +2537,9 @@ static void reset_for_new_process(void) {
     s_ax_installed = false;
     s_ax_prev = NULL;
     s_aud_on = false;
-    s_aud_w = s_aud_r = 0;
-    s_aud_ring = NULL;
-    s_aud_time = NULL;
-    s_ar_drc.ring = NULL;
-    s_ar_drc.time = NULL;
-    s_ar_drc.w = s_ar_drc.r = 0;
+    s_ar_tv.ring = s_ar_drc.ring = NULL; /* freed with the other plugin-heap buffers */
+    s_ar_tv.w = s_ar_tv.r = s_ar_tv.tn = 0;
+    s_ar_drc.w = s_ar_drc.r = s_ar_drc.tn = 0;
     s_axd_prev = NULL;
     s_ax_lib = NULL;
     s_ax_bg = false;
@@ -2726,7 +2652,7 @@ ON_APPLICATION_REQUESTS_EXIT() {
 /* HOME Menu / other foreground switches: take the audio probe out of the game's mixer while the game is in the
  * background, and log the switch (the capture itself stops anyway: the game does not render in the background). */
 ON_RELEASE_FOREGROUND() {
-    s_haud_r        = s_haud_w;
+    s_ar_htv.r      = s_ar_htv.w;
     s_ar_hdrc.r     = s_ar_hdrc.w;
     s_home_audio_on = s_cfg_home && s_sess == SESS_ON; /* the HOME Menu's audio fills the gap */
     s_ax_bg = true;
@@ -2751,7 +2677,7 @@ ON_ACQUIRED_FOREGROUND() {
     s_hb_copies[0] = s_hb_copies[1] = s_xf_done[0] = s_xf_done[1] = s_xf_dropped[0] = s_xf_dropped[1] = 0;
     s_hb_us_max = 0;
     wr_log("home audio: lib=%u installed=%d reinstalls=%u calls=%u bad=%u layout=%08X frames=%u", s_hax_lib,
-           s_hax_installed, s_hax_reinstalls, s_hax_calls, s_hax_bad, s_hax_layout, s_haud_w);
+           s_hax_installed, s_hax_reinstalls, s_hax_calls, s_hax_bad, s_hax_layout, s_ar_htv.w);
     wr_log("home audio peaks tv=%d %d %d %d %d %d drc(calls=%u layout=%08X)=%d %d %d %d", s_hax_peak[0][0],
            s_hax_peak[0][1], s_hax_peak[0][2], s_hax_peak[0][3], s_hax_peak[0][4], s_hax_peak[0][5], s_hax_drc_calls,
            s_hax_drc_layout, s_hax_peak[1][0], s_hax_peak[1][1], s_hax_peak[1][2], s_hax_peak[1][3]);
