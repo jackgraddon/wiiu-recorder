@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.8.0"
+#define WR_VERSION "v0.8.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -149,8 +149,7 @@ static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: 
  * nothing written), 2 copy + downscale only. Separates the GPU copy's cost from the CPU's in busy games. */
 static uint32_t s_dbg_stage = 0;
 static ConfigItemMultipleValuesPair s_dbg_values[] = {
-    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}, {3, "Old full-size copy"},
-    {4, "GPU test: state switch only"}, {5, "GPU test: draw, no texture"}, {6, "GPU test: draw, 8-bit target"}};
+    {0, "Off"}, {1, "Copy only"}, {2, "Copy + scale"}, {3, "Old copy"}, {4, "Ctx switch"}, {5, "No texture"}, {6, "8-bit"}};
 static void on_dbg_changed(ConfigItemMultipleValues *item, uint32_t value) {
     (void) item;
     s_dbg_stage = value;
@@ -170,15 +169,14 @@ static volatile int s_fb_wpad = -1; /* Wii Remote channel that pressed the last 
 static volatile bool s_toggle_request = false, s_save_request = false;
 
 static ConfigItemMultipleValuesPair s_fps_values[] = {{10, "10 fps"}, {15, "15 fps"}, {20, "20 fps"}};
-static ConfigItemMultipleValuesPair s_res_values[] = {{0, "Standard (TV 640x360)"},
-                                                      {1, "High (TV 960x540, GamePad 640x360)"}};
+static ConfigItemMultipleValuesPair s_res_values[] = {{0, "Standard"}, {1, "High"}};
 static ConfigItemMultipleValuesPair s_quality_values[] = {
-    {0, "Lossless"}, {1, "Smaller (slightly lossy)"}, {2, "Fast (lossy, for busy games)"}};
+    {0, "Lossless"}, {1, "Smaller"}, {2, "Fast"}};
 static ConfigItemMultipleValuesPair s_screen_values[] = {{0, "TV"}, {1, "GamePad"}, {2, "TV + GamePad"}};
-static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Same as TV"}, {2, "Half (saves SD bandwidth)"}};
+static ConfigItemMultipleValuesPair s_gp_values[] = {{1, "Full"}, {2, "Half"}};
 static ConfigItemMultipleValuesPair s_replay_values[] = {{0, "Off"}, {15, "15 s"}, {30, "30 s"}, {60, "1 min"}, {120, "2 min"}};
-static ConfigItemMultipleValuesPair s_fresh_values[] = {{0, "Full length (may overlap)"}, {1, "Start after previous clip"}};
-static ConfigItemMultipleValuesPair s_recsave_values[] = {{0, "Save a clip"}, {1, "Add a marker"}, {2, "Clip + marker"}};
+static ConfigItemMultipleValuesPair s_fresh_values[] = {{0, "Allow"}, {1, "No overlap"}};
+static ConfigItemMultipleValuesPair s_recsave_values[] = {{0, "Clip"}, {1, "Marker"}, {2, "Both"}};
 static ConfigItemMultipleValuesPair s_length_values[] = {{5, "5 min"}, {10, "10 min"}, {15, "15 min"}};
 
 static void storage_get_u32(const char *key, uint32_t *value) {
@@ -250,56 +248,56 @@ static void on_combo_changed(ConfigItemButtonCombo *item, uint32_t combo) {
 }
 
 static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) {
-    if (WUPSConfigItemBoolean_AddToCategory(root, "enabled", "Recorder enabled", true, s_cfg_enabled,
+    if (WUPSConfigItemBoolean_AddToCategory(root, "enabled", "Enabled", true, s_cfg_enabled,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemButtonCombo_AddToCategory(root, "combo", "Start / stop recording", DEFAULT_COMBO,
+        WUPSConfigItemButtonCombo_AddToCategory(root, "combo", "Record", DEFAULT_COMBO,
                                                 s_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "replay", "Replay: keep the last (always records)", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "replay", "Replay buffer", 0,
                                                    index_of(s_replay_values, 5, s_cfg_replay_s), s_replay_values, 5,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemButtonCombo_AddToCategory(root, "save_combo", "Save Replay clip", DEFAULT_SAVE_COMBO,
+        WUPSConfigItemButtonCombo_AddToCategory(root, "save_combo", "Save clip", DEFAULT_SAVE_COMBO,
                                                 s_save_combo_handle, on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_combo", "Wii Remote: start / stop recording (hold 1 s)",
+        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_combo", "Wiimote record (hold)",
                                                 DEFAULT_WM_COMBO, s_wm_combo_handle,
                                                 on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_save_combo", "Wii Remote: save Replay clip (hold 1 s)",
+        WUPSConfigItemButtonCombo_AddToCategory(root, "wm_save_combo", "Wiimote save clip (hold)",
                                                 DEFAULT_WM_SAVE_COMBO, s_wm_save_combo_handle,
                                                 on_combo_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "clip_fresh", "Clips after a clip", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "clip_fresh", "Clip overlap", 0,
                                                    index_of(s_fresh_values, 2, s_cfg_clip_fresh), s_fresh_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "rec_save", "Save combo while recording", 2,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "rec_save", "Save while recording", 2,
                                                    index_of(s_recsave_values, 3, s_cfg_rec_save), s_recsave_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "screens", "Screens", 2,
                                                    index_of(s_screen_values, 3, s_cfg_screens), s_screen_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "gamepad_rate", "GamePad frame rate", 1,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "gamepad_rate", "GamePad fps", 1,
                                                    index_of(s_gp_values, 2, s_cfg_gp_div), s_gp_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "res", "Resolution (takes effect when the game restarts)", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "res", "Resolution (on restart)", 0,
                                                    index_of(s_res_values, 2, s_cfg_res), s_res_values, 2,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 2,
                                                    index_of(s_quality_values, 3, s_cfg_quality), s_quality_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Max length", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "buttons", "Record GamePad button presses", true, s_cfg_buttons,
+        WUPSConfigItemBoolean_AddToCategory(root, "buttons", "Record inputs", true, s_cfg_buttons,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Prepare SD card when a game starts", false,
+        WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Pre-warm SD", false,
                                             s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Save debug log to SD card", false, s_cfg_sdlog,
+        WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Debug log", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Debug: speed test (until reboot)", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Speed test", 0,
                                                    index_of(s_dbg_values, 7, s_dbg_stage), s_dbg_values, 7,
                                                    on_dbg_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
+        WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "SD speed test",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
+        WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset settings", false,
                                             false, on_reset_changed) != WUPSCONFIG_API_RESULT_SUCCESS) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }

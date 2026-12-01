@@ -26,11 +26,11 @@ recording; that part is copied in the background, so the clip takes a little lon
 
 - The save combo also works while the HOME Menu is open (the clip is confirmed when you return to the game).
 - You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
-- **Save combo during a recording** (setting): *Save a clip*, *Add a marker*, or *Clip + marker* (default). With
+- **Save while recording** (setting): *Clip*, *Marker*, or *Both* (default). With
   Replay off, the save combo always adds a marker during a recording. Markers cost nothing on the console; convert
   with `--markers` (or `--markers=20` for 20 s) to also cut a clip ending 2 s after each marker.
-- **Clips after a clip** (setting): *Full length* lets a clip overlap the previous one (the overlap is copied);
-  *Start after previous clip* begins each clip where the last one ended, so nothing is ever copied.
+- **Clip overlap** (setting): *Allow* lets a clip overlap the previous one (the overlap is copied);
+  *No overlap* begins each clip where the last one ended, so nothing is ever copied.
 - A clip always covers the full Replay length, even if part of it is already in an earlier clip or in a running
   recording: those parts are copied (only then does saving cause extra SD writes, up to ~150 MB for 30 s of both
   screens), everything else is moved instantly.
@@ -46,31 +46,35 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 
 ## Settings (WUPS menu: L + DPAD-DOWN + MINUS → wiiu-recorder)
 
-| Setting | Options | Default |
-|---|---|---|
-| Recorder enabled | on / off | on |
-| Replay: keep the last | Off / 15 s / 30 s / 1 min / 2 min | Off |
-| Save Replay clip | any button combo | L + right stick click |
-| Wii Remote: start / stop recording | any combo, held 1 s | hold 1 + 2 + D-pad Down |
-| Wii Remote: save Replay clip | any combo, held 1 s | hold 1 + 2 |
-| Clips after a clip | Full length (may overlap) / Start after previous clip | Full length |
-| Save combo while recording | Save a clip / Add a marker / Clip + marker | Clip + marker |
-| Screens | TV / GamePad / TV + GamePad | TV + GamePad |
-| GamePad frame rate | Same as TV / Half | Half |
-| Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |
-| Prepare SD card when a game starts | on / off: does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | off |
-| Start / stop recording | any button combo | R + right stick click |
-| Frame rate | 10 / 15 / 20 fps | 15 fps |
-| Quality | Lossless / Smaller (slightly lossy) | Lossless |
-| Stop recording after | 5 / 10 / 15 min | 10 min |
-| Save debug log to SD card | on / off: writes `sd:/wiiu-recorder/wiiu-recorder.log` (useful for bug reports) | off |
-| Run SD speed test before next recording | turn on; runs once (~30 s), result shown on screen | off |
-| Reset all settings to defaults | turn on, then close the menu | off |
+Menu names are kept short (v0.8.1); this table says what each one does.
+
+| Setting | What it does | Options | Default |
+|---|---|---|---|
+| Enabled | Turns the recorder on or off | on / off | on |
+| Record | Start / stop a recording | any button combo | R + right stick click |
+| Replay buffer | Always records the last N seconds so a clip can be saved after the fact | Off / 15 s / 30 s / 1 min / 2 min | Off |
+| Save clip | Saves the Replay buffer as a clip | any button combo | L + right stick click |
+| Wiimote record (hold) | Wii Remote start / stop, held 1 s | any combo | 1 + 2 + D-pad Down |
+| Wiimote save clip (hold) | Wii Remote save clip, held 1 s | any combo | 1 + 2 |
+| Clip overlap | *Allow*: a clip is always full length (overlap with the last clip is copied); *No overlap*: it starts where the last clip ended | Allow / No overlap | Allow |
+| Save while recording | What the save combo does during a recording | Clip / Marker / Both | Both |
+| Screens | Which screens to record | TV / GamePad / TV + GamePad | TV + GamePad |
+| GamePad fps | GamePad frame rate relative to the TV | Full / Half | Half |
+| Frame rate | TV frame rate | 10 / 15 / 20 fps | 15 fps |
+| Resolution (on restart) | *Standard*: TV 640x360, GamePad 426x240. *High*: TV 960x540, GamePad 640x360 (lighter games only: MK8 races drop ~half the TV frames). Applies from the next game start | Standard / High | Standard |
+| Quality | *Fast*: 4:2:0 lossy, quickest (best for busy games). *Smaller*: lossless minus 1 bit/channel. *Lossless*: exact | Lossless / Smaller / Fast | Fast |
+| Max length | Stops a recording after this long | 5 / 10 / 15 min | 10 min |
+| Record inputs | Stores GamePad buttons/sticks with each frame (drawn with `--buttons`) | on / off | on |
+| Pre-warm SD | Does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | on / off | off |
+| Debug log | Writes `sd:/wiiu-recorder/wiiu-recorder.log` (useful for bug reports) | on / off | off |
+| Speed test | Diagnostic: turns off parts of the capture pipeline; resets on reboot | Off / Copy only / Copy + scale / Old copy / Ctx switch / No texture / 8-bit | Off |
+| SD speed test | Runs once before the next recording (~30 s), result shown on screen | turn on | off |
+| Reset settings | Resets everything to defaults when the menu closes | turn on | off |
 
 ## About the SD card
 
 - The first ~20 MB written in a session go slowly on the cards tested, so the first recording after a game starts
-  warms the card up by writing and deleting a 20 MB scratch file (or turn on "Prepare SD card when a game starts").
+  warms the card up by writing and deleting a 20 MB scratch file (or turn on "Pre-warm SD").
   That is negligible wear; recording itself writes ~200–250 MB a minute for both screens, like any video recorder.
 - Use a decent card with free space. If the console loses power mid-recording, the file is cut short but the frames
   before that still convert.
