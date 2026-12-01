@@ -571,3 +571,10 @@ and re-chains it.
   **silent** (peak 0–37), while game audio around them is normal (peaks 5000–11500). So the tap ran but the HOME
   Menu's sound is not in TV channels 0/1. v0.5.7 logs per-channel peaks for the TV and GamePad (DRC) devices in HOME.
   HOME capture is no longer a setting (always on): a recording should not stop at the pause menu.
+
+## v0.5.7 test: UDP log lost (2026-11-30)
+
+The whole 16:25–16:27 game session's UDP lines (including the HOME audio probe) never arrived except "session
+closed", so the probe result is unknown. The save-clip combo pressed inside HOME never reached the game (expected:
+it is handled on the game's thread). v0.5.8 also writes every log line to `sd:/wiiu-recorder/wiiu-recorder.log`
+(ring in plugin memory, appended by the writer every 5 s and at session close).

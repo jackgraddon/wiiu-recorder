@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.7"
+#define WR_VERSION "v0.5.8"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -82,14 +82,33 @@ static void log_init_for_process(void) {
     s_key_title    = OSGetTitleID();
 }
 
+/* Every log line also goes into a ring in plugin memory that the writer appends to sd:/wiiu-recorder/wiiu-recorder.log
+ * (v0.5.8: a whole session's UDP log lines were lost, and UDP was the only record). It is filled from any thread and
+ * any process, so the HOME Menu can log too. */
+#define WR_LOGBUF 32768u
+static char s_logbuf[WR_LOGBUF];
+static volatile uint32_t s_log_w = 0, s_log_r = 0;
+
+static void logbuf_put(const char *line) {
+    char stamp[24];
+    uint64_t ms = OSTicksToMilliseconds(OSGetTime());
+    int n       = snprintf(stamp, sizeof(stamp), "%llu.%03u ", (unsigned long long) (ms / 1000u), (unsigned) (ms % 1000u));
+    size_t len  = strlen(line);
+    uint32_t need = (uint32_t) n + (uint32_t) len + 1u;
+    uint32_t at   = __atomic_fetch_add(&s_log_w, need, __ATOMIC_ACQ_REL);
+    for (uint32_t i = 0; i < (uint32_t) n; i++) s_logbuf[(at + i) % WR_LOGBUF] = stamp[i];
+    for (uint32_t i = 0; i < len; i++) s_logbuf[(at + (uint32_t) n + i) % WR_LOGBUF] = line[i];
+    s_logbuf[(at + need - 1u) % WR_LOGBUF] = '\n';
+}
+
 static void wr_log(const char *fmt, ...) {
-    if (!s_module_ready && !s_udp_ready) return;
     char line[224];
     va_list args;
     va_start(args, fmt);
     vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
-    WHBLogPrintf("[wiiu-recorder] %s\n", line);
+    logbuf_put(line);
+    if (s_module_ready || s_udp_ready) WHBLogPrintf("[wiiu-recorder] %s\n", line);
 }
 
 /* ============================================================================================================
@@ -1247,6 +1266,8 @@ static void finish_manual(void) {
     s_saved_event   = 1;
 }
 
+static void log_flush(bool force);
+
 static void session_close(void) {
     for (int i = 0; i < 400 && copies_pending(); i++) OSSleepTicks(OSMillisecondsToTicks(10)); /* <= 4 s */
     seg_close();
@@ -1257,6 +1278,7 @@ static void session_close(void) {
     s_close_req = false;
     __atomic_store_n(&s_file_open, false, __ATOMIC_RELEASE);
     wr_log("session closed frames=%u bytes=%llu", s_written, (unsigned long long) s_wr_bytes);
+    log_flush(true);
 }
 
 static void write_slot(ring_slot_t *slot) {
@@ -1292,10 +1314,43 @@ static bool pipeline_idle(void) {
     return ring_used() == 0 && !s_enc_busy[0] && !s_enc_busy[1];
 }
 
+/* Append pending log text to sd:/wiiu-recorder/wiiu-recorder.log (writer thread only). Starts a new file when it
+ * passes 1 MB. */
+static OSTime s_log_flushed = 0;
+
+static void log_flush(bool force) {
+    OSTime now = OSGetTime();
+    uint32_t w = __atomic_load_n(&s_log_w, __ATOMIC_ACQUIRE), r = s_log_r;
+    if (w == r || !s_fs_client || (!force && OSTicksToSeconds(now - s_log_flushed) < 5)) return;
+    s_log_flushed = now;
+    if (w - r > WR_LOGBUF) r = w - WR_LOGBUF; /* overwritten: keep the newest */
+    FSFileHandle fh = 0;
+    FSStat st;
+    const char *mode = "a";
+    if (FSGetStat(s_fs_client, s_fs_block, WR_SD_DIR "/wiiu-recorder.log", &st, FS_ERROR_FLAG_ALL) == FS_STATUS_OK &&
+        st.size > 1024u * 1024u) {
+        mode = "w";
+    }
+    if (FSOpenFile(s_fs_client, s_fs_block, WR_SD_DIR "/wiiu-recorder.log", mode, &fh, FS_ERROR_FLAG_ALL) !=
+        FS_STATUS_OK) {
+        return;
+    }
+    static char chunk[4096] __attribute__((aligned(64)));
+    while (r != w) {
+        uint32_t n = w - r > sizeof(chunk) ? (uint32_t) sizeof(chunk) : w - r;
+        for (uint32_t i = 0; i < n; i++) chunk[i] = s_logbuf[(r + i) % WR_LOGBUF];
+        FSWriteFile(s_fs_client, s_fs_block, (uint8_t *) chunk, 1, n, fh, 0, FS_ERROR_FLAG_ALL);
+        r += n;
+    }
+    FSCloseFile(s_fs_client, s_fs_block, fh, FS_ERROR_FLAG_ALL);
+    s_log_r = r;
+}
+
 static int writer_main(int argc, void *argv) {
     (void) argc;
     (void) argv;
     while (!s_stop_threads) {
+        log_flush(false);
         if (s_open_req && !s_file_open) {
             s_open_req = false;
             session_open();
