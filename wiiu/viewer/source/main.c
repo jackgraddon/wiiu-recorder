@@ -344,7 +344,7 @@ static void draw_library(int sel, int top_row) {
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
-    if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) return 1;
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0) return 1;
     SDL_Window *win = SDL_CreateWindow("Recorder Viewer", 0, 0, SCREEN_W, SCREEN_H, 0);
     s_ren           = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     void *font_data = NULL;

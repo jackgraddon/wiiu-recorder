@@ -49,7 +49,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.8"
+#define WR_VERSION "v0.6.9"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2123,6 +2123,29 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
 static void audio_probe_tick(OSTime now);
 static void home_audio_tick(void);
 
+/* v0.6.9: the game's own frame rate, logged every 10 s whether or not we record, so the recorder's cost shows up
+ * as a difference: average fps, frames slower than 1/20 s (visible stutter), and the longest frame. */
+static void game_fps_tick(OSTime now) {
+    static OSTime start, last;
+    static uint32_t swaps, slow, worst_us;
+    if (last) {
+        uint32_t us = (uint32_t) OSTicksToMicroseconds(now - last);
+        if (us > 50000u) slow++;
+        if (us > worst_us) worst_us = us;
+    }
+    last = now;
+    if (!start) start = now;
+    swaps++;
+    uint64_t span = OSTicksToMicroseconds(now - start);
+    if (span >= 10000000u) {
+        uint32_t fps10 = (uint32_t) ((uint64_t) swaps * 10000000u / span); /* fps x 10 */
+        wr_log("game fps=%u.%u slow_frames=%u worst_ms=%u session=%d", fps10 / 10u, fps10 % 10u, slow,
+               worst_us / 1000u, (int) s_sess);
+        start = now;
+        swaps = slow = worst_us = 0;
+    }
+}
+
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
     if (foreign_process()) {
@@ -2136,7 +2159,9 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
         }
         return;
     }
-    audio_probe_tick(OSGetTime());
+    OSTime now = OSGetTime();
+    audio_probe_tick(now);
+    game_fps_tick(now);
     for (uint32_t i = 0; i < 2; i++) {
         for (uint32_t k = 0; k < 2; k++) {
             copy_buf_t *b = &s_streams[i].bufs[k];
