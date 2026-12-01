@@ -542,6 +542,8 @@ static void idle_audio(int on) {
     }
 }
 
+static volatile int s_quit; /* SDL_QUIT seen (HOME -> Close): stop drawing at once and exit */
+
 static void play_recording(const rec_t *r) {
     static char parts[256][32];
     player_t p;
@@ -556,7 +558,10 @@ static void play_recording(const rec_t *r) {
     for (;;) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
-            if (ev.type == SDL_QUIT) goto out;
+            if (ev.type == SDL_QUIT) {
+                s_quit = 1;
+                goto out;
+            }
         VPADStatus vs;
         VPADReadError err;
         if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) == 1 && err == VPAD_READ_SUCCESS) {
@@ -692,7 +697,8 @@ int main(int argc, char **argv) {
     while (running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
-            if (ev.type == SDL_QUIT) running = 0;
+            if (ev.type == SDL_QUIT) s_quit = 1;
+        if (s_quit) break; /* drawing after the system has asked us to quit crashes on the Wii U */
         VPADStatus vs;
         VPADReadError err;
         if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) == 1 && err == VPAD_READ_SUCCESS) {
@@ -701,7 +707,10 @@ int main(int argc, char **argv) {
             if (t & (VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT)) sel--;
             if (t & (VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN)) sel += COLS;
             if (t & (VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP)) sel -= COLS;
-            if ((t & VPAD_BUTTON_A) && sel < s_nrecs) play_recording(&s_recs[sel]);
+            if ((t & VPAD_BUTTON_A) && sel < s_nrecs) {
+                play_recording(&s_recs[sel]);
+                if (s_quit) break;
+            }
             if (t & VPAD_BUTTON_PLUS) {
                 for (int i = 0; i < s_nrecs; i++)
                     for (int k = 0; k < 2; k++)
@@ -738,6 +747,17 @@ int main(int argc, char **argv) {
 #endif
     }
 
+    /* Tear down in reverse: textures, renderers, windows, audio, fonts, then SDL. */
+    for (int i = 0; i < s_nrecs; i++)
+        for (int k = 0; k < 2; k++)
+            if (s_recs[i].tex[k]) SDL_DestroyTexture(s_recs[i].tex[k]);
+    for (int k = 1; k >= 0; k--)
+        if (s_rens[k]) SDL_DestroyRenderer(s_rens[k]);
+    if (gwin) SDL_DestroyWindow(gwin);
+    if (win) SDL_DestroyWindow(win);
+    idle_audio(0);
+    TTF_CloseFont(s_small);
+    TTF_CloseFont(s_font);
     ACPFinalize();
     TTF_Quit();
     SDL_Quit();
