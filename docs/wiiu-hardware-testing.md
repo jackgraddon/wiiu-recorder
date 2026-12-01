@@ -585,3 +585,9 @@ it is handled on the game's thread). v0.5.8 also writes every log line to `sd:/w
 11539 (others 0); GamePad (DRC) mix layout `00040090` (4 ch × 144), channels 0/1 peak 12779. Re-chaining worked
 (`reinstalls=1` on the second visit, 1791 calls). The user heard HOME navigation sounds from the GamePad, not the TV.
 v0.5.9 records HOME audio as TV + GamePad mixed.
+
+## v0.5.9: HOME Menu audio works (2026-11-30)
+
+Two HOME visits (5–13 s and 17–27 s of a 30 s recording) now have sound: per-second peaks 12500–13100 during HOME
+(navigation clicks, mixed from the GamePad output), normal game audio (5000–8000) around them. Video: 102/101 and
+138/139 HOME frames per screen, 0 dropped.
