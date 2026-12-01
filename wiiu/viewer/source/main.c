@@ -533,7 +533,12 @@ static void selection_actions(void) {
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0) return 1;
+    ulog("%s: main", VIEWER_VERSION);
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0) {
+        ulog("SDL_Init/TTF_Init failed: %s", SDL_GetError());
+        return 1;
+    }
+    ulog("SDL ok");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling for thumbnails and video */
 #ifdef __WIIU__
     const Uint32 tv_flag = SDL_WINDOW_WIIU_TV_ONLY, gp_flag = SDL_WINDOW_WIIU_GAMEPAD_ONLY;
@@ -541,10 +546,13 @@ int main(int argc, char **argv) {
     const Uint32 tv_flag = 0, gp_flag = 0; /* Mac preview: two desktop windows */
 #endif
     SDL_Window *win  = SDL_CreateWindow("Recorder Viewer (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
+    ulog("tv window %p", (void *) win);
     SDL_Window *gwin = SDL_CreateWindow("Recorder Viewer (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                         854, 480, gp_flag);
+    ulog("gamepad window %p", (void *) gwin);
     g_rens[0] = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     g_rens[1] = gwin ? SDL_CreateRenderer(gwin, -1, SDL_RENDERER_ACCELERATED) : NULL; /* one vsync wait per loop */
+    ulog("renderers %p %p (%s)", (void *) g_rens[0], (void *) g_rens[1], SDL_GetError());
     if (g_rens[1]) SDL_RenderSetLogicalSize(g_rens[1], SCREEN_W, SCREEN_H); /* same 1280x720 layout, scaled */
     use_screen(0);
     void *font_data    = NULL;
@@ -553,7 +561,9 @@ int main(int argc, char **argv) {
     g_font  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 34);
     g_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 24);
     g_tiny  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 20);
+    ulog("fonts %p %p %p (%u bytes)", (void *) g_font, (void *) g_small, (void *) g_tiny, font_size);
     ACPInitialize();
+    ulog("acp ok");
     vlog("viewer %s start; renderers tv=%p gamepad=%p fonts %p %p %p", VIEWER_VERSION, (void *) g_rens[0],
          (void *) g_rens[1], (void *) g_font, (void *) g_small, (void *) g_tiny);
     idle_audio(1);

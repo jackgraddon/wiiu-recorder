@@ -7,6 +7,8 @@
 #include <string.h>
 #include <vpad/input.h>
 #ifdef __WIIU__
+#include <whb/log.h>
+#include <whb/log_udp.h>
 #include <SDL_syswm.h>
 #include <SDL_system.h>
 #endif
@@ -31,7 +33,32 @@ static uint64_t s_log_t0;
 
 /* Opened, appended and closed for every line: on the Wii U a file's size is only updated when it is closed, so a
  * log kept open is empty after a freeze and a hard power-off (v0.5.1). */
+/* Also broadcast over UDP port 4405 (tools/wiiu/udp_log_listener.py), from the first line of main(): the file log
+ * can't record a freeze during start-up. ulog() is UDP only (no SD access). */
+void ulog(const char *fmt, ...) {
+    char line[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+#ifdef __WIIU__
+    static int udp;
+    if (!udp) udp = WHBLogUdpInit() ? 1 : -1;
+    WHBLogPrintf("viewer: %s", line);
+#else
+    if (getenv("VIEWER_ULOG")) fprintf(stderr, "viewer: %s\n", line);
+#endif
+}
+
 void vlog(const char *fmt, ...) {
+    {
+        char line[300];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(line, sizeof line, fmt, ap);
+        va_end(ap);
+        ulog("%s", line);
+    }
     if (s_log_state < 0) return;
     if (s_log_state == 0) {
         s_log_t0 = SDL_GetTicks64();
