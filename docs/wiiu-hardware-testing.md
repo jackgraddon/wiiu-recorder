@@ -545,3 +545,11 @@ copy buffers fit), downscale ≤ 10 ms. **GamePad: every HOME frame recorded** (
 31) stopped consuming while the game was in the background, while the core-2 GamePad encoder kept going. v0.5.2 lets
 either encoder take either screen's HOME frame. Session closed cleanly on game exit from HOME.
 - The v0.5.1 GamePad video shows the HOME Menu ("Suspended Software", Friend List, Miiverse, …) in the middle of the recording: `screenshots/wiiu/v0.5.1-home-menu-gamepad.png`.
+
+## v0.5.3 (2026-11-30)
+
+- **HOME Menu video now complete on both screens:** two HOME visits, TV 84/84 and 81/81 HOME frames encoded,
+  GamePad the same, 0 dropped (v0.5.2's shared encoder fix).
+- **Wii Remote combos did nothing.** Likely cause per the WUPS docs: non-observer combos that overlap are inactive
+  (CONFLICT) — "1+2" overlaps "1+2+Down". v0.5.4 makes them observers, suppresses the clip when the same hold was
+  1+2+Down, and logs every combo's status when a game starts.

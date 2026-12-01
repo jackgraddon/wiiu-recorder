@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.3"
+#define WR_VERSION "v0.5.4"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -102,6 +102,10 @@ static void wr_log(const char *fmt, ...) {
 #define DEFAULT_WM_COMBO      (WUPS_BUTTON_COMBO_BUTTON_1 | WUPS_BUTTON_COMBO_BUTTON_2 | WUPS_BUTTON_COMBO_BUTTON_DOWN)
 #define DEFAULT_WM_SAVE_COMBO (WUPS_BUTTON_COMBO_BUTTON_1 | WUPS_BUTTON_COMBO_BUTTON_2)
 #define WM_HOLD_MS            1000u
+/* v0.5.3's Wii Remote combos never fired: a non-observer combo is inactive when it overlaps another one, and "1+2"
+ * overlaps "1+2+Down" (one contains the other). They are now observers (no conflict check), and a Wii Remote clip
+ * request is held back briefly so that holding 1+2+Down only toggles recording instead of also saving a clip. */
+#define WM_SAVE_DELAY_MS      300u
 
 static bool s_cfg_enabled      = true;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
@@ -315,8 +319,16 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
     s_toggle_request = true; /* acted on by the game thread in the GX2 hook */
 }
 
+static volatile OSTime s_wm_save_at = 0; /* pending Wii Remote clip request (see WM_SAVE_DELAY_MS) */
+
 static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_ComboHandle handle, void *ctx) {
     note_controller(by);
+    if (s_fb_wpad >= 0) {
+        s_wm_save_at = OSGetTime() + OSMillisecondsToTicks(WM_SAVE_DELAY_MS);
+        (void) handle;
+        (void) ctx;
+        return;
+    }
     (void) handle;
     (void) ctx;
     s_save_request = true;
@@ -1532,6 +1544,14 @@ static void manual_stop(const char *why) {
  * frames should be captured. */
 static bool update_recording_state(OSTime now) {
     wiimote_rumble_tick(now);
+    if (s_wm_save_at) {
+        if (s_toggle_request) {
+            s_wm_save_at = 0; /* the same hold was 1+2+Down: record only */
+        } else if (now >= s_wm_save_at) {
+            s_wm_save_at   = 0;
+            s_save_request = true;
+        }
+    }
     if (s_toggle_request) {
         s_toggle_request = false;
         if (!s_cfg_enabled) {
@@ -2154,10 +2174,10 @@ INITIALIZE_PLUGIN() {
     WUPSButtonCombo_ComboStatus st3 = WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS, st4 = st3;
     WUPSButtonCombo_Error be3 = WUPSButtonComboAPI_AddButtonComboHoldEx(
         "wiiu-recorder: record (Wii Remote)", WUPS_BUTTON_COMBO_CONTROLLER_WPAD, (WUPSButtonCombo_Buttons) s_cfg_wm_combo,
-        WM_HOLD_MS, on_record_combo, NULL, false, &s_wm_combo_handle, &st3);
+        WM_HOLD_MS, on_record_combo, NULL, true, &s_wm_combo_handle, &st3);
     WUPSButtonCombo_Error be4 = WUPSButtonComboAPI_AddButtonComboHoldEx(
         "wiiu-recorder: save clip (Wii Remote)", WUPS_BUTTON_COMBO_CONTROLLER_WPAD,
-        (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo, WM_HOLD_MS, on_save_combo, NULL, false, &s_wm_save_combo_handle,
+        (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo, WM_HOLD_MS, on_save_combo, NULL, true, &s_wm_save_combo_handle,
         &st4);
     wr_log("%s loaded config=%d combos=%d/%d/%d/%d status=%d/%d/%d/%d replay_s=%u", WR_VERSION, cs, be, be2, be3, be4,
            status, status2, st3, st4, s_cfg_replay_s);
@@ -2192,6 +2212,13 @@ ON_APPLICATION_START() {
     }
     s_patched_game = ok;
     wr_log("game 0x%016llX hooks=%d", (unsigned long long) title, ok ? 1 : 0);
+    WUPSButtonCombo_ComboStatus cs[4] = {0, 0, 0, 0};
+    WUPSButtonComboAPI_GetButtonComboStatus(s_combo_handle, &cs[0]);
+    WUPSButtonComboAPI_GetButtonComboStatus(s_save_combo_handle, &cs[1]);
+    WUPSButtonComboAPI_GetButtonComboStatus(s_wm_combo_handle, &cs[2]);
+    WUPSButtonComboAPI_GetButtonComboStatus(s_wm_save_combo_handle, &cs[3]);
+    wr_log("combo status (1 valid, 2 conflict): record=%d clip=%d wiimote record=%d wiimote clip=%d", cs[0], cs[1],
+           cs[2], cs[3]);
 }
 
 ON_APPLICATION_REQUESTS_EXIT() {
