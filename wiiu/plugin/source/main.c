@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.5"
+#define WR_VERSION "v0.7.6"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -137,7 +137,7 @@ static void wr_log(const char *fmt, ...) {
 
 static bool s_cfg_enabled      = true;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
-static uint32_t s_cfg_quality  = 0;   /* 0 lossless (q565), 1 smaller (q565 after dropping 1 low bit/channel) */
+static uint32_t s_cfg_quality  = 2;   /* 0 lossless (q565), 1 smaller (q565, 1 low bit/channel dropped), 2 fast (c420; default since v0.7.6) */
 static uint32_t s_cfg_max_min  = 10;  /* auto-stop after this many minutes */
 static uint32_t s_cfg_combo    = DEFAULT_COMBO;
 static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
@@ -275,7 +275,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "fps", "Frame rate", 1, index_of(s_fps_values, 3, s_cfg_fps),
                                                    s_fps_values, 3, on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 0,
+        WUPSConfigItemMultipleValues_AddToCategory(root, "quality", "Quality", 2,
                                                    index_of(s_quality_values, 3, s_cfg_quality), s_quality_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
@@ -304,7 +304,7 @@ static void config_closed(void) {
         s_reset_requested = false;
         s_cfg_enabled     = true;
         s_cfg_fps         = 15;
-        s_cfg_quality     = 0;
+        s_cfg_quality     = 2;
         s_cfg_max_min     = 10;
         s_cfg_combo       = DEFAULT_COMBO;
         s_cfg_screens     = 2;

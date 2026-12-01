@@ -1,4 +1,4 @@
-/* wiiu-recorder Viewer v0.2: library screen and player.
+/* wiiu-recorder Viewer v0.3: library screen and player (TV and GamePad videos on their own screens).
  *
  * Lists the recordings the plugin wrote to sd:/wiiu-recorder/ (newest first) with a thumbnail, the game's name,
  * date, length and a "clip" badge for Replay clips. Thumbnails and lengths are made here, not by the plugin: on
@@ -51,7 +51,7 @@ typedef struct {
     int clip;
     int has_thumb;
     uint16_t thumb[THUMB_W * THUMB_H];
-    SDL_Texture *tex;
+    SDL_Texture *tex[2]; /* per screen: each renderer has its own textures */
 } rec_t;
 
 static rec_t *s_recs;
@@ -281,7 +281,14 @@ static void scan_library(void (*progress)(int done, int total)) {
 
 /* ---- drawing ------------------------------------------------------------------------------------------------ */
 
-static SDL_Renderer *s_ren;
+/* v0.3: one window and renderer per screen (TV, GamePad), so the player can show each its own video. The library
+ * draws the same page on both. s_ren is the renderer being drawn; s_scr its index. */
+static SDL_Renderer *s_rens[2], *s_ren;
+static int s_scr;
+static void use_screen(int i) {
+    s_scr = i;
+    s_ren = s_rens[i];
+}
 static TTF_Font *s_font, *s_small;
 
 static void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w) {
@@ -305,12 +312,16 @@ static void fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
 static const SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK = {20, 20, 28, 255};
 
 static void draw_progress(int done, int total) {
-    SDL_SetRenderDrawColor(s_ren, 24, 26, 34, 255);
-    SDL_RenderClear(s_ren);
-    char msg[64];
-    snprintf(msg, sizeof msg, "Reading recordings... %d / %d", done, total);
-    text(s_font, msg, GRID_X, GRID_Y, WHITE, SCREEN_W);
-    SDL_RenderPresent(s_ren);
+    for (int i = 0; i < 2; i++) {
+        if (!s_rens[i]) continue;
+        use_screen(i);
+        SDL_SetRenderDrawColor(s_ren, 24, 26, 34, 255);
+        SDL_RenderClear(s_ren);
+        char msg[64];
+        snprintf(msg, sizeof msg, "Reading recordings... %d / %d", done, total);
+        text(s_font, msg, GRID_X, GRID_Y, WHITE, SCREEN_W);
+        SDL_RenderPresent(s_ren);
+    }
 }
 
 static void draw_library(int sel, int top_row) {
@@ -330,13 +341,13 @@ static void draw_library(int sel, int top_row) {
         int x = GRID_X + (i % COLS) * (TILE_W + 16), y = GRID_Y + (i / COLS - top_row) * TILE_H;
         if (i == sel) fill(x - 5, y - 5, TILE_W + 10, 176, 90, 160, 255); /* outline around the thumbnail */
         fill(x, y, TILE_W, 166, 0, 0, 0);
-        if (r->has_thumb && !r->tex) {
-            r->tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
-            if (r->tex) SDL_UpdateTexture(r->tex, NULL, r->thumb, THUMB_W * 2);
+        if (r->has_thumb && !r->tex[s_scr]) {
+            r->tex[s_scr] = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
+            if (r->tex[s_scr]) SDL_UpdateTexture(r->tex[s_scr], NULL, r->thumb, THUMB_W * 2);
         }
-        if (r->tex) {
+        if (r->tex[s_scr]) {
             SDL_Rect dst = {x, y, TILE_W, 166};
-            SDL_RenderCopy(s_ren, r->tex, NULL, &dst);
+            SDL_RenderCopy(s_ren, r->tex[s_scr], NULL, &dst);
         }
         if (r->clip) {
             fill(x + 8, y + 8, 56, 28, 230, 180, 40);
@@ -358,8 +369,10 @@ static void draw_library(int sel, int top_row) {
     text(s_small, "A Play     + Rescan     HOME Exit", GRID_X, SCREEN_H - FOOTER_H + 13, GREY, SCREEN_W);
 }
 
-/* ---- player (v0.2) -------------------------------------------------------------------------------------------
- * Plays the TV stream of a recording with its TV audio, reading the parts in order straight from the SD card.
+/* ---- player (v0.2; GamePad stream v0.3) -------------------------------------------------------------------------
+ * Plays the TV stream of a recording on the TV and its GamePad stream on the GamePad (the TV video on both when the
+ * recording has no GamePad stream), with the TV audio, reading the parts in order straight from the SD card.
+ * GamePad frames are shown as they are read, at most one TV frame interval early.
  * A pause/play, L/R back/forward one part (5 s), B back to the library. Frames are shown when their capture
  * time comes up on the playback clock; audio is queued to SDL as its records are read. */
 typedef struct {
@@ -372,6 +385,10 @@ typedef struct {
     uint8_t *buf;
     uint32_t buf_cap;
     SDL_Texture *tex;
+    uint32_t gp_w, gp_h;        /* GamePad stream (0 = none) */
+    uint16_t *gframe;
+    SDL_Texture *gtex;          /* on the GamePad renderer */
+    SDL_Texture *mirror;        /* GamePad copy of the TV video when there is no GamePad stream */
     SDL_AudioDeviceID audio;
     uint32_t audio_rate;
     int have_pending;           /* a FRAM header read but not yet due */
@@ -401,11 +418,31 @@ static int player_open_part(player_t *p, int k) {
         p->tv_w  = w;
         p->tv_h  = hh;
         p->frame = calloc(w * hh, 2);
-        p->tex   = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, w, hh);
+        p->tex   = SDL_CreateTexture(s_rens[0], SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, w, hh);
+    }
+    uint32_t gw = be32(h + 24), gh = be32(h + 28); /* v3 header: GamePad size, 0 when not recorded */
+    if (gw * gh > 1280u * 720u || (gw | gh) & 1u) gw = gh = 0;
+    if (gw && s_rens[1] && (!p->gframe || gw != p->gp_w || gh != p->gp_h)) {
+        free(p->gframe);
+        if (p->gtex) SDL_DestroyTexture(p->gtex);
+        p->gp_w   = gw;
+        p->gp_h   = gh;
+        p->gframe = calloc(gw * gh, 2);
+        p->gtex   = SDL_CreateTexture(s_rens[1], SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, gw, gh);
     }
     p->part         = k;
     p->have_pending = 0;
     return 1;
+}
+
+/* One frame record's payload into `frame` (w x h, keeps the previous frame for XOR-RLE deltas) and its texture. */
+static void decode_into(const uint8_t *in, uint32_t size, uint32_t flags, uint16_t *frame, uint32_t w, uint32_t h,
+                        SDL_Texture *tex) {
+    uint32_t codec = (flags >> 8) & 0xFF, key = flags & 1u, n = w * h;
+    int rc = codec == 0   ? codec_xrle_decode(in, size, frame, n, (int) key)
+             : codec == 3 ? codec_c420_decode(in, size, frame, h, w)
+                          : codec_q565_decode(in, size, frame, n);
+    if (rc == 0 && tex) SDL_UpdateTexture(tex, NULL, frame, w * 2);
 }
 
 static int ensure_buf(player_t *p, uint32_t n) {
@@ -428,8 +465,12 @@ static int player_next_frame(player_t *p) {
         if (memcmp(h, "FRAM", 4) == 0) {
             uint8_t r[16];
             if (fread(r, 1, 16, p->f) != 16) return 0;
-            uint32_t flags = be32(h + 12), size = be32(r);
-            if (((flags >> 16) & 0xFF) != 0) {
+            uint32_t flags = be32(h + 12), size = be32(r), stream = (flags >> 16) & 0xFF;
+            if (stream == 1 && p->gtex && ensure_buf(p, size) && fread(p->buf, 1, size, p->f) == size) {
+                decode_into(p->buf, size, flags, p->gframe, p->gp_w, p->gp_h, p->gtex);
+                continue;
+            }
+            if (stream != 0) {
                 fseek(p->f, size, SEEK_CUR);
                 continue;
             }
@@ -468,13 +509,9 @@ static int player_next_frame(player_t *p) {
 }
 
 static void player_decode_pending(player_t *p) {
-    uint32_t codec = (p->pend_flags >> 8) & 0xFF, key = p->pend_flags & 1u, n = p->tv_w * p->tv_h;
     p->have_pending = 0;
     if (!ensure_buf(p, p->pend_size) || fread(p->buf, 1, p->pend_size, p->f) != p->pend_size) return;
-    int rc = codec == 0   ? codec_xrle_decode(p->buf, p->pend_size, p->frame, n, (int) key)
-             : codec == 3 ? codec_c420_decode(p->buf, p->pend_size, p->frame, p->tv_h, p->tv_w)
-                          : codec_q565_decode(p->buf, p->pend_size, p->frame, n);
-    if (rc == 0) SDL_UpdateTexture(p->tex, NULL, p->frame, p->tv_w * 2);
+    decode_into(p->buf, p->pend_size, p->pend_flags, p->frame, p->tv_w, p->tv_h, p->tex);
     p->shown_time = p->pend_time;
 }
 
@@ -555,25 +592,63 @@ static void play_recording(const rec_t *r) {
             if ((int64_t) p.pend_time > rec_now) break;
             player_decode_pending(&p);
         }
-        SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
-        SDL_RenderClear(s_ren);
-        if (p.tex) SDL_RenderCopy(s_ren, p.tex, NULL, NULL);
-        if (p.paused || p.ended) {
-            uint32_t el = (p.shown_time - p.first_time) / 1000u;
-            char bar[96];
-            snprintf(bar, sizeof bar, "%s  %u:%02u / %u:%02u    A %s   L/R -/+5 s   B Back",
-                     p.ended ? "Ended" : "Paused", el / 60000, el / 1000 % 60, r->duration_ms / 60000,
-                     r->duration_ms / 1000 % 60, p.ended ? "Replay" : "Play");
-            fill(0, SCREEN_H - 56, SCREEN_W, 56, 0, 0, 0);
-            text(s_small, bar, GRID_X, SCREEN_H - 44, WHITE, SCREEN_W);
+        for (int sc = 0; sc < 2; sc++) {
+            if (!s_rens[sc]) continue;
+            use_screen(sc);
+            SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+            SDL_RenderClear(s_ren);
+            if (sc == 1 && p.gtex) {
+                SDL_RenderCopy(s_ren, p.gtex, NULL, NULL);
+            } else if (sc == 1) { /* no GamePad stream: the TV video, mirrored from the TV's copy */
+                if (!p.mirror && p.tv_w) {
+                    p.mirror = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, p.tv_w,
+                                                 p.tv_h);
+                }
+                if (p.mirror && p.frame) {
+                    SDL_UpdateTexture(p.mirror, NULL, p.frame, p.tv_w * 2);
+                    SDL_RenderCopy(s_ren, p.mirror, NULL, NULL);
+                }
+            } else if (p.tex) {
+                SDL_RenderCopy(s_ren, p.tex, NULL, NULL);
+            }
+            if (p.paused || p.ended) {
+                uint32_t el = (p.shown_time - p.first_time) / 1000u;
+                char bar[96];
+                snprintf(bar, sizeof bar, "%s  %u:%02u / %u:%02u    A %s   L/R -/+5 s   B Back",
+                         p.ended ? "Ended" : "Paused", el / 60000, el / 1000 % 60, r->duration_ms / 60000,
+                         r->duration_ms / 1000 % 60, p.ended ? "Replay" : "Play");
+                fill(0, SCREEN_H - 56, SCREEN_W, 56, 0, 0, 0);
+                text(s_small, bar, GRID_X, SCREEN_H - 44, WHITE, SCREEN_W);
+            }
+#ifndef __WIIU__
+            /* Mac preview: VIEWER_SHOT=x.bmp with VIEWER_PLAY=n saves both screens 3 s into recording n. */
+            const char *shot = getenv("VIEWER_SHOT");
+            static int taking;
+            if (sc == 0) taking = shot && getenv("VIEWER_PLAY") && p.clock_base_rec >= 0 &&
+                                  SDL_GetTicks64() - p.clock_base_wall > 3000;
+            if (taking) {
+                int lw = 0, lh = 0;
+                SDL_GetRendererOutputSize(s_ren, &lw, &lh);
+                SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, lw, lh, 32, SDL_PIXELFORMAT_ARGB8888);
+                SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch);
+                char path[512];
+                snprintf(path, sizeof path, "%s.%s.bmp", shot, sc ? "gamepad" : "tv");
+                SDL_SaveBMP(sf, path);
+                SDL_FreeSurface(sf);
+                if (sc == 1) goto out;
+            }
+#endif
+            SDL_RenderPresent(s_ren);
         }
-        SDL_RenderPresent(s_ren);
     }
 out:
     if (p.audio) SDL_CloseAudioDevice(p.audio);
     if (p.f) fclose(p.f);
     if (p.tex) SDL_DestroyTexture(p.tex);
+    if (p.gtex) SDL_DestroyTexture(p.gtex);
+    if (p.mirror) SDL_DestroyTexture(p.mirror);
     free(p.frame);
+    free(p.gframe);
     free(p.buf);
     idle_audio(1);
 }
@@ -583,8 +658,18 @@ int main(int argc, char **argv) {
     (void) argv;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0) return 1;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling for thumbnails and video */
-    SDL_Window *win = SDL_CreateWindow("Recorder Viewer", 0, 0, SCREEN_W, SCREEN_H, 0);
-    s_ren           = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+#ifdef __WIIU__
+    const Uint32 tv_flag = SDL_WINDOW_WIIU_TV_ONLY, gp_flag = SDL_WINDOW_WIIU_GAMEPAD_ONLY;
+#else
+    const Uint32 tv_flag = 0, gp_flag = 0; /* Mac preview: two desktop windows */
+#endif
+    SDL_Window *win = SDL_CreateWindow("Recorder Viewer (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
+    SDL_Window *gwin = SDL_CreateWindow("Recorder Viewer (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                        854, 480, gp_flag);
+    s_rens[0] = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    s_rens[1] = gwin ? SDL_CreateRenderer(gwin, -1, SDL_RENDERER_ACCELERATED) : NULL; /* one vsync wait per loop */
+    if (s_rens[1]) SDL_RenderSetLogicalSize(s_rens[1], SCREEN_W, SCREEN_H); /* same 1280x720 layout, scaled */
+    use_screen(0);
     void *font_data = NULL;
     uint32_t font_size = 0;
     OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &font_data, &font_size);
@@ -597,6 +682,13 @@ int main(int argc, char **argv) {
     if (s_recs) scan_library(draw_progress);
 
     int sel = 0, top_row = 0, running = 1;
+#ifndef __WIIU__
+    if (getenv("VIEWER_PLAY") && s_nrecs) { /* Mac preview: play one recording and exit */
+        int k = atoi(getenv("VIEWER_PLAY"));
+        play_recording(&s_recs[k < s_nrecs ? k : 0]);
+        running = 0;
+    }
+#endif
     while (running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
@@ -612,7 +704,8 @@ int main(int argc, char **argv) {
             if ((t & VPAD_BUTTON_A) && sel < s_nrecs) play_recording(&s_recs[sel]);
             if (t & VPAD_BUTTON_PLUS) {
                 for (int i = 0; i < s_nrecs; i++)
-                    if (s_recs[i].tex) SDL_DestroyTexture(s_recs[i].tex);
+                    for (int k = 0; k < 2; k++)
+                        if (s_recs[i].tex[k]) SDL_DestroyTexture(s_recs[i].tex[k]);
                 scan_library(draw_progress);
                 sel = top_row = 0;
             }
@@ -622,6 +715,12 @@ int main(int argc, char **argv) {
         int row = sel / COLS;
         if (row < top_row) top_row = row;
         if (row > top_row + 1) top_row = row - 1;
+        if (s_rens[1]) { /* GamePad first: the TV's present waits for vsync */
+            use_screen(1);
+            draw_library(sel, top_row);
+            SDL_RenderPresent(s_ren);
+        }
+        use_screen(0);
         draw_library(sel, top_row);
 #ifdef __WIIU__
         SDL_RenderPresent(s_ren);
