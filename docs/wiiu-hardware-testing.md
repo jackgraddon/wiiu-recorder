@@ -591,3 +591,12 @@ v0.5.9 records HOME audio as TV + GamePad mixed.
 Two HOME visits (5–13 s and 17–27 s of a 30 s recording) now have sound: per-second peaks 12500–13100 during HOME
 (navigation clicks, mixed from the GamePad output), normal game audio (5000–8000) around them. Video: 102/101 and
 138/139 HOME frames per screen, 0 dropped.
+
+## v0.6.1 test (2026-11-30)
+
+- HOME video 133/133 frames, HOME audio on both outputs.
+- **Save combo inside HOME did nothing** (no clip folder): Aroma's button-combo callbacks are evidently not called in
+  the HOME Menu process. v0.6.3 detects the GamePad save combo in our own VPADRead hook there.
+- **Record presses during the Replay warm-up were silently ignored** ("combo ignored (session 1)" twice, ~20 s
+  after launch). v0.6.3 queues the press and starts the recording when the session is up, with a notification.
+- The SD debug log was empty for this run because the new setting defaults to off.

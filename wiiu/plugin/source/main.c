@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.2"
+#define WR_VERSION "v0.6.3"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1544,6 +1544,7 @@ static sess_t s_sess = SESS_OFF;
 static bool s_manual = false;          /* a manual recording is (being) kept */
 static OSTime s_manual_start = 0;
 static bool s_replay_failed = false;   /* don't retry Replay in this process after a failure */
+static bool s_manual_pending = false;  /* record pressed while the session was still starting */
 /* One Replay save at a time (v0.3.3: repeated presses while a slow save was copying queued several clips). The
  * dynamic notification appears immediately and turns into the result when the clip is done. */
 static OSTime s_last_save_press = 0;
@@ -1700,6 +1701,12 @@ static bool update_recording_state(OSTime now) {
             rumble(1, false);
         } else if (s_sess == SESS_ON && s_manual) {
             manual_stop("button");
+        } else if (s_sess == SESS_STARTING && !s_manual) {
+            /* v0.6.1: presses while Replay was still starting (SD warm-up) were silently ignored. Start the recording
+             * as soon as the session is up instead. */
+            s_manual_pending = true;
+            notify("wiiu-recorder: recording will start when the recorder is ready...");
+            rumble(1, false);
         } else {
             wr_log("combo ignored (session %d)", s_sess);
         }
@@ -1761,7 +1768,8 @@ static bool update_recording_state(OSTime now) {
         return false;
     case SESS_STARTING:
         if (s_file_failed) {
-            s_sess = SESS_OFF;
+            s_sess           = SESS_OFF;
+            s_manual_pending = false;
             if (!s_manual) s_replay_failed = true;
             notify("wiiu-recorder: couldn't create a file on the SD card");
             rumble(1, true);
@@ -1778,9 +1786,15 @@ static bool update_recording_state(OSTime now) {
             if (s_manual) {
                 notify("wiiu-recorder: recording started");
                 rumble(1, false);
+            } else if (s_manual_pending) {
+                s_keep_req = true; /* the queued record press */
+                s_manual   = true;
+                notify("wiiu-recorder: recording started");
+                rumble(1, false);
             } else {
                 notify("wiiu-recorder: Replay on (last %u s)", s_cfg_replay_s);
             }
+            s_manual_pending = false;
         }
         return false;
     case SESS_STOPPING:
@@ -1996,7 +2010,19 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
     VPADReadError err = VPAD_READ_SUCCESS;
     int32_t n = real_VPADRead(chan, buffers, count, outError ? outError : &err);
-    if (foreign_process()) return n;
+    if (foreign_process()) {
+        /* v0.6.1: Aroma's button-combo callbacks never fire inside the HOME Menu, so detect the save combo on the
+         * GamePad here (WUPS combo bits match VPAD bits for the GamePad's buttons). */
+        if (OSGetUPID() == 5u && chan == VPAD_CHAN_0 && n > 0 && buffers &&
+            (outError ? *outError : err) == VPAD_READ_SUCCESS && s_sess_is_on()) {
+            uint32_t combo = s_cfg_save_combo & 0x000FFFFFu;
+            if (combo && (buffers[0].hold & combo) == combo && (buffers[0].trigger & combo)) {
+                s_fb_wpad = -1;
+                process_save_press_home();
+            }
+        }
+        return n;
+    }
     if (chan == VPAD_CHAN_0 && n > 0 && buffers && (outError ? *outError : err) == VPAD_READ_SUCCESS) {
         s_pad_hold = buffers[0].hold & 0x000FFFFFu;
         float v[4] = {buffers[0].leftStick.x, buffers[0].leftStick.y, buffers[0].rightStick.x, buffers[0].rightStick.y};
@@ -2462,6 +2488,7 @@ static void reset_for_new_process(void) {
     s_copy_buf = NULL;
     s_sess = SESS_OFF;
     s_manual = s_replay_failed = false;
+    s_manual_pending = false;
     s_keep_req = s_unkeep_req = s_keeping = false;
     s_finish_pending = false;
     s_stop_note = 0;
