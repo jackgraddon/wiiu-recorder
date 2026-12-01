@@ -333,6 +333,7 @@ void present_both(void (*draw)(void *ctx), void *ctx) {
         if (!g_rens[i]) continue;
         use_screen(i);
         if (i == 1) s_nhits_new = 0;
+        g_thumb_budget = 3; /* load at most a few thumbnails per frame from the SD card */
         static int first[2] = {1, 1};
         if (first[i]) vlog("present: first draw on %s", i ? "GamePad" : "TV");
         draw(ctx);

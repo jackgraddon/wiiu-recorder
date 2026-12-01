@@ -41,9 +41,9 @@ typedef struct {
     uint32_t tv_w, tv_h, gp_w, gp_h;
     uint32_t codec;     /* of the first TV frame: 0 xrle, 1 q565, 2 q565 smaller, 3 c420 */
     uint32_t marks[MAX_MARKS], nmarks;
-    int has_thumb;
+    int has_thumb;      /* a thumbnail exists (in the cache); loaded on first draw */
     int selected;       /* select mode */
-    uint16_t thumb[THUMB_W * THUMB_H];
+    uint16_t *thumb;    /* THUMB_W x THUMB_H RGB565 once loaded (NULL before) */
     SDL_Texture *tex[2]; /* per screen: each renderer has its own textures */
 } rec_t;
 
@@ -56,6 +56,8 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew));
 int library_save_info(rec_t *r);                /* writes info.txt; 0 on failure */
 int library_delete(rec_t *r);                   /* removes the folder and its thumbnail; 0 on failure */
 int list_parts(const char *dir, char (*parts)[32], int max);
+SDL_Texture *rec_texture(rec_t *r); /* the thumbnail on the current screen's renderer; NULL until loaded */
+extern int g_thumb_budget;          /* thumbnails that may still be loaded from the SD card this frame */
 const char *codec_name(uint32_t codec);
 const char *rec_label(const rec_t *r);          /* title if set, else the game */
 int tags_has(const char *tags, const char *tag);
@@ -79,7 +81,7 @@ const char *kind_name(int k);
 int distinct_games(const char **out, int max);
 int distinct_tags(char (*out)[48], int max);
 
-#define VIEWER_VERSION "v0.5.3"
+#define VIEWER_VERSION "v0.5.4"
 
 /* ---- ui.c ------------------------------------------------------------------------------------------------------ */
 extern SDL_Renderer *g_rens[2], *g_ren;

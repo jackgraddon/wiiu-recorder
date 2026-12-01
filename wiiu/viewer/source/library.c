@@ -141,6 +141,8 @@ static int walk_part(const char *path, walk_t *w, rec_t *r, int want_thumb) {
 
 /* ---- thumbnail cache (v2, 320x180): "RWV2", duration ms, then THUMB_W x THUMB_H RGB565 ------------------------ */
 static int load_thumb(rec_t *r) {
+    if (!r->thumb) r->thumb = malloc(THUMB_W * THUMB_H * 2);
+    if (!r->thumb) return 0;
     char p[192];
     snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
     FILE *f = fopen(p, "rb");
@@ -149,7 +151,27 @@ static int load_thumb(rec_t *r) {
     int ok = fread(h, 1, 8, f) == 8 && memcmp(h, "RWV2", 4) == 0 &&
              fread(r->thumb, 2, THUMB_W * THUMB_H, f) == THUMB_W * THUMB_H;
     fclose(f);
-    return r->has_thumb = ok;
+    return ok;
+}
+
+/* Thumbnails are read from the cache when first drawn (a few per frame), not at start-up: reading all of them
+ * (115 KB each) made start-up take seconds with a large library. */
+int g_thumb_budget;
+
+SDL_Texture *rec_texture(rec_t *r) {
+    int k = g_scr;
+    if (r->tex[k] || !r->has_thumb) return r->tex[k];
+    if (!r->thumb) {
+        if (g_thumb_budget <= 0) return NULL;
+        g_thumb_budget--;
+        if (!load_thumb(r)) {
+            r->has_thumb = 0;
+            return NULL;
+        }
+    }
+    r->tex[k] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
+    if (r->tex[k]) SDL_UpdateTexture(r->tex[k], NULL, r->thumb, THUMB_W * 2);
+    return r->tex[k];
 }
 
 static void save_thumb(const rec_t *r) {
@@ -181,7 +203,7 @@ static int load_info(rec_t *r, uint32_t nparts) {
     FILE *f = fopen(p, "r");
     if (!f) return 0;
     uint32_t parts = 0;
-    int have_len   = 0;
+    int have_len = 0, have_thumb = 0;
     while (fgets(line, sizeof line, f)) {
         char *eq = strchr(line, '=');
         if (line[0] == '#' || !eq) continue;
@@ -198,6 +220,7 @@ static int load_info(rec_t *r, uint32_t nparts) {
         else if (!strcmp(k, "tv")) sscanf(v, "%ux%u", &r->tv_w, &r->tv_h);
         else if (!strcmp(k, "gamepad")) sscanf(v, "%ux%u", &r->gp_w, &r->gp_h);
         else if (!strcmp(k, "codec")) r->codec = (uint32_t) strtoul(v, NULL, 10);
+        else if (!strcmp(k, "thumb")) r->has_thumb = atoi(v) != 0, have_thumb = 1;
         else if (!strcmp(k, "markers")) {
             r->nmarks = 0;
             for (char *s = v; *s && r->nmarks < MAX_MARKS;) {
@@ -209,6 +232,7 @@ static int load_info(rec_t *r, uint32_t nparts) {
     }
     fclose(f);
     r->nparts = parts;
+    if (!have_thumb) r->has_thumb = 1; /* info.txt from v0.4-0.5.3: assume the cache has one; drawing checks */
     return have_len && parts == nparts;
 }
 
@@ -224,8 +248,9 @@ int library_save_info(rec_t *r) {
     fprintf(f, "# wiiu-recorder recording info (written by the Viewer app; read by rwu2mp4.py)\n");
     fprintf(f, "v=1\ntitle=%s\ntags=%s\nfavorite=%d\ngame=%s\ntitle_id=%s\nkind=%s\n", r->title, r->tags,
             r->favorite, r->game, tid, r->clip ? "clip" : "recording");
-    fprintf(f, "length_ms=%u\nparts=%u\nbytes=%llu\ntv=%ux%u\ngamepad=%ux%u\ncodec=%u\nmarkers=", r->duration_ms,
-            r->nparts, (unsigned long long) r->bytes, r->tv_w, r->tv_h, r->gp_w, r->gp_h, r->codec);
+    fprintf(f, "length_ms=%u\nparts=%u\nbytes=%llu\ntv=%ux%u\ngamepad=%ux%u\ncodec=%u\nthumb=%d\nmarkers=",
+            r->duration_ms, r->nparts, (unsigned long long) r->bytes, r->tv_w, r->tv_h, r->gp_w, r->gp_h, r->codec,
+            r->has_thumb);
     for (uint32_t i = 0; i < r->nmarks; i++) fprintf(f, "%s%u", i ? "," : "", r->marks[i]);
     fprintf(f, "\n");
     int ok = fclose(f) == 0;
@@ -270,10 +295,14 @@ static int mtime_cmp(const void *a, const void *b) {
 }
 
 void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
-    for (int i = 0; i < g_nrecs; i++)
+    for (int i = 0; i < g_nrecs; i++) {
         for (int k = 0; k < 2; k++)
             if (g_recs[i].tex[k]) SDL_DestroyTexture(g_recs[i].tex[k]);
+        free(g_recs[i].thumb);
+    }
     g_nrecs = 0;
+    uint64_t t0 = SDL_GetTicks64();
+    ulog("scan: start");
     DIR *d  = opendir(ROOT);
     if (!d) {
         view_rebuild();
@@ -298,6 +327,7 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
         g_nrecs++;
     }
     closedir(d);
+    ulog("scan: %d folders listed in %u ms", g_nrecs, (unsigned) (SDL_GetTicks64() - t0));
     qsort(g_recs, g_nrecs, sizeof(rec_t), mtime_cmp);
 
     /* Pass 1 (fast): finished folders, game names, info.txt and thumbnails already made. Pass 2: walk every part of
@@ -313,15 +343,15 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
         snprintf(dir, sizeof dir, "%s/%s", ROOT, r->name);
         int np = list_parts(dir, parts, 256);
         if (np == 0) continue;
+        int info_ok = load_info(r, (uint32_t) np); /* only written for finished folders with these parts */
         snprintf(p, sizeof p, "%s/%s", dir, parts[np - 1]);
-        if (!part_finished(p)) continue; /* still being written */
+        if (!info_ok && !part_finished(p)) continue; /* still being written */
         memcpy(tid, r->name, 16);
         tid[16] = 0;
         title_name(tid, r->game, sizeof r->game);
-        int info_ok  = load_info(r, (uint32_t) np);
-        int thumb_ok = load_thumb(r);
-        r->nparts    = (uint32_t) np;
-        need[keep]   = !info_ok || !thumb_ok ? (uint8_t) (1 + thumb_ok) : 0; /* 1 needs a thumbnail, 2 doesn't */
+        r->nparts    = (uint32_t) np; /* thumbnails are read from the cache when drawn */
+        need[keep]   = !info_ok ? (uint8_t) (1 + (load_thumb(r) ? 1 : 0)) : 0; /* 1 needs a thumbnail, 2 doesn't */
+        if (need[keep] == 2) r->has_thumb = 1;
         if (need[keep]) {
             nnew++;
             total_parts += (uint32_t) np;
@@ -330,6 +360,7 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
         keep++;
     }
     g_nrecs = keep;
+    ulog("scan: %d folders read in %u ms, %d new", g_nrecs, (unsigned) (SDL_GetTicks64() - t0), nnew);
     uint32_t done_parts = 0;
     for (int i = 0; i < g_nrecs && nnew; i++) {
         if (!need[i]) continue;
@@ -338,6 +369,7 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
         snprintf(dir, sizeof dir, "%s/%s", ROOT, r->name);
         int np       = list_parts(dir, parts, 256);
         int thumb_ok = need[i] == 2;
+        if (!r->thumb) r->thumb = malloc(THUMB_W * THUMB_H * 2);
         walk_t w;
         memset(&w, 0, sizeof w);
         w.codec  = -1;
@@ -348,7 +380,7 @@ void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
             snprintf(p, sizeof p, "%s/%s", dir, parts[k]);
             struct stat st;
             if (stat(p, &st) == 0) r->bytes += (uint64_t) st.st_size;
-            if (walk_part(p, &w, r, !thumb_ok && !r->has_thumb)) r->has_thumb = 1;
+            if (r->thumb && walk_part(p, &w, r, !thumb_ok && !r->has_thumb)) r->has_thumb = 1;
         }
         done_parts += (uint32_t) np;
         r->nparts      = (uint32_t) np;
@@ -384,6 +416,8 @@ int library_delete(rec_t *r) {
     vlog("delete %s: %s", r->name, ok ? "ok" : "failed");
     for (int k = 0; k < 2; k++)
         if (r->tex[k]) SDL_DestroyTexture(r->tex[k]), r->tex[k] = NULL;
+    free(r->thumb);
+    r->thumb = NULL;
     return ok;
 }
 

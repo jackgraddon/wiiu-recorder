@@ -87,15 +87,10 @@ static void filter_desc(char *out, size_t cap) {
 static void draw_tile(const rec_t *r, int x, int y, int is_sel, int select_mode) {
     if (is_sel) fill(x - 5, y - 5, TILE_W + 10, 176, ACCENT.r, ACCENT.g, ACCENT.b);
     fill(x, y, TILE_W, 166, 0, 0, 0);
-    int k = g_scr;
-    if (r->has_thumb && !r->tex[k]) {
-        ((rec_t *) r)->tex[k] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W,
-                                                  THUMB_H);
-        if (r->tex[k]) SDL_UpdateTexture(r->tex[k], NULL, r->thumb, THUMB_W * 2);
-    }
-    if (r->tex[k]) {
+    SDL_Texture *tx = rec_texture((rec_t *) r);
+    if (tx) {
         SDL_Rect dst = {x, y, TILE_W, 166};
-        SDL_RenderCopy(g_ren, r->tex[k], NULL, &dst);
+        SDL_RenderCopy(g_ren, tx, NULL, &dst);
     }
     if (r->clip) {
         fill(x + 8, y + 8, 56, 28, GOLD.r, GOLD.g, GOLD.b);
@@ -220,14 +215,10 @@ static void draw_tv_info(lib_t *L) {
         return;
     }
     rec_t *r = &g_recs[g_view[L->sel < g_nview ? L->sel : 0]];
-    int k    = g_scr;
-    if (r->has_thumb && !r->tex[k]) {
-        r->tex[k] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
-        if (r->tex[k]) SDL_UpdateTexture(r->tex[k], NULL, r->thumb, THUMB_W * 2);
-    }
     SDL_Rect big = {60, 110, 720, 405};
     fill(big.x, big.y, big.w, big.h, 0, 0, 0);
-    if (r->tex[k]) SDL_RenderCopy(g_ren, r->tex[k], NULL, &big);
+    SDL_Texture *bt = rec_texture(r);
+    if (bt) SDL_RenderCopy(g_ren, bt, NULL, &big);
     if (r->clip) {
         fill(big.x + 14, big.y + 14, 70, 34, GOLD.r, GOLD.g, GOLD.b);
         text(g_small, "Clip", big.x + 24, big.y + 18, DARK, 60);
@@ -273,14 +264,11 @@ static void draw_tv_info(lib_t *L) {
     text(g_tiny, "Up next", sx, sy, GREY, 200);
     for (int i = 1; i <= 4 && L->sel + i < g_nview; i++) {
         rec_t *n = &g_recs[g_view[L->sel + i]];
-        if (n->has_thumb && !n->tex[k]) {
-            n->tex[k] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
-            if (n->tex[k]) SDL_UpdateTexture(n->tex[k], NULL, n->thumb, THUMB_W * 2);
-        }
+        SDL_Texture *ntx = rec_texture(n);
         SDL_Rect d = {sx + (i - 1) * 300, sy + 30, 280, 112};
         SDL_Rect src = {0, 22, THUMB_W, 136}; /* a wide crop */
         fill(d.x, d.y, d.w, d.h, 0, 0, 0);
-        if (n->tex[k]) SDL_RenderCopy(g_ren, n->tex[k], &src, &d);
+        if (ntx) SDL_RenderCopy(g_ren, ntx, &src, &d);
         fill_a(d.x, d.y + d.h - 30, d.w, 30, 0, 0, 0, 170);
         text(g_tiny, rec_label(n), d.x + 8, d.y + d.h - 27, WHITE, d.w - 16);
     }
@@ -306,10 +294,10 @@ static void draw_details(void *c) {
     int x = 80, y = 70, w = SCREEN_W - 160;
     fill(x, y, w, 300, 34, 37, 48);
     fill(x, y, w, 2, ACCENT.r, ACCENT.g, ACCENT.b);
-    int k = g_scr;
-    if (r->tex[k]) {
+    SDL_Texture *dtx = rec_texture(r);
+    if (dtx) {
         SDL_Rect dst = {x + 24, y + 24, 400, 225};
-        SDL_RenderCopy(g_ren, r->tex[k], NULL, &dst);
+        SDL_RenderCopy(g_ren, dtx, NULL, &dst);
     }
     int tx = x + 450;
     text(g_font, rec_label(r), tx, y + 20, WHITE, w - 480);
@@ -564,13 +552,16 @@ int main(int argc, char **argv) {
     ulog("fonts %p %p %p (%u bytes)", (void *) g_font, (void *) g_small, (void *) g_tiny, font_size);
     ACPInitialize();
     ulog("acp ok");
+    draw_progress(0, 0, 0); /* something on screen before anything slow */
     vlog("viewer %s start; renderers tv=%p gamepad=%p fonts %p %p %p", VIEWER_VERSION, (void *) g_rens[0],
          (void *) g_rens[1], (void *) g_font, (void *) g_small, (void *) g_tiny);
+    uint64_t t_start = SDL_GetTicks64();
     idle_audio(1);
-
+    ulog("audio open: %u ms", (unsigned) (SDL_GetTicks64() - t_start));
     g_recs = calloc(MAX_RECS, sizeof(rec_t));
+    ulog("alloc: %u ms", (unsigned) (SDL_GetTicks64() - t_start));
     if (g_recs) library_scan(draw_progress);
-    vlog("library: %d recordings; first frame", g_nrecs);
+    vlog("library: %d recordings; scan done at %u ms", g_nrecs, (unsigned) (SDL_GetTicks64() - t_start));
     refresh_sd();
 
 #ifndef __WIIU__
