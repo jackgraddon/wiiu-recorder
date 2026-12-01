@@ -556,12 +556,14 @@ int main(int argc, char **argv) {
     vlog("viewer %s start; renderers tv=%p gamepad=%p fonts %p %p %p", VIEWER_VERSION, (void *) g_rens[0],
          (void *) g_rens[1], (void *) g_font, (void *) g_small, (void *) g_tiny);
     uint64_t t_start = SDL_GetTicks64();
-    idle_audio(1);
-    ulog("audio open: %u ms", (unsigned) (SDL_GetTicks64() - t_start));
     g_recs = calloc(MAX_RECS, sizeof(rec_t));
     ulog("alloc: %u ms", (unsigned) (SDL_GetTicks64() - t_start));
     if (g_recs) library_scan(draw_progress);
     vlog("library: %d recordings; scan done at %u ms", g_nrecs, (unsigned) (SDL_GetTicks64() - t_start));
+    /* The silent output that stops the loading jingle, opened only once the library is on screen: opening audio is
+     * where launches stalled (after an earlier exit hung). */
+    idle_audio(1);
+    ulog("audio open at %u ms", (unsigned) (SDL_GetTicks64() - t_start));
     refresh_sd();
 
 #ifndef __WIIU__
@@ -647,15 +649,20 @@ int main(int argc, char **argv) {
     }
 
     vlog("exit (quit=%d background=%d)", g_quit, g_background);
-    /* Tear down in reverse: textures, renderers, windows, audio, fonts, then SDL. */
+    /* Audio first (an exit that hung left the next launch stuck opening audio), then textures, renderers, windows,
+     * fonts, SDL. Every step is logged, to find the one that hangs. */
+    idle_audio(0);
+    ulog("exit: audio closed");
     for (int i = 0; i < g_nrecs; i++)
         for (int k = 0; k < 2; k++)
             if (g_recs[i].tex[k]) SDL_DestroyTexture(g_recs[i].tex[k]);
+    ulog("exit: textures destroyed");
     for (int k = 1; k >= 0; k--)
         if (g_rens[k]) SDL_DestroyRenderer(g_rens[k]);
+    ulog("exit: renderers destroyed");
     if (gwin) SDL_DestroyWindow(gwin);
     if (win) SDL_DestroyWindow(win);
-    idle_audio(0);
+    ulog("exit: windows destroyed");
     TTF_CloseFont(g_tiny);
     TTF_CloseFont(g_small);
     TTF_CloseFont(g_font);
@@ -664,5 +671,6 @@ int main(int argc, char **argv) {
     vlog("teardown done");
     vlog_close();
     SDL_Quit();
+    ulog("exit: SDL_Quit returned");
     return 0;
 }

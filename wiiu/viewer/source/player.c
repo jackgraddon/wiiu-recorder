@@ -404,6 +404,7 @@ void play_recording(rec_t *r) {
     }
     vlog("player: end (quit=%d)", g_quit);
     if (p.audio) SDL_CloseAudioDevice(p.audio);
+    ulog("player: audio closed");
     if (p.f) fclose(p.f);
     if (p.tex) SDL_DestroyTexture(p.tex);
     if (p.gtex) SDL_DestroyTexture(p.gtex);
@@ -411,5 +412,5 @@ void play_recording(rec_t *r) {
     free(p.frame);
     free(p.gframe);
     free(p.buf);
-    if (!g_quit) idle_audio(1);
+    if (!g_quit && !g_background) idle_audio(1);
 }
