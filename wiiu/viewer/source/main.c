@@ -554,12 +554,13 @@ int main(int argc, char **argv) {
     g_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 24);
     g_tiny  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 20);
     ACPInitialize();
-    vlog("viewer %s start; renderers tv=%p gamepad=%p", VIEWER_VERSION, (void *) g_rens[0], (void *) g_rens[1]);
+    vlog("viewer %s start; renderers tv=%p gamepad=%p fonts %p %p %p", VIEWER_VERSION, (void *) g_rens[0],
+         (void *) g_rens[1], (void *) g_font, (void *) g_small, (void *) g_tiny);
     idle_audio(1);
 
     g_recs = calloc(MAX_RECS, sizeof(rec_t));
     if (g_recs) library_scan(draw_progress);
-    vlog("library: %d recordings", g_nrecs);
+    vlog("library: %d recordings; first frame", g_nrecs);
     refresh_sd();
 
 #ifndef __WIIU__
@@ -640,6 +641,8 @@ int main(int argc, char **argv) {
         }
 #endif
         present_both(draw_library, L);
+        static int drawn;
+        if (++drawn == 1 || drawn == 120) vlog("library frame %d drawn", drawn);
     }
 
     vlog("exit (quit=%d background=%d)", g_quit, g_background);

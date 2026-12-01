@@ -26,32 +26,35 @@ const SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK 
 /* ---- debug log ------------------------------------------------------------------------------------------------
  * sd:/wiiu-recorder/.viewer/viewer.log: every system event (background/foreground, window, quit), screen changes and
  * errors, flushed per line so a crash leaves the trail. The previous run is kept as viewer-prev.log. */
-static FILE *s_log;
+static int s_log_state; /* 0 not started, 1 ok, -1 failed */
 static uint64_t s_log_t0;
 
+/* Opened, appended and closed for every line: on the Wii U a file's size is only updated when it is closed, so a
+ * log kept open is empty after a freeze and a hard power-off (v0.5.1). */
 void vlog(const char *fmt, ...) {
-    if (!s_log) {
-        if (s_log_t0) return; /* opening failed once */
-        s_log_t0 = SDL_GetTicks64() + 1;
+    if (s_log_state < 0) return;
+    if (s_log_state == 0) {
+        s_log_t0 = SDL_GetTicks64();
         mkdir(ROOT "/.viewer", 0777);
         remove(ROOT "/.viewer/viewer-prev.log");
         rename(ROOT "/.viewer/viewer.log", ROOT "/.viewer/viewer-prev.log");
-        s_log = fopen(ROOT "/.viewer/viewer.log", "w");
-        if (!s_log) return;
+        s_log_state = 1;
     }
-    fprintf(s_log, "%8.3f ", (SDL_GetTicks64() - (s_log_t0 - 1)) / 1000.0);
+    FILE *f = fopen(ROOT "/.viewer/viewer.log", "a");
+    if (!f) {
+        s_log_state = -1;
+        return;
+    }
+    fprintf(f, "%8.3f ", (SDL_GetTicks64() - s_log_t0) / 1000.0);
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(s_log, fmt, ap);
+    vfprintf(f, fmt, ap);
     va_end(ap);
-    fputc('\n', s_log);
-    fflush(s_log);
+    fputc('\n', f);
+    fclose(f);
 }
 
-void vlog_close(void) {
-    if (s_log) fclose(s_log);
-    s_log = NULL;
-}
+void vlog_close(void) {}
 
 /* ---- background / foreground ----------------------------------------------------------------------------------
  * HOME (and the power button's menu) put the app in the background. Drawing then crashes the Wii U, so every event
@@ -303,7 +306,10 @@ void present_both(void (*draw)(void *ctx), void *ctx) {
         if (!g_rens[i]) continue;
         use_screen(i);
         if (i == 1) s_nhits_new = 0;
+        static int first[2] = {1, 1};
+        if (first[i]) vlog("present: first draw on %s", i ? "GamePad" : "TV");
         draw(ctx);
+        if (first[i]) vlog("present: first draw on %s done", i ? "GamePad" : "TV"), first[i] = 0;
         if (i == 1) { /* this frame's tap targets */
             memcpy(s_hits, s_hits_new, sizeof s_hits);
             s_nhits = s_nhits_new;
