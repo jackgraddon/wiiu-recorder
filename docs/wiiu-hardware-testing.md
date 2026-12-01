@@ -601,3 +601,11 @@ Two HOME visits (5–13 s and 17–27 s of a 30 s recording) now have sound: per
   after launch). v0.6.3 queues the press and starts the recording when the session is up, with a notification.
 - The SD debug log was empty for this run because the new setting defaults to off.
 - Decoded v0.6.1 recording: GamePad audio stream present — game GamePad sound during play (peaks 4000–6800) and HOME clicks (12500–13200) only in the GamePad stream; TV stream silent during HOME (v0.6.2 mixes HOME GamePad sound into TV).
+
+## v0.6.3: queued record press and save combo in HOME work (2026-11-30)
+
+Record pressed 4 s into the Replay warm-up → "will start when ready" → recording started when the session opened.
+Save combo pressed inside HOME 4.5 s into the session → "marker added in HOME at 0:04" + clip `-replay1` (1 part
+moved, 1 copied). The clip was short only because Replay had just started, but the notification said "last 0:02"
+(part-boundary arithmetic). v0.6.4 reports press time minus the clip's first frame, and says "(all recorded so far)"
+when Replay had less history than its full length.

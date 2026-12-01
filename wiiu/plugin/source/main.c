@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.3"
+#define WR_VERSION "v0.6.4"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1141,7 +1141,8 @@ static uint32_t move_kept_segments(uint32_t *out_mb) {
 
 /* Replay save: every part ending after `from_us`, in time order. Unkept parts in WR_WORK_DIR are moved (free);
  * parts held by a running recording, or already moved into an earlier clip/recording, are copied. */
-static uint32_t save_replay_clip(uint32_t from_us, uint32_t to_us, uint32_t *out_mb, bool *partial) {
+static uint32_t save_replay_clip(uint32_t from_us, uint32_t to_us, uint32_t *out_mb, bool *partial,
+                                 uint32_t *out_first_us) {
     char dir[112], from[144], to[144], suffix[24];
     snprintf(suffix, sizeof(suffix), "-replay%u", ++s_clip_counter); /* unique even for two clips in one second */
     make_clip_dir(dir, sizeof(dir), suffix);
@@ -1206,7 +1207,8 @@ static uint32_t save_replay_clip(uint32_t from_us, uint32_t to_us, uint32_t *out
         last_us = en_us;
         cursor  = en_us;
     }
-    *out_mb = (uint32_t) (bytes >> 20);
+    *out_mb       = (uint32_t) (bytes >> 20);
+    *out_first_us = first_us;
     wr_log("replay: %u parts to %s (moved %u, copying %u = %u MB in the background)", part, dir, moved, copied,
            (unsigned) (copied_bytes >> 20));
     return part ? last_us - first_us : 0;
@@ -1441,7 +1443,15 @@ static int writer_main(int argc, void *argv) {
             s_last_clip_us = rq.press_us;
             uint32_t mb    = 0;
             bool partial   = false;
-            uint32_t us    = save_replay_clip(from, rq.press_us + 1000000u, &mb, &partial);
+            uint32_t first_us = 0;
+            uint32_t us       = save_replay_clip(from, rq.press_us + 1000000u, &mb, &partial, &first_us);
+            /* v0.6.3 reported part-boundary spans ("last 0:02" for ~4.5 s of footage). Report what the viewer gets:
+             * from the clip's first frame (or the Replay window start) up to the press. */
+            if (us) {
+                uint32_t start = first_us > from ? first_us : from;
+                us             = rq.press_us > start ? rq.press_us - start : 1u;
+                if (first_us > from + 1000000u) partial = true; /* Replay had less history than its full length */
+            }
             clip_res_t *rs = &s_clip_res[s_clip_res_tail % WR_CLIP_Q];
             rs->note       = rq.note;
             rs->us         = us;
@@ -1722,7 +1732,9 @@ static bool update_recording_state(OSTime now) {
         char text[96];
         uint32_t secs = rs->us / 1000000u;
         if (rs->status == 2) snprintf(text, sizeof(text), "wiiu-recorder: clip saved: last %u:%02u", secs / 60u, secs % 60u);
-        else if (rs->status == 3) snprintf(text, sizeof(text), "wiiu-recorder: clip saved partly: %u:%02u", secs / 60u, secs % 60u);
+        else if (rs->status == 3)
+            snprintf(text, sizeof(text), "wiiu-recorder: clip saved: %u:%02u (all recorded so far)", secs / 60u,
+                     secs % 60u);
         else snprintf(text, sizeof(text), "wiiu-recorder: nothing to save yet");
         if (rs->note) {
             NotificationModule_UpdateDynamicNotificationText(rs->note, text);
