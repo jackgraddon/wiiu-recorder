@@ -49,7 +49,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.9"
+#define WR_VERSION "v0.6.10"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -137,6 +137,15 @@ static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
 static uint32_t s_cfg_wm_combo = DEFAULT_WM_COMBO, s_cfg_wm_save_combo = DEFAULT_WM_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
 static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
+/* v0.6.10 diagnostic, not saved (off after a reboot): 0 normal, 1 GPU copy only (no downscale, no compression,
+ * nothing written), 2 copy + downscale only. Separates the GPU copy's cost from the CPU's in busy games. */
+static uint32_t s_dbg_stage = 0;
+static ConfigItemMultipleValuesPair s_dbg_values[] = {
+    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}};
+static void on_dbg_changed(ConfigItemMultipleValues *item, uint32_t value) {
+    (void) item;
+    s_dbg_stage = value;
+}
 static bool s_cfg_sdlog = false;    /* write the debug log to sd:/wiiu-recorder/wiiu-recorder.log */
 static bool s_cfg_home = true;       /* keep recording through the HOME Menu (always on since v0.5.7) */
 static uint32_t s_cfg_rec_save = 2;   /* save combo during a recording: 0 clip, 1 marker, 2 clip + marker */
@@ -269,6 +278,9 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Save debug log to SD card", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Debug: speed test (until reboot)", 0,
+                                                   index_of(s_dbg_values, 3, s_dbg_stage), s_dbg_values, 3,
+                                                   on_dbg_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
@@ -844,12 +856,16 @@ static int encoder_main(int argc, void *argv) {
             OSTime t0          = OSGetTime();
             uint32_t codec     = s_enc_codec[idx];
             const stream_t *st = &s_streams[idx];
-            downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
-                      codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
-            size_t n = codec_q565_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
-                                         slot->data + 32, WR_RING_CAP);
+            uint32_t stage = s_dbg_stage;
+            if (stage != 1u) {
+                downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
+                          codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
+            }
+            size_t n = stage ? 0u
+                             : codec_q565_encode((const uint8_t *) s_frame[idx], st->out_h, st->out_w, st->out_w * 2u,
+                                                 slot->data + 32, WR_RING_CAP);
             /* A too-big frame still occupies its slot (size 0) so the writer's order stays intact; it is skipped. */
-            if (n == 0) __atomic_add_fetch(&s_too_big, 1u, __ATOMIC_RELAXED);
+            if (n == 0 && !stage) __atomic_add_fetch(&s_too_big, 1u, __ATOMIC_RELAXED);
             slot->seq     = __atomic_add_fetch(&s_encoded, 1u, __ATOMIC_RELAXED);
             slot->time_us = (uint32_t) OSTicksToMicroseconds(s_enc_time[idx] - s_rec_start);
             const copy_buf_t *src_buf = &st->bufs[s_enc_buf[idx]];
@@ -1733,8 +1749,8 @@ static bool start_session(bool manual) {
     s_saved_event      = 0;
     s_open_req         = true;
     s_sess             = SESS_STARTING;
-    wr_log("session start manual=%d replay_s=%u fps=%u quality=%u tv=%d gamepad=%d", manual, s_cfg_replay_s,
-           s_cfg_fps, s_cfg_quality, s_streams[0].wanted, s_streams[1].wanted);
+    wr_log("session start manual=%d replay_s=%u fps=%u quality=%u tv=%d gamepad=%d debug_stage=%u", manual,
+           s_cfg_replay_s, s_cfg_fps, s_cfg_quality, s_streams[0].wanted, s_streams[1].wanted, s_dbg_stage);
     if (!s_warmed_up) notify("wiiu-recorder: preparing SD card...");
     return true;
 }
