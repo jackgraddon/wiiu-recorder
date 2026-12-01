@@ -54,12 +54,12 @@ Plan: **A**, with C falling out of it for free (preview before converting).
 - QR code: `qrcodegen` (MIT, single C file) rendered as an SDL texture.
 - Security: LAN only, only while the Share screen is open, random path token in the URL.
 
-## Open questions
+## Decisions (user, 2026-11-30)
 
-1. Phone transfer size: re-encode on console to a smaller `.rwu` (half resolution / lossy q1) before sharing?
-2. Thumbnails: store a small thumbnail in each recording folder from the plugin when it closes (cheap) instead of
-   decoding in the app?
-3. Title names/icons: read from the console's title metadata (needs MCP/ACP access from the app) or keep a small
-   built-in table?
-4. Deleting/renaming recordings while the plugin is writing: the app should skip `.work/` and any folder whose last
-   part has no END! record yet.
+1. **Transfer size:** serve the recording as is, even if it is slow. Phone sharing is a convenience, not the fast
+   path (that is copying the SD card to a computer). No on-console re-encode.
+2. **Thumbnails:** the app makes them. It scans for new recordings, decodes the first TV frame and caches it
+   (e.g. `sd:/wiiu-recorder/.viewer/thumbs/<folder>.bin`). The plugin stays unaware of the app.
+3. **Title names/icons:** read them from the console's title metadata (meta.xml / iconTex.tga via the title's
+   path), falling back to the title ID.
+4. **Folders being written:** the app skips `.work/` and any folder whose last part has no END! record yet.
