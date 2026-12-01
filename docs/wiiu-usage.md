@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.5.5)
+# Using wiiu-recorder (v0.5.7)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **R + right stick click** to start recording. An on-screen notification confirms each
@@ -56,7 +56,6 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 | Save combo while recording | Save a clip / Add a marker / Clip + marker | Clip + marker |
 | Screens | TV / GamePad / TV + GamePad | TV + GamePad |
 | GamePad frame rate | Same as TV / Half | Half |
-| Keep recording in the HOME Menu (experimental) | on / off: the HOME Menu is recorded into the same recording instead of a frozen gap | off |
 | Record GamePad button presses | on / off (stored with each frame; drawn only if you convert with `--buttons`) | on |
 | Prepare SD card when a game starts | on / off: does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | off |
 | Start / stop recording | any button combo | R + right stick click |
@@ -81,7 +80,7 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 - Button overlay covers the GamePad only (not Pro Controllers or Wii Remotes).
 - If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
   smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.
-- Games only, plus (experimental) the HOME Menu while a recording or Replay is running. Not the Wii U Menu or
+- Games, plus the HOME Menu while a recording or Replay is running (always on). Not the Wii U Menu or
   system apps. HOME Menu audio is recorded too (v0.5.5, experimental).
 - Output is downscaled to at most 640 wide (720p → 640×360, 1080p → 640×360, GamePad 854×480 → 426×240).
 - Needs game memory for the first recording in a session: ~11 MB for the TV, ~3.3 MB more for the GamePad. If a

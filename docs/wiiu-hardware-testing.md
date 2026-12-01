@@ -567,3 +567,7 @@ HOME visit 1: tap installed in the HOME process via `snd_core.rpl` (lib=2), same
 called, so the HOME Menu evidently re-registers its own final-mix callback (or restarts AX) when it opens again.
 HOME video: 145/146 and 167/165 frames per screen encoded. v0.5.6 re-checks the HOME callback about twice a second
 and re-chains it.
+- Decoding the v0.5.5 recording: HOME-period AUDI records **are present** (full sample counts at 12–20 s) but are
+  **silent** (peak 0–37), while game audio around them is normal (peaks 5000–11500). So the tap ran but the HOME
+  Menu's sound is not in TV channels 0/1. v0.5.7 logs per-channel peaks for the TV and GamePad (DRC) devices in HOME.
+  HOME capture is no longer a setting (always on): a recording should not stop at the pause menu.

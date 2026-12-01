@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.6"
+#define WR_VERSION "v0.5.7"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -116,7 +116,7 @@ static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
 static uint32_t s_cfg_wm_combo = DEFAULT_WM_COMBO, s_cfg_wm_save_combo = DEFAULT_WM_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
 static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
-static bool s_cfg_home = false;      /* keep recording through the HOME Menu (experimental) */
+static bool s_cfg_home = true;       /* keep recording through the HOME Menu (always on since v0.5.7) */
 static uint32_t s_cfg_rec_save = 2;   /* save combo during a recording: 0 clip, 1 marker, 2 clip + marker */
 static volatile uint32_t s_replay_window_us = 0; /* active Replay window for the writer; 0 = keep no history */
 static uint32_t s_cfg_screens  = 2;   /* 0 TV, 1 GamePad, 2 both */
@@ -240,8 +240,6 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemMultipleValues_AddToCategory(root, "max_minutes", "Stop recording after", 1,
                                                    index_of(s_length_values, 3, s_cfg_max_min), s_length_values, 3,
                                                    on_multi_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "home", "Keep recording in the HOME Menu (experimental)", false,
-                                            s_cfg_home, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "buttons", "Record GamePad button presses", true, s_cfg_buttons,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Prepare SD card when a game starts", false,
@@ -286,8 +284,7 @@ static void config_closed(void) {
         WUPSButtonComboAPI_UpdateButtonCombo(s_wm_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo,
                                              &save_status);
         s_cfg_buttons     = true;
-        s_cfg_home        = false;
-        WUPSStorageAPI_StoreItem(NULL, "home", WUPS_STORAGE_ITEM_BOOL, &s_cfg_home, sizeof(s_cfg_home));
+
         WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
         WUPSStorageAPI_StoreItem(NULL, "buttons", WUPS_STORAGE_ITEM_BOOL, &s_cfg_buttons, sizeof(s_cfg_buttons));
         WUPSStorageAPI_StoreItem(NULL, "gamepad_rate", WUPS_STORAGE_ITEM_U32, &s_cfg_gp_div, sizeof(s_cfg_gp_div));
@@ -2051,6 +2048,35 @@ static volatile bool s_home_audio_on = false;
 static volatile bool s_hax_installed = false;
 static AXDeviceFinalMixCallback s_hax_prev = NULL;
 static volatile uint32_t s_hax_calls = 0, s_hax_bad = 0, s_hax_layout = 0, s_hax_lib = 0, s_hax_reinstalls = 0;
+/* v0.5.6 diagnostics: HOME audio was captured but silent in channels 0/1, so log every channel's peak, for the TV
+ * and the GamePad (DRC) device, to find where the HOME Menu's sound actually goes. */
+static volatile int32_t s_hax_peak[2][8];
+static volatile uint32_t s_hax_drc_calls = 0, s_hax_drc_layout = 0;
+static AXDeviceFinalMixCallback s_hax_drc_prev = NULL;
+
+static void hax_peaks(uint32_t dev, const uint32_t *w) {
+    if (!w || !plausible_ptr(w[0])) return;
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    for (uint32_t c = 0; c < nch && c < 8; c++) {
+        if (!plausible_ptr(chs[c]) || nsmp > 1024u) continue;
+        const int32_t *x = (const int32_t *) (uintptr_t) chs[c];
+        int32_t pk       = s_hax_peak[dev][c];
+        for (uint32_t i = 0; i < nsmp; i += 4) {
+            int32_t v = x[i] < 0 ? -x[i] : x[i];
+            if (v > pk) pk = v;
+        }
+        s_hax_peak[dev][c] = pk;
+    }
+}
+
+static void ax_home_drc_cb(void *arg) {
+    if (s_hax_drc_prev) s_hax_drc_prev(arg);
+    s_hax_drc_calls++;
+    const uint32_t *w = (const uint32_t *) arg;
+    if (w) s_hax_drc_layout = w[1];
+    hax_peaks(1, w);
+}
 static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
 static ax_regcb_fn s_hax_reg = NULL;
 static uint32_t s_hax_check = 0;
@@ -2061,6 +2087,7 @@ static void ax_home_cb(void *arg) {
     const uint32_t *w = (const uint32_t *) arg;
     if (!w || !plausible_ptr(w[0])) return;
     s_hax_layout = w[1];
+    hax_peaks(0, w);
     uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
     const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
     if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
@@ -2094,6 +2121,12 @@ static void home_audio_tick(void) {
             s_hax_prev = cur;
             s_hax_reg(AX_DEVICE_TYPE_TV, ax_home_cb);
             s_hax_reinstalls++;
+        }
+        cur = NULL;
+        s_hax_get(AX_DEVICE_TYPE_DRC, &cur);
+        if (cur != ax_home_drc_cb) {
+            s_hax_drc_prev = cur == ax_home_drc_cb ? NULL : cur;
+            s_hax_reg(AX_DEVICE_TYPE_DRC, ax_home_drc_cb);
         }
         return;
     }
@@ -2269,7 +2302,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("gamepad_rate", &s_cfg_gp_div);
     storage_get_bool("prewarm", &s_cfg_prewarm);
     storage_get_bool("buttons", &s_cfg_buttons);
-    storage_get_bool("home", &s_cfg_home);
+    s_cfg_home = true; /* not a setting any more: a recording should never stop at the HOME Menu */
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);
     storage_get_u32("wm_combo", &s_cfg_wm_combo);
@@ -2382,6 +2415,12 @@ ON_ACQUIRED_FOREGROUND() {
     s_hb_us_max = 0;
     wr_log("home audio: lib=%u installed=%d reinstalls=%u calls=%u bad=%u layout=%08X frames=%u", s_hax_lib,
            s_hax_installed, s_hax_reinstalls, s_hax_calls, s_hax_bad, s_hax_layout, s_haud_w);
+    wr_log("home audio peaks tv=%d %d %d %d %d %d drc(calls=%u layout=%08X)=%d %d %d %d", s_hax_peak[0][0],
+           s_hax_peak[0][1], s_hax_peak[0][2], s_hax_peak[0][3], s_hax_peak[0][4], s_hax_peak[0][5], s_hax_drc_calls,
+           s_hax_drc_layout, s_hax_peak[1][0], s_hax_peak[1][1], s_hax_peak[1][2], s_hax_peak[1][3]);
+    for (int dv = 0; dv < 2; dv++)
+        for (int c = 0; c < 8; c++) s_hax_peak[dv][c] = 0;
+    s_hax_drc_calls = 0;
     s_hax_calls = 0;
     s_foreign_copies[0] = s_foreign_copies[1] = s_foreign_swaps = 0;
 }
