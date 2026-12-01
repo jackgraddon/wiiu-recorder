@@ -1,69 +1,88 @@
 # wiiu-recorder
 
-**Status: early fork, no recording yet.** This repository is a fork of
-[3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) used as a starting point for a Wii U recorder.
-The capture path on Wii U is still unproven, so this tree currently contains:
+A gameplay recorder for the Wii U. It runs as an [Aroma](https://aroma.foryour.cafe/) plugin, records the TV and
+GamePad screens with sound while you play, and saves the recordings to the SD card. A Replay buffer lets you save
+the last 15 s to 2 min after something happens. A separate Wii U Menu app browses and plays the recordings, and
+a desktop tool converts them to MP4.
 
-- a **preserved 3DS source tree** (the original project, including its licenses and third-party notices), kept as
-  design reference and as the source of the reusable host-side tools;
-- a **buildable Aroma/WUPS plugin skeleton** in [`wiiu/`](wiiu/) that produces `wiiu-recorder.wps` and has a
-  host-tested recorder state machine;
-- a documented [reuse/replace inventory](docs/REUSE.md) and [capture feasibility plan](docs/wiiu-capture-plan.md).
+It started as a fork of [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) and keeps that project's
+model: capture cheaply on the console, store compressed frames on the SD card, convert on a computer.
 
-It does **not** capture, encode, save, or transfer recordings yet. Claims about "whole console" capture are
-deliberately absent until they are demonstrated on hardware.
+## What it does
+
+- **Both screens, with audio**: the TV and GamePad pictures as separate videos, each with its own sound (the
+  GamePad speaker is recorded separately; in the HOME Menu its sound is mixed into the TV audio).
+- **In games and the HOME Menu**: a recording carries on through the HOME Menu.
+- **Replay**: always records the last N seconds; a button combo saves it as a clip. Markers flag moments in a
+  longer recording.
+- **Low impact**: the GPU shrinks each frame before the CPU touches it, and compression runs on two cores. In
+  Mario Kart 8 at 200cc the game stays at ~58-59 fps while recording, with ~1% of TV frames skipped.
+- **Settings in the Aroma menu** (L + D-pad Down + Minus): combos, frame rate (10/15/20 fps), resolution
+  (Standard 640x360 or High 960x540 TV), quality (Fast, Smaller, Lossless), screens, Replay length and more.
+- **Viewer app** (optional): browse recordings by game, tag or favorite; title, tag, favorite or delete them;
+  play the TV video on the TV and the GamePad video on the GamePad.
+- **MP4 conversion** on a computer, with the recording's title, game and tags in the MP4's metadata, optional
+  button overlay and marker clips.
+
+Recordings are folders of 5-second `.rwu` parts in `sd:/wiiu-recorder/` (format: see
+[`tools/wiiu/rwu2raw.c`](tools/wiiu/rwu2raw.c)).
+
+## Install
+
+1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
+2. Optional: copy `wiiu-recorder-viewer.wuhb` to `sd:/wiiu/apps/` for the Viewer app.
+3. In a game, press **R + right stick click** to start/stop recording (**L + right stick click** saves a Replay
+   clip when Replay is on). Wii Remotes: hold **1 + 2 + Down** to record, **1 + 2** to save a clip.
+
+See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, the Viewer's controls and converting to MP4.
+
+## Convert to MP4
+
+Needs a C compiler and ffmpeg. Copy the recording folder from the SD card, then:
+
+```sh
+python3 tools/wiiu/rwu2mp4.py path/to/000500001010EC00-32A0A27D/              # -> ...-tv.mp4, ...-gamepad.mp4
+python3 tools/wiiu/rwu2mp4.py path/to/recording/ --buttons --markers=20       # button overlay, clips at markers
+```
+
+## Build
+
+Requires devkitPro (devkitPPC, wut, WUPS, libfunctionpatcher, libnotifications; SDL2 for the Viewer).
+
+```sh
+make test                                   # host tests, no Wii U toolchain needed
+make -C wiiu/plugin CAPTURE_HOOK=1          # wiiu/plugin/wiiu-recorder.wps
+make -C wiiu/viewer                         # wiiu/viewer/wiiu-recorder-viewer.wuhb
+make -C wiiu/viewer/desktop run             # the Viewer on a Mac/PC (keyboard = GamePad), for UI work
+```
+
+[`docs/wiiu-building.md`](docs/wiiu-building.md) covers the toolchain and installing over FTP.
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| [`wiiu/plugin/`](wiiu/plugin/) | New WUPS capture probe; output `wiiu-recorder.wps` |
-| [`wiiu/minimal/`](wiiu/minimal/) | Minimal WUPS load test; output `wiiu-recorder-minimal.wps` |
-| [`wiiu/tests/`](wiiu/tests/) | Host tests for the portable recorder state machine |
-| [`docs/REUSE.md`](docs/REUSE.md) | What is reused, ported, replaced, or dropped from 3DS Recorder |
-| [`docs/wiiu-capture-plan.md`](docs/wiiu-capture-plan.md) | TV/GamePad capture experiments and go/no-go criteria |
-| [`docs/wiiu-hardware-testing.md`](docs/wiiu-hardware-testing.md) | What to collect from a real Wii U for the first probe |
-| [`docs/wiiu-building.md`](docs/wiiu-building.md) | Toolchain, build, install, and test instructions |
-| [`docs/wiiu-research.md`](docs/wiiu-research.md) | Aroma/WUPS and WHB logging notes distilled from the Wii U guide |
-| [`docs/AGENT_HANDOFF.md`](docs/AGENT_HANDOFF.md) | Session snapshot for handing work to another agent |
-| `app/`, `plugin/`, `sysmod/`, `spike/` | Original 3DS code, preserved for reference |
-| `codec/`, `prep/`, `web/`, `stats/`, `tools/`, `third_party/` | Upstream host-side code and bundled components (see inventory) |
-| [`README.3ds-upstream.md`](README.3ds-upstream.md) | Upstream README, preserved unchanged apart from its renamed language cross-link (also `.uk.md`) |
+| [`wiiu/plugin/`](wiiu/plugin/) | The recorder plugin (capture, GPU downscale, encoders, writer, audio, Replay, settings) |
+| [`wiiu/viewer/`](wiiu/viewer/) | The Viewer app (SDL2); `desktop/` builds it for a computer |
+| [`wiiu/tests/`](wiiu/tests/) | Host tests for the recorder state machine |
+| [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0) |
+| [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers |
+| [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Viewer design](docs/wiiu-viewer-app-design.md) |
+| `app/`, `plugin/`, `sysmod/`, `spike/`, `prep/`, `web/`, `stats/`, `third_party/` | The original 3DS project, kept for reference and attribution |
+| [`README.3ds-upstream.md`](README.3ds-upstream.md) | The upstream 3DS README |
 
-## Naming policy
+## Limits
 
-New Wii U code, build outputs, documentation, and user-facing strings use **`wiiu-recorder`**. Names in the
-preserved 3DS tree (`3ds-recorder`, `rec3ds`, `/3ds/recorder/…`, upstream URLs, upstream READMEs) are left intact:
-they are historical identifiers, build outputs for the 3DS target, and attribution. Renaming them in place would
-make the reference build incorrect and would blur the provenance of the original work.
-
-## First milestone
-
-Prove stable **TV framebuffer capture and file saving** on real hardware:
-
-1. build the capture probe described in [`docs/wiiu-capture-plan.md`](docs/wiiu-capture-plan.md);
-2. test TV and GamePad buffers in several games, the HOME Menu, and the Wii U Menu;
-3. measure frame rate, dropped frames, memory, and impact on the game;
-4. only then add sustained raw-frame writing and decide on an encoder.
-
-Audio, phone transfer, QR codes, replay buffer, button overlays, and automatic conversion come later.
+- Wii U Menu capture isn't supported yet (games and the HOME Menu are).
+- High resolution can't keep up in the busiest games (Mario Kart 8 races skip about half the TV frames).
+- Replay writes to the SD card continuously (~5 MB/s), so it is off by default.
 
 ## Relationship to the original project
 
-This is a derivative work of 3DS Recorder by BolgarMaxym97, licensed under the
-[MIT license](LICENSE). That license and the separate notices for bundled third-party components
-(`third_party/`, `web/vendor/`, `app/assets/fonts/`) are preserved unchanged. Where upstream documentation is
-still useful, it is linked with an explicit "upstream 3DS" label. Please report Wii U-specific issues here and
-upstream 3DS issues to the original project.
-
-## Quick start
-
-```sh
-make test              # host tests, no Wii U toolchain needed
-make wiiu-plugin       # requires devkitPPC + wut + WUPS; produces wiiu/plugin/wiiu-recorder.wps
-```
-
-See [`docs/wiiu-building.md`](docs/wiiu-building.md) for the toolchain and SD-card installation steps.
+A derivative work of 3DS Recorder by BolgarMaxym97, under the [MIT license](LICENSE). That license and the
+notices for bundled third-party components (`third_party/`, `web/vendor/`, `app/assets/fonts/`) are preserved.
+New Wii U code and files use the name `wiiu-recorder`; names in the preserved 3DS tree are left as they were.
+Please report Wii U issues here and 3DS issues to the original project.
 
 ## License
 
