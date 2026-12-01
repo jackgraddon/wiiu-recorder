@@ -7,7 +7,10 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
 - **Replay clips**: done (v0.3.0–v0.3.6), including overlapping clips, markers and clip options.
 - **Audio**: done (v0.4.2–v0.4.3): TV mix front L/R, in sync (user-verified). Later: GamePad speaker, 5.1 downmix for
   games that use the center/rear channels.
-- **HOME Menu / Wii U Menu capture**: separate rendering path; needs care (v0.0.6 froze when hooking menus).
+- **HOME Menu capture**: video works on both screens (v0.5.2+), always on; HOME audio in progress (v0.5.7 probe).
+- **Make in-game + HOME capture rock solid** before anything else (user priority, 2026-11-30).
+- **Wii U Menu capture (later, optional):** carry one recording across programs (menu → game → menu) on a single
+  timeline, using plugin-shared memory, rather than separate per-program recordings.
 
 ## Later / polish
 
