@@ -27,6 +27,13 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
+#include <gx2/context.h>
+#include <gx2/texture.h>
+#include <gx2/draw.h>
+#include <gx2/registers.h>
+#include <gx2/sampler.h>
+#include <gx2/shaders.h>
+#include <gx2/utils.h>
 #include <gx2/event.h>
 #include <gx2/mem.h>
 #include <gx2/surface.h>
@@ -49,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.11"
+#define WR_VERSION "v0.7.0"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -141,7 +148,7 @@ static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: 
  * nothing written), 2 copy + downscale only. Separates the GPU copy's cost from the CPU's in busy games. */
 static uint32_t s_dbg_stage = 0;
 static ConfigItemMultipleValuesPair s_dbg_values[] = {
-    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}};
+    {0, "Off (normal)"}, {1, "GPU copy only"}, {2, "Copy + downscale only"}, {3, "Old full-size copy"}};
 static void on_dbg_changed(ConfigItemMultipleValues *item, uint32_t value) {
     (void) item;
     s_dbg_stage = value;
@@ -279,7 +286,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
         WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Save debug log to SD card", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Debug: speed test (until reboot)", 0,
-                                                   index_of(s_dbg_values, 3, s_dbg_stage), s_dbg_values, 3,
+                                                   index_of(s_dbg_values, 4, s_dbg_stage), s_dbg_values, 4,
                                                    on_dbg_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -419,6 +426,7 @@ static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_Co
 typedef enum { BUF_FREE, BUF_QUEUED, BUF_GPU, BUF_READY, BUF_ENC, BUF_UNUSED } buf_state_t;
 typedef struct {
     GX2Surface surf;
+    GX2ColorBuffer cb; /* v0.7.0: the same memory as a render target for the GPU downscale */
     buf_state_t state;
     OSTime ts;
     uint32_t wait;
@@ -437,7 +445,7 @@ typedef struct {
 
 
 static bool s_patched_game = false;
-#define WR_PATCHES 3u
+#define WR_PATCHES 4u
 static PatchedFunctionHandle s_patch_handles[WR_PATCHES];
 static volatile uint32_t s_pad_hold = 0;
 static volatile int8_t s_pad_sticks[4];
@@ -450,6 +458,7 @@ typedef struct {
     bool ready, failed, wanted;
     uint32_t nbufs; /* GPU copy buffers: 2 (copy overlaps encode) or 1 in low-memory mode */
     uint32_t src_w, src_h, src_fmt, step, out_w, out_h;
+    bool gpu; /* v0.7.0: buffers hold the GPU-downscaled frame (out_w x out_h) instead of a full-size copy */
     OSTime next_capture;
     uint32_t slots, drop_busy;
 } stream_t;
@@ -654,6 +663,162 @@ static bool ensure_shared(void) {
 
 /* A stream's two GPU copy buffers, sized from the first buffer of that screen (720p TV: 2 x 3.7 MB, 854x480
  * GamePad: 2 x 1.6 MB). Fails (and stays failed for the process) for unsupported formats or out of memory. */
+/* ---------------------------------------------------------------------------------------------------------------
+ * GPU downscale (v0.7.0). Instead of GX2CopySurface-ing the full 1280x720 frame (the recorder's main GPU cost in busy
+ * games: MK8 200cc 59 -> ~53 fps with copies alone), draw one textured quad that samples the game's color buffer
+ * with bilinear filtering into an out_w x out_h linear buffer: ~4x less GPU memory traffic, and the CPU no longer
+ * has to downscale. The shaders are hand-assembled Latte microcode (layout from decaf-emu's latte headers):
+ *
+ *   vertex:  00 CALL_FS                      (fetch shader puts attribute 0 (pos) in R1, 1 (uv) in R2)
+ *            01 EXP_DONE POS0, R1.xyzw
+ *            02 EXP_DONE PARAM0, R2.xyzw  END_OF_PROGRAM
+ *   pixel:   00 TEX ADDR(16) CNT(1)          (TEX clauses are 128-byte aligned)
+ *            01 EXP_DONE PIX0, R0.xyzw    END_OF_PROGRAM
+ *            @128: SAMPLE R0.xyzw, R0.xyxy, t0, s0
+ *
+ * Our draw runs on our own GX2ContextState; the game's state (tracked by a GX2SetContextState hook) is put back
+ * afterwards. Without a known game state the stream falls back to the plain copy.
+ * ------------------------------------------------------------------------------------------------------------- */
+static const uint32_t s_gs_vs_code[] = {0x00000000, 0x09800000, 0x0000A03C, 0x94000688, 0x00014000, 0x14200688};
+static const uint32_t s_gs_ps_code[] = {
+    0x00000010, 0x80800000, 0x00000000, 0x94200688, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0,          0,          0,          0,          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x00000010, 0xF00D1000, 0x68800000, 0x00000000};
+
+static GX2ContextState *volatile s_game_ctx; /* the game's current context state (hook) */
+static volatile bool s_gs_own_ctx;           /* our own GX2SetContextState calls are not the game's */
+static struct {
+    bool ready, failed;
+    GX2ContextState *ctx;
+    GX2VertexShader vs;
+    GX2PixelShader ps;
+    GX2FetchShader fs;
+    GX2Sampler sampler;
+    float *verts;
+    uint32_t draws;
+} s_gs;
+
+static bool gs_init(void) {
+    if (s_gs.ready) return true;
+    if (s_gs.failed) return false;
+    s_gs.failed = true;
+    void *vsp = mem2_alloc(sizeof(s_gs_vs_code), GX2_SHADER_PROGRAM_ALIGNMENT);
+    void *psp = mem2_alloc(sizeof(s_gs_ps_code), GX2_SHADER_PROGRAM_ALIGNMENT);
+    uint32_t fs_size = GX2CalcFetchShaderSizeEx(2, GX2_FETCH_SHADER_TESSELLATION_NONE, GX2_TESSELLATION_MODE_DISCRETE);
+    void *fsp   = mem2_alloc(fs_size, GX2_SHADER_PROGRAM_ALIGNMENT);
+    s_gs.verts  = mem2_alloc(16 * sizeof(float), GX2_VERTEX_BUFFER_ALIGNMENT);
+    s_gs.ctx    = mem2_alloc(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
+    if (!vsp || !psp || !fsp || !s_gs.verts || !s_gs.ctx) {
+        wr_log("gpu downscale: alloc failed");
+        return false;
+    }
+    memcpy(vsp, s_gs_vs_code, sizeof(s_gs_vs_code));
+    memcpy(psp, s_gs_ps_code, sizeof(s_gs_ps_code));
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, vsp, sizeof(s_gs_vs_code));
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, psp, sizeof(s_gs_ps_code));
+
+    memset(&s_gs.vs, 0, sizeof(s_gs.vs));
+    s_gs.vs.regs.sq_pgm_resources_vs = 3u | (1u << 8); /* 3 GPRs, stack 1 */
+    s_gs.vs.regs.spi_vs_out_config   = 0;              /* one parameter export */
+    s_gs.vs.regs.num_spi_vs_out_id   = 1;
+    for (int i = 0; i < 10; i++) s_gs.vs.regs.spi_vs_out_id[i] = 0xFFFFFFFFu;
+    s_gs.vs.regs.spi_vs_out_id[0]      = 0xFFFFFF00u; /* PARAM0 = semantic 0 */
+    s_gs.vs.regs.sq_vtx_semantic_clear = 0xFFFFFFFCu;
+    s_gs.vs.regs.num_sq_vtx_semantic   = 2;
+    for (int i = 0; i < 32; i++) s_gs.vs.regs.sq_vtx_semantic[i] = 0xFFu;
+    s_gs.vs.regs.sq_vtx_semantic[0]          = 0;
+    s_gs.vs.regs.sq_vtx_semantic[1]          = 1;
+    s_gs.vs.regs.vgt_vertex_reuse_block_cntl = 14;
+    s_gs.vs.regs.vgt_hos_reuse_depth         = 16;
+    s_gs.vs.size                             = sizeof(s_gs_vs_code);
+    s_gs.vs.program                          = vsp;
+    s_gs.vs.mode                             = GX2_SHADER_MODE_UNIFORM_REGISTER;
+
+    memset(&s_gs.ps, 0, sizeof(s_gs.ps));
+    s_gs.ps.regs.sq_pgm_resources_ps   = 1u;           /* 1 GPR */
+    s_gs.ps.regs.sq_pgm_exports_ps     = 2u;           /* one color export */
+    s_gs.ps.regs.spi_ps_in_control_0   = 1u | (1u << 28); /* 1 interpolant, perspective gradients */
+    s_gs.ps.regs.num_spi_ps_input_cntl = 1;
+    s_gs.ps.regs.spi_ps_input_cntls[0] = 0x100u;       /* semantic 0, default (0,0,0,1) */
+    s_gs.ps.regs.cb_shader_mask        = 0xFu;         /* RT0 RGBA */
+    s_gs.ps.regs.cb_shader_control     = 1u;           /* RT0 enabled */
+    s_gs.ps.regs.db_shader_control     = 0x10u;        /* early Z then late Z (no depth buffer anyway) */
+    s_gs.ps.size                       = sizeof(s_gs_ps_code);
+    s_gs.ps.program                    = psp;
+    s_gs.ps.mode                       = GX2_SHADER_MODE_UNIFORM_REGISTER;
+
+    GX2AttribStream attribs[2];
+    memset(attribs, 0, sizeof(attribs));
+    for (uint32_t i = 0; i < 2; i++) {
+        attribs[i].location   = i;
+        attribs[i].buffer     = 0;
+        attribs[i].offset     = i * 8u;
+        attribs[i].format     = GX2_ATTRIB_FORMAT_FLOAT_32_32;
+        attribs[i].type       = GX2_ATTRIB_INDEX_PER_VERTEX;
+        attribs[i].mask       = GX2_SEL_MASK(GX2_SQ_SEL_X, GX2_SQ_SEL_Y, GX2_SQ_SEL_0, GX2_SQ_SEL_1);
+        attribs[i].endianSwap = GX2_ENDIAN_SWAP_DEFAULT;
+    }
+    GX2InitFetchShaderEx(&s_gs.fs, fsp, 2, attribs, GX2_FETCH_SHADER_TESSELLATION_NONE,
+                         GX2_TESSELLATION_MODE_DISCRETE);
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, fsp, fs_size);
+
+    /* Full-screen quad: x, y (clip space), u, v. Top-left first; v = 0 is the top of the image. */
+    static const float quad[16] = {-1, 1, 0, 0, 1, 1, 1, 0, 1, -1, 1, 1, -1, -1, 0, 1};
+    memcpy(s_gs.verts, quad, sizeof(quad));
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, s_gs.verts, sizeof(quad));
+
+    GX2InitSampler(&s_gs.sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_LINEAR);
+
+    s_gs_own_ctx = true;
+    GX2SetupContextStateEx(s_gs.ctx, TRUE); /* also makes it current: hand the GPU back to the game's state */
+    if (s_game_ctx) GX2SetContextState(s_game_ctx);
+    s_gs_own_ctx = false;
+    s_gs.failed  = false;
+    s_gs.ready   = true;
+    wr_log("gpu downscale: ready (fetch shader %u B)", fs_size);
+    return true;
+}
+
+/* Draws `src` scaled into `dst` (a buffer set up by ensure_stream with st->gpu). Returns false to fall back. */
+static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
+    GX2ContextState *game = s_game_ctx;
+    if (!s_gs.ready || !game) return false;
+    GX2Texture tex;
+    memset(&tex, 0, sizeof(tex));
+    tex.surface           = src->surface;
+    tex.surface.use       = GX2_SURFACE_USE_TEXTURE;
+    tex.viewFirstMip      = src->viewMip;
+    tex.viewNumMips       = 1;
+    tex.viewFirstSlice    = src->viewFirstSlice;
+    tex.viewNumSlices     = 1;
+    tex.compMap           = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+    GX2InitTextureRegs(&tex);
+    GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->surface.image, src->surface.imageSize);
+
+    s_gs_own_ctx = true;
+    GX2SetContextState(s_gs.ctx);
+    GX2SetColorBuffer(&dst->cb, GX2_RENDER_TARGET_0);
+    GX2SetViewport(0, 0, (float) dst->surf.width, (float) dst->surf.height, 0.0f, 1.0f);
+    GX2SetScissor(0, 0, dst->surf.width, dst->surf.height);
+    GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, 0, FALSE, TRUE);
+    GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, 0, 0, 0, 0, 0, 0, 0);
+    GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
+    GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_REGISTER);
+    GX2SetFetchShader(&s_gs.fs);
+    GX2SetVertexShader(&s_gs.vs);
+    GX2SetPixelShader(&s_gs.ps);
+    GX2SetPixelTexture(&tex, 0);
+    GX2SetPixelSampler(&s_gs.sampler, 0);
+    GX2SetAttribBuffer(0, 16 * sizeof(float), 4 * sizeof(float), s_gs.verts);
+    GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+    GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, dst->surf.image, dst->surf.imageSize); /* flush to memory */
+    GX2SetContextState(game);
+    s_gs_own_ctx = false;
+    s_gs.draws++;
+    return true;
+}
+
 static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
     stream_t *st = &s_streams[idx];
     if (st->ready) return src->width == st->src_w && src->height == st->src_h && src->format == st->src_fmt;
@@ -679,6 +844,7 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
     st->out_h &= ~1u;
     uint32_t total = 0;
     uint32_t nbufs = st->nbufs ? st->nbufs : 2u;
+    st->gpu        = s_dbg_stage != 3u && s_game_ctx && gs_init();
     for (uint32_t k = 0; k < 2; k++) {
         GX2Surface *l = &st->bufs[k].surf;
         memset(&st->bufs[k], 0, sizeof(st->bufs[k]));
@@ -687,24 +853,32 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
             continue;
         }
         l->dim       = GX2_SURFACE_DIM_TEXTURE_2D;
-        l->width     = src->width;
-        l->height    = src->height;
+        l->width     = st->gpu ? st->out_w : src->width;
+        l->height    = st->gpu ? st->out_h : src->height;
         l->depth     = 1;
         l->mipLevels = 1;
         l->format    = src->format;
         l->aa        = GX2_AA_MODE1X;
-        l->use       = GX2_SURFACE_USE_TEXTURE;
+        l->use       = st->gpu ? (GX2SurfaceUse) (GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER)
+                               : GX2_SURFACE_USE_TEXTURE;
         l->tileMode  = GX2_TILE_MODE_LINEAR_ALIGNED;
         GX2CalcSurfaceSizeAndAlignment(l);
         l->image = mem2_alloc(l->imageSize, l->alignment);
+        if (st->gpu && l->image) {
+            GX2ColorBuffer *cb = &st->bufs[k].cb;
+            memset(cb, 0, sizeof(*cb));
+            cb->surface       = *l;
+            cb->viewNumSlices = 1;
+            GX2InitColorBufferRegs(cb);
+        }
         total += l->imageSize;
         if (!l->image) {
             wr_log("%s copy buffer alloc failed (%u B)", s_stream_name[idx], l->imageSize);
             return false;
         }
     }
-    wr_log("%s ready src=%ux%u fmt=0x%X out=%ux%u step=%u bytes=%u", s_stream_name[idx], st->src_w, st->src_h,
-           st->src_fmt, st->out_w, st->out_h, st->step, total);
+    wr_log("%s ready src=%ux%u fmt=0x%X out=%ux%u step=%u bytes=%u gpu_downscale=%d", s_stream_name[idx], st->src_w,
+           st->src_h, st->src_fmt, st->out_w, st->out_h, st->step, total, st->gpu);
     st->failed = false;
     st->ready  = true;
     return true;
@@ -760,12 +934,13 @@ static const uint8_t s_lin2srgb[1024] = {
 /* Encoder: point-sample by s_step, convert to RGB565. GPU surfaces are little-endian in memory. */
 static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, uint16_t mask) {
     const uint32_t *src = (const uint32_t *) lin->image;
+    uint32_t step       = st->gpu && lin->width == st->out_w ? 1u : st->step; /* GPU already downscaled */
     bool ten_bit        = lin->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
     for (uint32_t y = 0; y < st->out_h; y++) {
-        const uint32_t *row = src + (size_t) (y * st->step) * lin->pitch;
-        DCInvalidateRange((void *) row, st->out_w * st->step * 4u); /* only the rows we sample */
+        const uint32_t *row = src + (size_t) (y * step) * lin->pitch;
+        DCInvalidateRange((void *) row, st->out_w * step * 4u); /* only the rows we sample */
         for (uint32_t x = 0; x < st->out_w; x++) {
-            uint32_t v = __builtin_bswap32(row[x * st->step]);
+            uint32_t v = __builtin_bswap32(row[x * step]);
             uint32_t r5, g6, b5;
             if (ten_bit) { /* R bits 0-9, G 10-19, B 20-29 */
                 r5 = s_lin2srgb[v & 0x3FFu] >> 3;
@@ -2072,6 +2247,7 @@ static bool foreign_process(void) {
     return s_game_upid && OSGetUPID() != s_game_upid;
 }
 
+
 static volatile uint32_t s_game_swaps;                   /* game-process GX2SwapScanBuffers calls */
 static uint32_t s_copy_frame[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}; /* s_game_swaps when each screen was last copied */
 static uint32_t s_deferred;                               /* captures moved to the next frame */
@@ -2131,7 +2307,13 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
         return;
     }
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
-    GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &dst->surf, 0, 0);
+    if (!st->gpu || !gs_draw(buffer, dst)) {
+        if (st->gpu) { /* no known game context state any more: this buffer can't take a full-size copy */
+            st->drop_busy++;
+            return;
+        }
+        GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &dst->surf, 0, 0);
+    }
     s_copy_frame[idx] = s_game_swaps;
     dst->captured_at = now;
     dst->pad_hold    = s_pad_hold;
@@ -2172,6 +2354,11 @@ static void game_fps_tick(OSTime now) {
         start = now;
         swaps = slow = worst_us = 0;
     }
+}
+
+DECL_FUNCTION(void, GX2SetContextState, GX2ContextState *state) {
+    real_GX2SetContextState(state);
+    if (!s_gs_own_ctx && !foreign_process()) s_game_ctx = state;
 }
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
@@ -2588,6 +2775,7 @@ static function_replacement_data_t s_patches[] = {
     REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer, LIBRARY_GX2, GX2CopyColorBufferToScanBuffer,
                                  FP_TARGET_PROCESS_ALL),
     REPLACE_FUNCTION_FOR_PROCESS(VPADRead, LIBRARY_VPAD, VPADRead, FP_TARGET_PROCESS_ALL),
+    REPLACE_FUNCTION_FOR_PROCESS(GX2SetContextState, LIBRARY_GX2, GX2SetContextState, FP_TARGET_PROCESS_ALL),
 };
 
 /* Everything above belonged to the previous process (heap, threads, FS client, patches); forget it. */
@@ -2598,6 +2786,9 @@ static void reset_for_new_process(void) {
     }
     s_patched_game = false;
     memset(s_streams, 0, sizeof(s_streams));
+    memset(&s_gs, 0, sizeof(s_gs)); /* its memory was the previous process's heap */
+    s_game_ctx   = NULL;
+    s_gs_own_ctx = false;
     memset(s_last_src, 0, sizeof(s_last_src));
     s_seen_src[0] = s_seen_src[1] = false;
     s_shared_ready = s_shared_failed = false;
