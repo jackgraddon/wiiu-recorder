@@ -78,7 +78,7 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 ## Current limits
 
 - Audio: 48 kHz 16-bit stereo. The TV video gets the TV sound; the GamePad video gets the GamePad speaker's sound
-  (also in the HOME Menu, whose navigation sounds play on the GamePad). Converted MP4s get an AAC track automatically.
+  (in the HOME Menu, whose navigation sounds play on the GamePad, they are also mixed into the TV audio). Converted MP4s get an AAC track automatically.
 - Button overlay covers the GamePad only (not Pro Controllers or Wii Remotes).
 - If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
   smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.

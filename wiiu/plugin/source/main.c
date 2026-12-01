@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.1"
+#define WR_VERSION "v0.6.2"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2242,8 +2242,12 @@ static void hax_peaks(uint32_t dev, const uint32_t *w) {
     }
 }
 
-/* v0.5.8: inside HOME the user heard the navigation sounds from the GamePad. v0.6.1 stores the HOME Menu's GamePad mix
- * as the GamePad video's audio (v0.5.9 mixed it into the TV audio). */
+/* Inside HOME the navigation sounds play on the GamePad. The HOME Menu's GamePad mix goes into the GamePad video's
+ * audio (v0.6.1) and is also mixed into the TV audio, since HOME is the one place where the TV video should carry
+ * GamePad sound (user decision, v0.6.2). The DRC callback keeps its latest block; the TV callback adds it in. */
+static int16_t s_hdrc_block[WR_AUD_BLOCK * 2];
+static volatile uint32_t s_hdrc_seq = 0, s_hdrc_used = 0;
+
 static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
 static ax_regcb_fn s_hax_reg = NULL;
 static uint32_t s_hax_check = 0;
@@ -2255,6 +2259,17 @@ static void ax_home_drc_cb(void *arg) {
     if (!w || !plausible_ptr(w[0])) return;
     s_hax_drc_layout = w[1];
     hax_peaks(1, w);
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    if (nch >= 2 && nsmp == WR_AUD_BLOCK && plausible_ptr(chs[0]) && plausible_ptr(chs[1])) {
+        const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
+        const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
+        for (uint32_t i = 0; i < nsmp; i++) {
+            s_hdrc_block[i * 2]     = sat16(l[i]);
+            s_hdrc_block[i * 2 + 1] = sat16(r[i]);
+        }
+        s_hdrc_seq++;
+    }
     if (s_home_audio_on && s_streams[1].wanted) aring_put(&s_ar_hdrc, w);
 }
 
@@ -2276,9 +2291,11 @@ static void ax_home_cb(void *arg) {
     const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
     uint32_t wpos    = s_haud_w;
     int16_t *dst     = &s_haud_ring[(wpos % WR_HAUD_FRAMES) * 2];
+    bool add_drc     = s_hdrc_seq != s_hdrc_used; /* a fresh GamePad block since the last TV block */
+    s_hdrc_used      = s_hdrc_seq;
     for (uint32_t i = 0; i < nsmp; i++) {
-        dst[i * 2]     = sat16(l[i]);
-        dst[i * 2 + 1] = sat16(r[i]);
+        dst[i * 2]     = sat16(l[i] + (add_drc ? s_hdrc_block[i * 2] : 0));
+        dst[i * 2 + 1] = sat16(r[i] + (add_drc ? s_hdrc_block[i * 2 + 1] : 0));
     }
     s_haud_time[(wpos / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] = OSGetTime();
     __atomic_store_n(&s_haud_w, wpos + nsmp, __ATOMIC_RELEASE);
