@@ -559,3 +559,11 @@ either encoder take either screen's HOME frame. Session closed cleanly on game e
 All four combos report status 1 (valid) at game start. Holding 1+2+D-pad Down and 1+2 on a Wii Remote worked. Held
 sideways, Aroma reports the D-pad in the upright orientation (so "Down" is the physical right when sideways);
 that is how the button-combo system reads Wii Remote buttons, and the combo can be changed in the settings.
+
+## v0.5.5: HOME Menu audio (first visit only, 2026-11-30)
+
+HOME visit 1: tap installed in the HOME process via `snd_core.rpl` (lib=2), same layout as games (`00060090`,
+6 ch × 144), 3393 callbacks, ~10 s of audio captured. HOME visit 2: `calls=0` — our callback was no longer being
+called, so the HOME Menu evidently re-registers its own final-mix callback (or restarts AX) when it opens again.
+HOME video: 145/146 and 167/165 frames per screen encoded. v0.5.6 re-checks the HOME callback about twice a second
+and re-chains it.

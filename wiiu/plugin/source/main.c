@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.5"
+#define WR_VERSION "v0.5.6"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2050,7 +2050,10 @@ static volatile uint32_t s_haud_w = 0, s_haud_r = 0;
 static volatile bool s_home_audio_on = false;
 static volatile bool s_hax_installed = false;
 static AXDeviceFinalMixCallback s_hax_prev = NULL;
-static volatile uint32_t s_hax_calls = 0, s_hax_bad = 0, s_hax_layout = 0, s_hax_lib = 0;
+static volatile uint32_t s_hax_calls = 0, s_hax_bad = 0, s_hax_layout = 0, s_hax_lib = 0, s_hax_reinstalls = 0;
+static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
+static ax_regcb_fn s_hax_reg = NULL;
+static uint32_t s_hax_check = 0;
 
 static void ax_home_cb(void *arg) {
     if (s_hax_prev) s_hax_prev(arg);
@@ -2079,7 +2082,21 @@ static void ax_home_cb(void *arg) {
 
 /* Runs in the HOME Menu process (from our swap hook). Function pointers are resolved there, per process. */
 static void home_audio_tick(void) {
-    if (s_hax_installed || !s_cfg_home) return;
+    if (!s_cfg_home) return;
+    /* v0.5.5 recorded HOME audio only on the first HOME visit: the HOME Menu re-registers its own final-mix callback
+     * (or restarts AX) each time it opens, replacing ours. Re-check about twice a second and re-chain. */
+    if (s_hax_installed) {
+        if (++s_hax_check < 30u) return;
+        s_hax_check                  = 0;
+        AXDeviceFinalMixCallback cur = NULL;
+        s_hax_get(AX_DEVICE_TYPE_TV, &cur);
+        if (cur != ax_home_cb) {
+            s_hax_prev = cur;
+            s_hax_reg(AX_DEVICE_TYPE_TV, ax_home_cb);
+            s_hax_reinstalls++;
+        }
+        return;
+    }
     static const char *const libs[] = {"sndcore2.rpl", "snd_core.rpl"};
     for (int i = 0; i < 2; i++) {
         OSDynLoad_Module m = NULL;
@@ -2089,8 +2106,11 @@ static void home_audio_tick(void) {
         OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "AXGetDeviceFinalMixCallback", &g);
         OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "AXRegisterDeviceFinalMixCallback", &r);
         if (!a || !g || !r || !((ax_isinit_fn) a)()) continue;
-        ((ax_getcb_fn) g)(AX_DEVICE_TYPE_TV, &s_hax_prev);
-        ((ax_regcb_fn) r)(AX_DEVICE_TYPE_TV, ax_home_cb);
+        s_hax_get = (ax_getcb_fn) g;
+        s_hax_reg = (ax_regcb_fn) r;
+        s_hax_get(AX_DEVICE_TYPE_TV, &s_hax_prev);
+        if (s_hax_prev == ax_home_cb) s_hax_prev = NULL; /* never chain to ourselves */
+        s_hax_reg(AX_DEVICE_TYPE_TV, ax_home_cb);
         s_hax_installed = true;
         s_hax_lib       = (uint32_t) i + 1u;
         return;
@@ -2360,8 +2380,8 @@ ON_ACQUIRED_FOREGROUND() {
            s_hb_alloc_fail[0], s_hb_alloc_fail[1], s_hb_mismatch[0], s_hb_mismatch[1], s_hb_us_max / 1000u);
     s_hb_copies[0] = s_hb_copies[1] = s_xf_done[0] = s_xf_done[1] = s_xf_dropped[0] = s_xf_dropped[1] = 0;
     s_hb_us_max = 0;
-    wr_log("home audio: lib=%u installed=%d calls=%u bad=%u layout=%08X frames=%u", s_hax_lib, s_hax_installed,
-           s_hax_calls, s_hax_bad, s_hax_layout, s_haud_w);
+    wr_log("home audio: lib=%u installed=%d reinstalls=%u calls=%u bad=%u layout=%08X frames=%u", s_hax_lib,
+           s_hax_installed, s_hax_reinstalls, s_hax_calls, s_hax_bad, s_hax_layout, s_haud_w);
     s_hax_calls = 0;
     s_foreign_copies[0] = s_foreign_copies[1] = s_foreign_swaps = 0;
 }
