@@ -31,8 +31,9 @@
 #define ROOT       "fs:/vol/external01/wiiu-recorder"
 #endif
 #define THUMBDIR   ROOT "/.viewer/thumbs"
-#define THUMB_W    160
-#define THUMB_H    90
+#define THUMB_W    320
+#define THUMB_H    180
+#define FOOTER_H   52
 #define MAX_RECS   512
 #define SCREEN_W   1280
 #define SCREEN_H   720
@@ -98,7 +99,7 @@ static int scan_part(const char *path, int want_thumb, uint16_t *thumb, uint32_t
     if (!f) return 0;
     setvbuf(f, NULL, _IOFBF, 64 * 1024);
     uint8_t h[32];
-    int got_thumb = 0, any = 0;
+    int got_thumb = 0, any = 0, tried = 0;
     if (fread(h, 1, 32, f) != 32 || memcmp(h, "RWU1", 4) != 0) {
         fclose(f);
         return 0;
@@ -120,10 +121,17 @@ static int scan_part(const char *path, int want_thumb, uint16_t *thumb, uint32_t
                 uint16_t *frame  = malloc(tv_w * tv_h * 2u);
                 if (payload && frame && fread(payload, 1, size, f) == size &&
                     codec_q565_decode(payload, size, frame, tv_w * tv_h) == 0) {
+                    uint32_t lum = 0;
                     for (int y = 0; y < THUMB_H; y++)
-                        for (int x = 0; x < THUMB_W; x++)
-                            thumb[y * THUMB_W + x] = frame[(y * tv_h / THUMB_H) * tv_w + x * tv_w / THUMB_W];
-                    got_thumb = 1;
+                        for (int x = 0; x < THUMB_W; x++) {
+                            uint16_t v = frame[(y * tv_h / THUMB_H) * tv_w + x * tv_w / THUMB_W];
+                            thumb[y * THUMB_W + x] = v;
+                            lum += (v >> 11) + ((v >> 5) & 63) / 2u + (v & 31);
+                        }
+                    /* a black or near-black opening frame (fade-in, loading) makes a poor thumbnail: try the next
+                     * ~3 s of frames for a brighter one, keeping the last tried if none is */
+                    tried++;
+                    got_thumb = lum / (THUMB_W * THUMB_H) >= 6u || tried >= 45;
                 } else if (payload) {
                     free(payload);
                     free(frame);
@@ -145,17 +153,17 @@ static int scan_part(const char *path, int want_thumb, uint16_t *thumb, uint32_t
         }
     }
     fclose(f);
-    return got_thumb ? 2 : any;
+    return (got_thumb || tried) ? 2 : any;
 }
 
-/* Thumbnail cache: "RWVT", duration ms, then THUMB_W x THUMB_H RGB565. */
+/* Thumbnail cache (v2, 320x180): "RWV2", duration ms, then THUMB_W x THUMB_H RGB565. */
 static int load_cache(rec_t *r) {
     char p[192];
     snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
     FILE *f = fopen(p, "rb");
     if (!f) return 0;
     uint8_t h[8];
-    int ok = fread(h, 1, 8, f) == 8 && memcmp(h, "RWVT", 4) == 0 && fread(r->thumb, 2, THUMB_W * THUMB_H, f) ==
+    int ok = fread(h, 1, 8, f) == 8 && memcmp(h, "RWV2", 4) == 0 && fread(r->thumb, 2, THUMB_W * THUMB_H, f) ==
                                                                         THUMB_W * THUMB_H;
     fclose(f);
     if (ok) {
@@ -172,7 +180,7 @@ static void save_cache(const rec_t *r) {
     snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
     FILE *f = fopen(p, "wb");
     if (!f) return;
-    uint8_t h[8] = {'R', 'W', 'V', 'T', (uint8_t) (r->duration_ms >> 24), (uint8_t) (r->duration_ms >> 16),
+    uint8_t h[8] = {'R', 'W', 'V', '2', (uint8_t) (r->duration_ms >> 24), (uint8_t) (r->duration_ms >> 16),
                     (uint8_t) (r->duration_ms >> 8), (uint8_t) r->duration_ms};
     fwrite(h, 1, 8, f);
     fwrite(r->thumb, 2, THUMB_W * THUMB_H, f);
@@ -314,10 +322,12 @@ static void draw_library(int sel, int top_row) {
     if (s_nrecs == 0) text(s_font, "No recordings yet. Record with the wiiu-recorder plugin.", GRID_X, GRID_Y, GREY,
                            SCREEN_W);
     int rows_visible = (SCREEN_H - GRID_Y) / TILE_H + 1;
+    SDL_Rect grid_clip = {0, GRID_Y - 10, SCREEN_W, SCREEN_H - FOOTER_H - (GRID_Y - 10)};
+    SDL_RenderSetClipRect(s_ren, &grid_clip);
     for (int i = top_row * COLS; i < s_nrecs && i < (top_row + rows_visible) * COLS; i++) {
         rec_t *r = &s_recs[i];
         int x = GRID_X + (i % COLS) * (TILE_W + 16), y = GRID_Y + (i / COLS - top_row) * TILE_H;
-        if (i == sel) fill(x - 6, y - 6, TILE_W + 12, TILE_H - 10, 70, 140, 230);
+        if (i == sel) fill(x - 5, y - 5, TILE_W + 10, 176, 90, 160, 255); /* outline around the thumbnail */
         fill(x, y, TILE_W, 166, 0, 0, 0);
         if (r->has_thumb && !r->tex) {
             r->tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
@@ -335,13 +345,16 @@ static void draw_library(int sel, int top_row) {
         snprintf(len, sizeof len, "%u:%02u", (unsigned) (r->duration_ms / 60000), (unsigned) (r->duration_ms / 1000 % 60));
         fill(x + TILE_W - 76, y + 132, 70, 28, 0, 0, 0);
         text(s_small, len, x + TILE_W - 68, y + 134, WHITE, 70);
-        text(s_small, r->title, x, y + 172, WHITE, TILE_W);
+        text(s_small, r->title, x, y + 176, i == sel ? (SDL_Color){120, 185, 255, 255} : WHITE, TILE_W);
         char date[32];
         struct tm *tm = localtime(&r->mtime);
         strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
-        text(s_small, date, x, y + 198, GREY, TILE_W);
+        text(s_small, date, x, y + 202, GREY, TILE_W);
     }
-    text(s_small, "A Play   + Rescan   HOME Exit", GRID_X, SCREEN_H - 34, GREY, SCREEN_W);
+    SDL_RenderSetClipRect(s_ren, NULL);
+    fill(0, SCREEN_H - FOOTER_H, SCREEN_W, FOOTER_H, 16, 17, 23);
+    fill(0, SCREEN_H - FOOTER_H, SCREEN_W, 1, 45, 48, 60);
+    text(s_small, "A Play     + Rescan     HOME Exit", GRID_X, SCREEN_H - FOOTER_H + 13, GREY, SCREEN_W);
 }
 
 /* ---- player (v0.2) -------------------------------------------------------------------------------------------
@@ -567,6 +580,7 @@ int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0) return 1;
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling for thumbnails and video */
     SDL_Window *win = SDL_CreateWindow("Recorder Viewer", 0, 0, SCREEN_W, SCREEN_H, 0);
     s_ren           = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     void *font_data = NULL;
