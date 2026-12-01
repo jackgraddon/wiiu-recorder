@@ -469,6 +469,24 @@ static void player_seek_part(player_t *p, int k) {
     p->ended          = 0;
 }
 
+/* The system's loading jingle keeps playing until the app has an audio output open, so the library keeps a
+ * silent one open; the player swaps it for its own while playing. */
+static SDL_AudioDeviceID s_idle_audio;
+static void idle_audio(int on) {
+    if (on && !s_idle_audio) {
+        SDL_AudioSpec want = {0};
+        want.freq          = 48000;
+        want.format        = AUDIO_S16MSB;
+        want.channels      = 2;
+        want.samples       = 1024;
+        s_idle_audio       = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+        if (s_idle_audio) SDL_PauseAudioDevice(s_idle_audio, 0); /* nothing queued: plays silence */
+    } else if (!on && s_idle_audio) {
+        SDL_CloseAudioDevice(s_idle_audio);
+        s_idle_audio = 0;
+    }
+}
+
 static void play_recording(const rec_t *r) {
     static char parts[256][32];
     player_t p;
@@ -478,6 +496,7 @@ static void play_recording(const rec_t *r) {
     p.nparts         = list_parts(p.dir, parts, 256);
     p.clock_base_rec = -1;
     if (p.nparts == 0 || !player_open_part(&p, 0)) return;
+    idle_audio(0);
     int first = 1;
     for (;;) {
         SDL_Event ev;
@@ -538,6 +557,7 @@ out:
     if (p.tex) SDL_DestroyTexture(p.tex);
     free(p.frame);
     free(p.buf);
+    idle_audio(1);
 }
 
 int main(int argc, char **argv) {
@@ -552,6 +572,7 @@ int main(int argc, char **argv) {
     s_font  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 34);
     s_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 22);
     ACPInitialize();
+    idle_audio(1);
 
     s_recs = calloc(MAX_RECS, sizeof(rec_t));
     if (s_recs) scan_library(draw_progress);
