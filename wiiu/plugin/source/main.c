@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.3"
+#define WR_VERSION "v0.7.4"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1024,9 +1024,13 @@ static void encode_xframe(uint32_t idx, xframe_t *xf) {
     s_xf_done[idx]++;
 }
 
+/* Per-screen encoder timing (wall clock, us): downscale/convert vs compress, and frames taken by the other core. */
+static volatile uint32_t s_enc_claim[2];
+static uint32_t s_ds_us[2], s_cx_us[2], s_enc_n[2], s_enc_stolen[2];
+
 static int encoder_main(int argc, void *argv) {
     (void) argv;
-    uint32_t idx = (uint32_t) argc; /* 0 TV, 1 GamePad */
+    uint32_t own = (uint32_t) argc; /* 0 TV (core 0), 1 GamePad (core 2) */
     while (!s_stop_threads) {
         /* HOME Menu frames: either encoder takes either screen's frame (v0.5.1: the TV encoder on core 0 encoded one
          * HOME frame and then stalled while the game was in the background; the core-2 encoder kept going). */
@@ -1039,10 +1043,22 @@ static int encoder_main(int argc, void *argv) {
             }
         }
         if (did) continue;
-        if (!__atomic_load_n(&s_enc_busy[idx], __ATOMIC_ACQUIRE)) {
+        /* v0.7.4: either encoder takes either screen's frame, its own first. In busy games the game keeps core 0
+         * so busy that the TV encoder there fell behind (MK8 200cc: ~1/3 of TV frames skipped) while the core-2
+         * encoder sat idle. */
+        uint32_t idx = 2u;
+        for (uint32_t k = 0; k < 2 && idx == 2u; k++) {
+            uint32_t j = k == 0 ? own : own ^ 1u, zero = 0u;
+            if (__atomic_load_n(&s_enc_busy[j], __ATOMIC_ACQUIRE) &&
+                __atomic_compare_exchange_n(&s_enc_claim[j], &zero, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                idx = j;
+            }
+        }
+        if (idx == 2u) {
             OSSleepTicks(OSMillisecondsToTicks(2));
             continue;
         }
+        if (idx != own) s_enc_stolen[idx]++;
         /* Claim the next ring slot (state 2 = being filled) so the writer keeps file order. */
         OSLockMutex(&s_ring_mutex);
         ring_slot_t *slot = &s_ring[s_enc_slot];
@@ -1063,6 +1079,7 @@ static int encoder_main(int argc, void *argv) {
                 downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
                           codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
             }
+            OSTime t1 = OSGetTime();
             size_t n = 0;
             if (stage) {
             } else if (codec == 3u) {
@@ -1092,10 +1109,15 @@ static int encoder_main(int argc, void *argv) {
             slot->pad_hold = src_buf->pad_hold;
             memcpy(slot->pad_sticks, src_buf->pad_sticks, 4);
             slot->size    = (uint32_t) n;
-            __atomic_add_fetch(&s_enc_us_sum, (uint32_t) OSTicksToMicroseconds(OSGetTime() - t0), __ATOMIC_RELAXED);
+            OSTime t2 = OSGetTime();
+            __atomic_add_fetch(&s_enc_us_sum, (uint32_t) OSTicksToMicroseconds(t2 - t0), __ATOMIC_RELAXED);
+            s_ds_us[idx] += (uint32_t) OSTicksToMicroseconds(t1 - t0);
+            s_cx_us[idx] += (uint32_t) OSTicksToMicroseconds(t2 - t1);
+            s_enc_n[idx]++;
             __atomic_store_n(&slot->state, 1u, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&s_enc_busy[idx], false, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_enc_claim[idx], 0u, __ATOMIC_RELEASE); /* after busy: never re-encode a finished frame */
     }
     return 0;
 }
@@ -1810,6 +1832,13 @@ static void log_stats(const char *tag) {
     last_t       = now;
     uint32_t enc = s_encoded;
     uint32_t cap = s_fs_us ? (uint32_t) (s_fs_bytes * 1000u / s_fs_us) : 0u; /* KB/s while actually writing */
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t n = s_enc_n[i] ? s_enc_n[i] : 1u;
+        wr_log("  %s encode: frames=%u downscale_ms=%u.%u compress_ms=%u.%u by_other_core=%u", i ? "gp" : "tv",
+               s_enc_n[i], s_ds_us[i] / n / 1000u, s_ds_us[i] / n / 100u % 10u, s_cx_us[i] / n / 1000u,
+               s_cx_us[i] / n / 100u % 10u, s_enc_stolen[i]);
+        s_ds_us[i] = s_cx_us[i] = s_enc_n[i] = s_enc_stolen[i] = 0;
+    }
     wr_log("%s tv=%u/%u gp=%u/%u (slots/skipped) written=%u drop_ring=%u too_big=%u enc_ms=%u mb=%u need_kbps=%u "
            "sd_kbps=%u ring=%u",
            tag, s_streams[0].slots, s_streams[0].drop_busy, s_streams[1].slots, s_streams[1].drop_busy, s_written,
@@ -2843,6 +2872,7 @@ static void reset_for_new_process(void) {
     s_stage_len = 0;
     s_enc_slot = s_wr_slot = 0;
     s_enc_busy[0] = s_enc_busy[1] = false;
+    s_enc_claim[0] = s_enc_claim[1] = 0;
     s_stop_threads = s_open_req = s_close_req = s_file_open = s_file_failed = false;
     s_warmed_up = false;
     s_encoder[0] = s_encoder[1] = s_writer = s_copier = NULL;
