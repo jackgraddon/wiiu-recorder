@@ -20,6 +20,7 @@
 #include <coreinit/debug.h>
 #include <coreinit/dynload.h>
 #include <coreinit/filesystem.h>
+#include <coreinit/memdefaultheap.h>
 #include <coreinit/memexpheap.h>
 #include <coreinit/mutex.h>
 #include <coreinit/memheap.h>
@@ -48,7 +49,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.5"
+#define WR_VERSION "v0.6.6"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -403,7 +404,7 @@ static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_Co
 #define WR_COPY_TIMEOUT   120u
 #define WR_SD_DIR         "/vol/external01/wiiu-recorder"
 
-typedef enum { BUF_FREE, BUF_QUEUED, BUF_GPU, BUF_READY, BUF_ENC } buf_state_t;
+typedef enum { BUF_FREE, BUF_QUEUED, BUF_GPU, BUF_READY, BUF_ENC, BUF_UNUSED } buf_state_t;
 typedef struct {
     GX2Surface surf;
     buf_state_t state;
@@ -435,6 +436,7 @@ static volatile bool s_warm_req = false;
 typedef struct {
     copy_buf_t bufs[2];
     bool ready, failed, wanted;
+    uint32_t nbufs; /* GPU copy buffers: 2 (copy overlaps encode) or 1 in low-memory mode */
     uint32_t src_w, src_h, src_fmt, step, out_w, out_h;
     OSTime next_capture;
     uint32_t slots, drop_busy;
@@ -565,6 +567,32 @@ static void *mem2_alloc(uint32_t size, uint32_t align) {
     return p;
 }
 
+/* CPU-only buffers (frame scratch, the compressed-frame queue, audio rings) don't need to be GPU-visible, so they
+ * come from the plugin's own heap (Aroma memory, which MEMAllocFromDefaultHeapEx returns inside a plugin) instead of
+ * the game's heap (v0.6.6: Mario Kart 8 only had ~19 MB free). Falls back to the game heap if that fails. */
+static uint32_t s_cpu_heap_bytes = 0, s_cpu_fallback_bytes = 0;
+/* Unlike the game heap (gone when the game closes), the plugin heap persists: remember what we took so it can be
+ * returned when the next process starts. */
+static void *s_cpu_allocs[32];
+static uint32_t s_cpu_alloc_count = 0;
+
+static void *cpu_alloc(uint32_t size) {
+    void *p = s_cpu_alloc_count < 32u ? MEMAllocFromDefaultHeapEx(size, 64) : NULL;
+    if (p) {
+        s_cpu_allocs[s_cpu_alloc_count++] = p;
+        s_cpu_heap_bytes += size;
+        return p;
+    }
+    s_cpu_fallback_bytes += size;
+    return mem2_alloc(size, 64);
+}
+
+static void cpu_free_all(void) {
+    for (uint32_t i = 0; i < s_cpu_alloc_count; i++) MEMFreeToDefaultHeap(s_cpu_allocs[i]);
+    s_cpu_alloc_count = 0;
+    s_cpu_heap_bytes = s_cpu_fallback_bytes = 0;
+}
+
 static void put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t) (v >> 24);
     p[1] = (uint8_t) (v >> 16);
@@ -588,23 +616,25 @@ static bool ensure_shared(void) {
     if (s_shared_ready) return true;
     if (s_shared_failed) return false;
     s_shared_failed = true;
-    s_frame[0] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
-    s_frame[1] = mem2_alloc(WR_MAX_PIXELS * 2u, 64);
+    s_frame[0] = cpu_alloc(WR_MAX_PIXELS * 2u);
+    s_frame[1] = cpu_alloc(WR_MAX_PIXELS * 2u);
     s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
-    s_aud_ring = mem2_alloc(WR_AUD_FRAMES * 4u, 64);
-    s_aud_time = mem2_alloc(WR_AUD_BLOCKS * sizeof(OSTime), 64);
-    s_ar_drc.ring = mem2_alloc(WR_AUD_BLOCK * s_ar_drc.blocks * 4u, 64);
-    s_ar_drc.time = mem2_alloc(s_ar_drc.blocks * sizeof(OSTime), 64);
+    s_aud_ring = cpu_alloc(WR_AUD_FRAMES * 4u);
+    s_aud_time = cpu_alloc(WR_AUD_BLOCKS * sizeof(OSTime));
+    s_ar_drc.ring = cpu_alloc(WR_AUD_BLOCK * s_ar_drc.blocks * 4u);
+    s_ar_drc.time = cpu_alloc(s_ar_drc.blocks * sizeof(OSTime));
     if (!s_frame[0] || !s_frame[1] || !s_stage) return false;
     OSInitMutex(&s_ring_mutex);
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
         s_ring[i].state = 0;
-        s_ring[i].data  = mem2_alloc(32u + WR_RING_CAP, 64);
+        s_ring[i].data  = cpu_alloc(32u + WR_RING_CAP);
         if (!s_ring[i].data) {
             wr_log("ring alloc failed at slot %u", i);
             return false;
         }
     }
+    wr_log("memory: CPU buffers %u KB from the plugin heap, %u KB fell back to the game heap", s_cpu_heap_bytes >> 10,
+           s_cpu_fallback_bytes >> 10);
     s_shared_failed = false;
     s_shared_ready  = true;
     return true;
@@ -636,9 +666,14 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
     st->out_w &= ~1u; /* H.264 4:2:0 needs even sizes (854x480 GamePad / 2 = 427) */
     st->out_h &= ~1u;
     uint32_t total = 0;
+    uint32_t nbufs = st->nbufs ? st->nbufs : 2u;
     for (uint32_t k = 0; k < 2; k++) {
         GX2Surface *l = &st->bufs[k].surf;
         memset(&st->bufs[k], 0, sizeof(st->bufs[k]));
+        if (k >= nbufs) {
+            st->bufs[k].state = BUF_UNUSED;
+            continue;
+        }
         l->dim       = GX2_SURFACE_DIM_TEXTURE_2D;
         l->width     = src->width;
         l->height    = src->height;
@@ -1564,32 +1599,45 @@ static OSTime s_last_save_press = 0;
  * Replay started, right after the recorder took ~18 MB (TV + GamePad + shared buffers) - most likely the game then
  * failed an allocation of its own. Before the first allocation, check what the game has free and keep a margin for
  * it; if the full set doesn't fit, record the TV only; if that doesn't fit either, don't record. */
-#define WR_MEM_MARGIN (16u * 1024u * 1024u)
+#define WR_MEM_MARGIN (10u * 1024u * 1024u)
 
+/* What the recorder takes from the game's heap (GPU copy buffers, the SD staging buffer, thread stacks). The rest is
+ * in the plugin heap (cpu_alloc). */
 static uint32_t shared_bytes(void) {
-    return WR_MAX_PIXELS * 4u + WR_STAGE_CAP + WR_AUD_FRAMES * 4u + WR_AUD_BLOCKS * 8u + WR_AUD_BLOCK * 1000u * 4u +
-           8000u + WR_RING_SLOTS * (32u + WR_RING_CAP) + 4u * WR_THREAD_STACK + WR_IO_CHUNK + 64u * 1024u;
+    return WR_STAGE_CAP + 4u * WR_THREAD_STACK + WR_IO_CHUNK + 128u * 1024u;
 }
 
-static uint32_t stream_bytes(uint32_t i) {
-    return s_seen_src[i] ? 2u * s_last_src[i].width * s_last_src[i].height * 4u + 64u * 1024u : 0u;
+static uint32_t stream_bytes(uint32_t i, uint32_t nbufs) {
+    return s_seen_src[i] ? nbufs * s_last_src[i].width * s_last_src[i].height * 4u + 64u * 1024u : 0u;
 }
 
-/* Decides which screens fit; returns false if not even one does. */
+/* Low-memory ladder (v0.6.6): both screens with 2 copy buffers each -> GamePad with 1 -> both with 1 -> TV only (2,
+ * then 1). One copy buffer means a copy can't overlap the previous frame's encode, so a few more frames are skipped,
+ * but nothing else changes. Returns false if not even TV-only fits. */
 static bool memory_check(bool want[2]) {
     if (s_shared_ready && (s_streams[0].ready || !want[0]) && (s_streams[1].ready || !want[1])) return true;
     MEMHeapHandle mem2 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM2);
     uint32_t free      = mem2 ? MEMGetAllocatableSizeForExpHeapEx(mem2, 64) : 0u;
-    uint32_t need      = (s_shared_ready ? 0u : shared_bytes()) + (want[0] && !s_streams[0].ready ? stream_bytes(0) : 0u) +
-                    (want[1] && !s_streams[1].ready ? stream_bytes(1) : 0u);
-    wr_log("memory: game heap largest free block %u KB, recorder needs %u KB (+%u KB margin)", free >> 10, need >> 10,
-           WR_MEM_MARGIN >> 10);
-    if (free >= need + WR_MEM_MARGIN) return true;
-    if (want[0] && want[1] && !s_streams[1].ready && free >= need - stream_bytes(1) + WR_MEM_MARGIN) {
-        want[1] = false;
-        notify("wiiu-recorder: low memory in this game - recording the TV only");
+    uint32_t base      = s_shared_ready ? 0u : shared_bytes();
+    static const uint8_t ladder[][3] = {{2, 2, 0}, {2, 1, 0}, {1, 1, 0}, {2, 0, 1}, {1, 0, 1}}; /* tv, gp, tv-only */
+    for (uint32_t i = 0; i < sizeof(ladder) / sizeof(ladder[0]); i++) {
+        uint32_t tv = want[0] ? ladder[i][0] : 0u, gp = want[1] ? ladder[i][1] : 0u;
+        if (!tv && !gp) continue;
+        uint32_t need = base + (tv && !s_streams[0].ready ? stream_bytes(0, tv) : 0u) +
+                        (gp && !s_streams[1].ready ? stream_bytes(1, gp) : 0u);
+        if (free < need + WR_MEM_MARGIN) continue;
+        wr_log("memory: game heap largest free block %u KB; using tv=%u gp=%u copy buffers (%u KB, %u KB margin)",
+               free >> 10, tv, gp, need >> 10, WR_MEM_MARGIN >> 10);
+        if (!s_streams[0].ready) s_streams[0].nbufs = tv;
+        if (!s_streams[1].ready) s_streams[1].nbufs = gp;
+        if (want[1] && !gp) {
+            want[1] = false;
+            notify("wiiu-recorder: low memory in this game - recording the TV only");
+        }
+        if (want[0] && !tv) want[0] = false;
         return true;
     }
+    wr_log("memory: game heap largest free block %u KB is too small even for TV-only", free >> 10);
     notify("wiiu-recorder: this game doesn't have enough free memory to record");
     return false;
 }
@@ -2523,6 +2571,7 @@ static void reset_for_new_process(void) {
     memset(s_last_src, 0, sizeof(s_last_src));
     s_seen_src[0] = s_seen_src[1] = false;
     s_shared_ready = s_shared_failed = false;
+    cpu_free_all(); /* the previous process's threads are gone, so nothing uses these any more */
     memset(s_ring, 0, sizeof(s_ring));
     s_frame[0] = s_frame[1] = NULL;
     s_stage = NULL;

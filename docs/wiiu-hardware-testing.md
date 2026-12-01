@@ -619,3 +619,11 @@ session (crashed before the 5 s flush). The ~15 s SD warm-up did not happen (its
 the ~18 MB of recording buffers), which points at the game heap running out: the recorder took ~18 MB and MK8 then
 failed an allocation of its own. v0.6.5 checks the game's free heap before allocating (16 MB margin), falls back
 to TV-only, or refuses with a notification, and logs the rejected audio layout.
+
+## v0.6.5 in Mario Kart 8 (2026-11-30)
+
+Memory guard: MK8's game heap had a largest free block of **19,274 KB**; the recorder needed 18,997 KB plus the
+16 MB margin, so it refused (no crash). MK8's audio layout is `00060060` (6 ch × **96** samples at 333 calls/s =
+**32 kHz**), which the 144-sample check rejected. v0.6.6 moves CPU-only buffers (compressed-frame queue, frame
+scratch, audio rings, ~6.5 MB) to the plugin heap (freed when the next game starts), uses a 10 MB margin and a
+low-memory ladder (fewer GPU copy buffers, then TV only). 32 kHz audio is next.
