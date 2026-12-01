@@ -12,6 +12,15 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
 - **Wii U Menu capture (later, optional):** carry one recording across programs (menu → game → menu) on a single
   timeline, using plugin-shared memory, rather than separate per-program recordings.
 
+## Next for the Viewer app (2026-11-30)
+
+- **Splash image** for the ~7 s while the Wii U hands the screen to the app (the `.wuhb` TV/DRC splash images),
+  instead of a grey screen.
+- **App icon** for the Wii U Menu (`APP_ICON` in `wiiu/viewer/Makefile`).
+- Optional: one index file for the library so start-up reads one file instead of one per recording (~1.2 s with 56).
+- Sharing to a phone (QR code + HTTP, see the Viewer design doc); game icons on tiles; remember sort/filter;
+  trash instead of permanent delete.
+
 ## Later / polish
 
 - **Controller overlay polish + themes.** The v0.2.0 `--buttons` overlay works but looks rough. Make it look good,
