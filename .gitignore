@@ -68,3 +68,5 @@ tests/host/test_update
 tests/host/test_support
 *.wuhb
 *.rpx
+wiiu/viewer/desktop/viewer-preview
+*.dSYM/

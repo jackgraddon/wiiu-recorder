@@ -12,7 +12,9 @@
 #include <SDL_ttf.h>
 #include <coreinit/memory.h>
 #include <dirent.h>
+#ifdef __WIIU__
 #include <malloc.h>
+#endif
 #include <nn/acp/client.h>
 #include <nn/acp/title.h>
 #include <stdint.h>
@@ -25,7 +27,9 @@
 
 #include "codec.h"
 
+#ifndef ROOT /* the Mac preview (desktop/) points this at a local folder */
 #define ROOT       "fs:/vol/external01/wiiu-recorder"
+#endif
 #define THUMBDIR   ROOT "/.viewer/thumbs"
 #define THUMB_W    160
 #define THUMB_H    90
@@ -338,7 +342,6 @@ static void draw_library(int sel, int top_row) {
         text(s_small, date, x, y + 198, GREY, TILE_W);
     }
     text(s_small, "A Play   + Rescan   HOME Exit", GRID_X, SCREEN_H - 34, GREY, SCREEN_W);
-    SDL_RenderPresent(s_ren);
 }
 
 /* ---- player (v0.2) -------------------------------------------------------------------------------------------
@@ -604,6 +607,20 @@ int main(int argc, char **argv) {
         if (row < top_row) top_row = row;
         if (row > top_row + 1) top_row = row - 1;
         draw_library(sel, top_row);
+#ifdef __WIIU__
+        SDL_RenderPresent(s_ren);
+#else
+        /* Mac preview: VIEWER_SHOT=file.bmp saves the library screen and exits (for screenshots/reviews). */
+        static int frames;
+        const char *shot = getenv("VIEWER_SHOT");
+        if (shot && ++frames == 10) {
+            SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, SCREEN_W, SCREEN_H, 32, SDL_PIXELFORMAT_ARGB8888);
+            SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch);
+            SDL_SaveBMP(sf, shot);
+            running = 0;
+        }
+        SDL_RenderPresent(s_ren);
+#endif
     }
 
     ACPFinalize();
