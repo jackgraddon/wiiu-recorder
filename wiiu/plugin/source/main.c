@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.0"
+#define WR_VERSION "v0.6.1"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -108,7 +108,8 @@ static void wr_log(const char *fmt, ...) {
     vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
     logbuf_put(line);
-    if (s_module_ready || s_udp_ready) WHBLogPrintf("[wiiu-recorder] %s\n", line);
+    /* WHB logging was set up for one process; from another (the HOME Menu) only the SD log ring is used. */
+    if ((s_module_ready || s_udp_ready) && OSGetUPID() == s_key_upid) WHBLogPrintf("[wiiu-recorder] %s\n", line);
 }
 
 /* ============================================================================================================
@@ -341,10 +342,16 @@ static void on_record_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_
     s_toggle_request = true; /* acted on by the game thread in the GX2 hook */
 }
 
+static bool s_sess_is_on(void);
+static void process_save_press_home(void);
 static volatile OSTime s_wm_save_at = 0; /* pending Wii Remote clip request (see WM_SAVE_DELAY_MS) */
 
 static void on_save_combo(WUPSButtonCombo_ControllerTypes by, WUPSButtonCombo_ComboHandle handle, void *ctx) {
     note_controller(by);
+    if (OSGetUPID() == 5u && s_sess_is_on()) { /* HOME Menu open: handle it right here (see process_save_press) */
+        process_save_press_home();
+        return;
+    }
     if (s_fb_wpad >= 0) {
         s_wm_save_at = OSGetTime() + OSMillisecondsToTicks(WM_SAVE_DELAY_MS);
         (void) handle;
@@ -475,6 +482,14 @@ static volatile bool s_aud_on;
 static bool s_ax_installed;
 static int16_t *s_aud_ring;
 static OSTime *s_aud_time;
+typedef struct {
+    int16_t *ring;
+    OSTime *time;
+    uint32_t blocks;
+    volatile uint32_t w, r;
+    uint32_t stream;
+} aring_t;
+static aring_t s_ar_drc  = {NULL, NULL, 1000u, 0, 0, 1};          /* game GamePad mix, 3 s, allocated with buffers */
 
 static FSClient *s_fs_client = NULL;
 static FSCmdBlock *s_fs_block = NULL;
@@ -578,6 +593,8 @@ static bool ensure_shared(void) {
     s_stage    = mem2_alloc(WR_STAGE_CAP, 64);
     s_aud_ring = mem2_alloc(WR_AUD_FRAMES * 4u, 64);
     s_aud_time = mem2_alloc(WR_AUD_BLOCKS * sizeof(OSTime), 64);
+    s_ar_drc.ring = mem2_alloc(WR_AUD_BLOCK * s_ar_drc.blocks * 4u, 64);
+    s_ar_drc.time = mem2_alloc(s_ar_drc.blocks * sizeof(OSTime), 64);
     if (!s_frame[0] || !s_frame[1] || !s_stage) return false;
     OSInitMutex(&s_ring_mutex);
     for (uint32_t i = 0; i < WR_RING_SLOTS; i++) {
@@ -955,10 +972,11 @@ static bool seg_open(void) {
 
 static bool audio_flush(bool all);
 static bool home_audio_flush(bool all);
+static bool drc_audio_flush(bool all);
 
 static void seg_close(void) {
     if (!s_seg_open) return;
-    while (audio_flush(true) || home_audio_flush(true)) { /* audio up to now belongs to this part */
+    while (audio_flush(true) || home_audio_flush(true) || drc_audio_flush(true)) { /* audio up to now: this part */
     }
     uint8_t *e = s_fs_small;
     memset(e, 0, 64);
@@ -1380,7 +1398,10 @@ static int writer_main(int argc, void *argv) {
             __atomic_add_fetch(&s_mark_head, 1u, __ATOMIC_RELEASE);
             continue;
         }
-        if (s_file_open && s_seg_open && (audio_flush(false) || home_audio_flush(false))) continue;
+        if (s_file_open && s_seg_open &&
+            (audio_flush(false) || home_audio_flush(false) || drc_audio_flush(false))) {
+            continue;
+        }
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
             write_slot(slot);
@@ -1603,6 +1624,56 @@ static void manual_stop(const char *why) {
     }
 }
 
+/* A save-combo press: a clip and/or a marker. Called on the game thread, or (v0.6.1) directly from the combo callback
+ * while the HOME Menu is open, so a clip can be saved from the pause menu (the game's thread is paused, but its writer
+ * keeps running and does the actual saving). From HOME there are no notifications; clip results are shown when the
+ * game is back. */
+static void process_save_press(OSTime now, bool in_home) {
+    bool recording = s_sess == SESS_ON && s_manual;
+    bool want_mark = recording && (s_cfg_rec_save != 0u || !s_replay_window_us); /* always a marker w/o Replay */
+    bool want_clip = s_sess == SESS_ON && s_replay_window_us && (!recording || s_cfg_rec_save != 1u);
+    if (s_last_save_press && OSTicksToMilliseconds(now - s_last_save_press) < WR_CLIP_DEBOUNCE_MS) {
+        wr_log("save press ignored (within %u ms of the previous one)", WR_CLIP_DEBOUNCE_MS);
+    } else if (!want_mark && !want_clip) {
+        if (!in_home) notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
+    } else {
+        s_last_save_press = now;
+        if (!in_home || s_fb_wpad < 0) rumble(1, false); /* Wii Remote rumble is timed from the game thread */
+        if (want_mark) {
+            if (s_mark_tail - s_mark_head < 8u) {
+                s_mark_q[s_mark_tail % 8u] = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
+                __atomic_add_fetch(&s_mark_tail, 1u, __ATOMIC_RELEASE);
+            }
+            uint32_t secs = (uint32_t) OSTicksToSeconds(now - s_manual_start);
+            if (in_home) wr_log("marker added in HOME at %u:%02u", secs / 60u, secs % 60u);
+            else notify("wiiu-recorder: marker added at %u:%02u", secs / 60u, secs % 60u);
+        }
+        if (want_clip && s_clip_req_tail - s_clip_req_head >= WR_CLIP_Q) {
+            if (!in_home) notify("wiiu-recorder: too many clips saving at once");
+        } else if (want_clip) {
+            NotificationModuleHandle note = 0;
+            if (in_home || !s_notify_ready || /* no notifications from the HOME process */
+                NotificationModule_AddDynamicNotification("wiiu-recorder: saving clip...", &note) !=
+                    NOTIFICATION_MODULE_RESULT_SUCCESS) {
+                note = 0;
+            }
+            clip_req_t *rq = &s_clip_req[s_clip_req_tail % WR_CLIP_Q];
+            rq->press_us   = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
+            rq->note       = note;
+            __atomic_add_fetch(&s_clip_req_tail, 1u, __ATOMIC_RELEASE);
+            wr_log("clip requested at %u ms", rq->press_us / 1000u);
+        }
+    }
+}
+
+static bool s_sess_is_on(void) {
+    return s_sess == SESS_ON;
+}
+
+static void process_save_press_home(void) {
+    process_save_press(OSGetTime(), true);
+}
+
 /* Start/stop requests and session state; runs once per frame (on the first screen copied). Returns true while
  * frames should be captured. */
 static bool update_recording_state(OSTime now) {
@@ -1635,40 +1706,7 @@ static bool update_recording_state(OSTime now) {
     }
     if (s_save_request) {
         s_save_request = false;
-        bool recording = s_sess == SESS_ON && s_manual;
-        bool want_mark = recording && (s_cfg_rec_save != 0u || !s_replay_window_us); /* always a marker w/o Replay */
-        bool want_clip = s_sess == SESS_ON && s_replay_window_us && (!recording || s_cfg_rec_save != 1u);
-        if (s_last_save_press && OSTicksToMilliseconds(now - s_last_save_press) < WR_CLIP_DEBOUNCE_MS) {
-            wr_log("save press ignored (within %u ms of the previous one)", WR_CLIP_DEBOUNCE_MS);
-        } else if (!want_mark && !want_clip) {
-            notify(s_cfg_replay_s ? "wiiu-recorder: Replay is still starting" : "wiiu-recorder: Replay is off");
-        } else {
-            s_last_save_press = now;
-            rumble(1, false);
-            if (want_mark) {
-                if (s_mark_tail - s_mark_head < 8u) {
-                    s_mark_q[s_mark_tail % 8u] = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
-                    __atomic_add_fetch(&s_mark_tail, 1u, __ATOMIC_RELEASE);
-                }
-                uint32_t secs = (uint32_t) OSTicksToSeconds(now - s_manual_start);
-                notify("wiiu-recorder: marker added at %u:%02u", secs / 60u, secs % 60u);
-            }
-            if (want_clip && s_clip_req_tail - s_clip_req_head >= WR_CLIP_Q) {
-                notify("wiiu-recorder: too many clips saving at once");
-            } else if (want_clip) {
-                NotificationModuleHandle note = 0;
-                if (!s_notify_ready ||
-                    NotificationModule_AddDynamicNotification("wiiu-recorder: saving clip...", &note) !=
-                        NOTIFICATION_MODULE_RESULT_SUCCESS) {
-                    note = 0;
-                }
-                clip_req_t *rq = &s_clip_req[s_clip_req_tail % WR_CLIP_Q];
-                rq->press_us   = (uint32_t) OSTicksToMicroseconds(now - s_rec_start);
-                rq->note       = note;
-                __atomic_add_fetch(&s_clip_req_tail, 1u, __ATOMIC_RELEASE);
-                wr_log("clip requested at %u ms", rq->press_us / 1000u);
-            }
-        }
+        process_save_press(now, false);
     }
     /* Finished clips, in order, once their background copies are done. */
     while (s_clip_res_head != s_clip_res_tail) {
@@ -1731,6 +1769,7 @@ static bool update_recording_state(OSTime now) {
             s_sess                    = SESS_ON;
             s_rec_start               = now;
             s_aud_r                   = s_aud_w; /* audio starts with the session */
+            s_ar_drc.r                = s_ar_drc.w;
             s_aud_on                  = s_ax_installed;
             s_manual_start            = now;
             s_streams[0].next_capture = now;
@@ -2009,6 +2048,74 @@ static inline int16_t sat16(int32_t v) {
     return (int16_t) (v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
 
+/* GamePad (DRC) audio rings (v0.6.1): GamePad speaker sound goes only into the GamePad video, so it is stored as its
+ * own audio stream (AUDI channel field bits 16-23 = stream, as for frames). One ring for the game's DRC mix (game
+ * heap) and one for the HOME Menu's (plugin memory, so the HOME process can fill it). */
+#define WR_HDRC_BLOCKS 400u
+static int16_t s_hdrc_ring[WR_AUD_BLOCK * WR_HDRC_BLOCKS * 2];
+static OSTime s_hdrc_time[WR_HDRC_BLOCKS];
+static aring_t s_ar_hdrc = {s_hdrc_ring, s_hdrc_time, WR_HDRC_BLOCKS, 0, 0, 1}; /* HOME GamePad mix, 1.2 s */
+
+static void aring_put(aring_t *a, const uint32_t *w) {
+    if (!a->ring || !w || !plausible_ptr(w[0])) return;
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) return;
+    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
+    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
+    uint32_t frames  = WR_AUD_BLOCK * a->blocks, wpos = a->w;
+    int16_t *dst     = &a->ring[(wpos % frames) * 2];
+    for (uint32_t i = 0; i < nsmp; i++) {
+        dst[i * 2]     = sat16(l[i]);
+        dst[i * 2 + 1] = sat16(r[i]);
+    }
+    a->time[(wpos / WR_AUD_BLOCK) % a->blocks] = OSGetTime();
+    __atomic_store_n(&a->w, wpos + nsmp, __ATOMIC_RELEASE);
+}
+
+static bool aring_flush(aring_t *a, bool all) {
+    if (!s_seg_open || !a->ring) return false;
+    uint32_t frames = WR_AUD_BLOCK * a->blocks;
+    uint32_t w = __atomic_load_n(&a->w, __ATOMIC_ACQUIRE), r = a->r;
+    if (w - r > frames - WR_AUD_BLOCK * 4u) {
+        uint32_t nr = w - frames / 2u;
+        nr -= nr % WR_AUD_BLOCK;
+        s_aud_dropped += nr - r;
+        r = nr;
+    }
+    uint32_t avail = w - r;
+    if (avail > WR_AUD_FLUSH) avail = WR_AUD_FLUSH;
+    if (avail == 0 || (!all && avail < WR_AUD_FLUSH)) {
+        a->r = r;
+        return false;
+    }
+    uint8_t *h = s_fs_small;
+    memset(h, 0, 64);
+    memcpy(h, "AUDI", 4);
+    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(a->time[(r / WR_AUD_BLOCK) % a->blocks] - s_rec_start));
+    put_be32(h + 8, avail);
+    put_be32(h + 12, 2u | (a->stream << 16));
+    stage_write(h, 16, false);
+    uint32_t start = r % frames, first = avail;
+    if (start + first > frames) first = frames - start;
+    stage_write((const uint8_t *) &a->ring[start * 2], first * 4u, false);
+    if (first < avail) stage_write((const uint8_t *) &a->ring[0], (avail - first) * 4u, false);
+    a->r = r + avail;
+    return true;
+}
+
+static bool drc_audio_flush(bool all) {
+    return aring_flush(&s_ar_drc, all) || aring_flush(&s_ar_hdrc, all);
+}
+
+static AXDeviceFinalMixCallback s_axd_prev = NULL; /* game's DRC callback */
+
+static void ax_drc_cb(void *arg) {
+    if (s_axd_prev) s_axd_prev(arg);
+    if (s_ax_bg || !s_aud_on || !s_streams[1].wanted) return;
+    aring_put(&s_ar_drc, (const uint32_t *) arg);
+}
+
 static void ax_tv_cb(void *arg) {
     if (s_ax_prev) s_ax_prev(arg); /* the game's own processing first */
     s_ax_calls++;
@@ -2135,11 +2242,11 @@ static void hax_peaks(uint32_t dev, const uint32_t *w) {
     }
 }
 
-/* v0.5.8: inside HOME, the TV mix peaked ~11500 and the GamePad (DRC) mix ~12800, and the user heard the HOME
- * navigation sounds from the GamePad. So the recording gets TV + GamePad mixed: the DRC callback keeps its latest
- * 144-frame block, and the TV callback adds it in. */
-static int16_t s_hdrc_block[WR_AUD_BLOCK * 2];
-static volatile uint32_t s_hdrc_seq = 0, s_hdrc_used = 0;
+/* v0.5.8: inside HOME the user heard the navigation sounds from the GamePad. v0.6.1 stores the HOME Menu's GamePad mix
+ * as the GamePad video's audio (v0.5.9 mixed it into the TV audio). */
+static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
+static ax_regcb_fn s_hax_reg = NULL;
+static uint32_t s_hax_check = 0;
 
 static void ax_home_drc_cb(void *arg) {
     if (s_hax_drc_prev) s_hax_drc_prev(arg);
@@ -2148,20 +2255,8 @@ static void ax_home_drc_cb(void *arg) {
     if (!w || !plausible_ptr(w[0])) return;
     s_hax_drc_layout = w[1];
     hax_peaks(1, w);
-    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
-    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
-    if (nch < 2 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) return;
-    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
-    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
-    for (uint32_t i = 0; i < nsmp; i++) {
-        s_hdrc_block[i * 2]     = sat16(l[i]);
-        s_hdrc_block[i * 2 + 1] = sat16(r[i]);
-    }
-    s_hdrc_seq++;
+    if (s_home_audio_on && s_streams[1].wanted) aring_put(&s_ar_hdrc, w);
 }
-static ax_getcb_fn s_hax_get = NULL; /* resolved in the HOME Menu process */
-static ax_regcb_fn s_hax_reg = NULL;
-static uint32_t s_hax_check = 0;
 
 static void ax_home_cb(void *arg) {
     if (s_hax_prev) s_hax_prev(arg);
@@ -2181,13 +2276,9 @@ static void ax_home_cb(void *arg) {
     const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
     uint32_t wpos    = s_haud_w;
     int16_t *dst     = &s_haud_ring[(wpos % WR_HAUD_FRAMES) * 2];
-    bool add_drc     = s_hdrc_seq != s_hdrc_used; /* a fresh GamePad block since the last TV block */
-    s_hdrc_used      = s_hdrc_seq;
     for (uint32_t i = 0; i < nsmp; i++) {
-        int32_t dl     = add_drc ? s_hdrc_block[i * 2] : 0;
-        int32_t dr     = add_drc ? s_hdrc_block[i * 2 + 1] : 0;
-        dst[i * 2]     = sat16(l[i] + dl);
-        dst[i * 2 + 1] = sat16(r[i] + dr);
+        dst[i * 2]     = sat16(l[i]);
+        dst[i * 2 + 1] = sat16(r[i]);
     }
     s_haud_time[(wpos / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] = OSGetTime();
     __atomic_store_n(&s_haud_w, wpos + nsmp, __ATOMIC_RELEASE);
@@ -2270,6 +2361,7 @@ static bool home_audio_flush(bool all) {
 static void audio_probe_remove(void) {
     if (s_ax_installed && s_ax_regcb) {
         s_ax_regcb(AX_DEVICE_TYPE_TV, s_ax_prev);
+        s_ax_regcb(AX_DEVICE_TYPE_DRC, s_axd_prev);
         wr_log("audio: callback removed");
     }
     s_ax_installed = false;
@@ -2290,6 +2382,9 @@ static void audio_probe_tick(OSTime now) {
         }
         s_ax_getcb(AX_DEVICE_TYPE_TV, &s_ax_prev);
         AXResult r     = s_ax_regcb(AX_DEVICE_TYPE_TV, ax_tv_cb);
+        s_ax_getcb(AX_DEVICE_TYPE_DRC, &s_axd_prev);
+        if (s_axd_prev == ax_drc_cb) s_axd_prev = NULL;
+        s_ax_regcb(AX_DEVICE_TYPE_DRC, ax_drc_cb);
         s_ax_installed = true;
         s_ax_calls     = 0;
         wr_log("audio: installed on %s r=%d prev=%p", s_ax_lib, r, (void *) s_ax_prev);
@@ -2301,6 +2396,12 @@ static void audio_probe_tick(OSTime now) {
         s_ax_prev = cur;
         s_ax_regcb(AX_DEVICE_TYPE_TV, ax_tv_cb);
         wr_log("audio: re-chained game callback %p", (void *) cur);
+    }
+    cur = NULL;
+    s_ax_getcb(AX_DEVICE_TYPE_DRC, &cur);
+    if (cur != ax_drc_cb) {
+        s_axd_prev = cur;
+        s_ax_regcb(AX_DEVICE_TYPE_DRC, ax_drc_cb);
     }
     wr_log("audio: calls/s=%u bad=%u captured=%u dropped=%u peaks=%d %d %d %d %d %d", s_ax_calls / (secs ? secs : 1),
            s_aud_bad, s_aud_w, s_aud_dropped, s_aud_peak[0], s_aud_peak[1], s_aud_peak[2], s_aud_peak[3],
@@ -2366,6 +2467,10 @@ static void reset_for_new_process(void) {
     s_aud_w = s_aud_r = 0;
     s_aud_ring = NULL;
     s_aud_time = NULL;
+    s_ar_drc.ring = NULL;
+    s_ar_drc.time = NULL;
+    s_ar_drc.w = s_ar_drc.r = 0;
+    s_axd_prev = NULL;
     s_ax_lib = NULL;
     s_ax_bg = false;
 }
@@ -2478,6 +2583,7 @@ ON_APPLICATION_REQUESTS_EXIT() {
  * background, and log the switch (the capture itself stops anyway: the game does not render in the background). */
 ON_RELEASE_FOREGROUND() {
     s_haud_r        = s_haud_w;
+    s_ar_hdrc.r     = s_ar_hdrc.w;
     s_home_audio_on = s_cfg_home && s_sess == SESS_ON; /* the HOME Menu's audio fills the gap */
     s_ax_bg = true;
     audio_probe_remove();

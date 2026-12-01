@@ -22,8 +22,8 @@ Working list of features and polish items, roughly in order. See `wiiu-usage.md`
   screen).
 - Combined TV + GamePad layout option in the converter (side by side / picture in picture).
 - Languages.
-- **GamePad speaker audio in games**: mix the game's DRC final mix into recordings (same technique as HOME audio).
-- **Save combo inside HOME**: currently ignored (handled on the paused game's thread); queue it or handle it in HOME.
-- **vWii (sidebar, separate project):** Wii mode runs without Cafe OS/Aroma, so this plugin cannot follow. A Wii-side
-  loader patch could hook the game's XFB hand-off (640×480 YUV) and write .rwu-style files; slower hardware, per-game
-  patching. An HDMI capture card is the easy alternative.
+- **GamePad speaker audio** and **save combo inside HOME**: done in v0.6.1 (needs hardware test).
+- **Soak test** (5–10 min, Replay, HOME visits, clips, marker, exit) once the above are verified.
+- **On-console viewer app (optional add-on, requires the plugin):** a Wii U Menu app to browse and play recordings,
+  and share them to a phone: QR code → HTTP server on the console. Since recordings are .rwu, the phone would get a
+  web page that converts in the browser (like the 3DS project's converter), or the app converts on console.

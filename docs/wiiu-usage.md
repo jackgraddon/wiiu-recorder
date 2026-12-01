@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.6.0)
+# Using wiiu-recorder (v0.6.1)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **R + right stick click** to start recording. An on-screen notification confirms each
@@ -24,6 +24,7 @@ Set **Replay** to 15 s – 2 min. About 15 s after a game starts, the recorder b
 clip ends at the moment you pressed. Saving is instant unless footage overlaps an earlier clip or a running
 recording; that part is copied in the background, so the clip takes a little longer to confirm.
 
+- The save combo also works while the HOME Menu is open (the clip is confirmed when you return to the game).
 - You can still press the record combo during Replay; that recording is kept as its own folder and Replay carries on.
 - **Save combo during a recording** (setting): *Save a clip*, *Add a marker*, or *Clip + marker* (default). With
   Replay off, the save combo always adds a marker during a recording. Markers cost nothing on the console; convert
@@ -76,8 +77,8 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 
 ## Current limits
 
-- Audio: the TV mix, front left/right only (48 kHz 16-bit stereo, ~0.2 MB/s). The GamePad speaker is not recorded.
-  Converted MP4s get an AAC track automatically.
+- Audio: 48 kHz 16-bit stereo. The TV video gets the TV sound; the GamePad video gets the GamePad speaker's sound
+  (also in the HOME Menu, whose navigation sounds play on the GamePad). Converted MP4s get an AAC track automatically.
 - Button overlay covers the GamePad only (not Pro Controllers or Wii Remotes).
 - If the SD card falls behind while recording both screens, GamePad frames are skipped first so the TV stays
   smooth. Choosing "Half" for the GamePad frame rate makes this much less likely.
