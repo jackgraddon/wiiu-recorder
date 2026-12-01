@@ -600,3 +600,4 @@ Two HOME visits (5–13 s and 17–27 s of a 30 s recording) now have sound: per
 - **Record presses during the Replay warm-up were silently ignored** ("combo ignored (session 1)" twice, ~20 s
   after launch). v0.6.3 queues the press and starts the recording when the session is up, with a notification.
 - The SD debug log was empty for this run because the new setting defaults to off.
+- Decoded v0.6.1 recording: GamePad audio stream present — game GamePad sound during play (peaks 4000–6800) and HOME clicks (12500–13200) only in the GamePad stream; TV stream silent during HOME (v0.6.2 mixes HOME GamePad sound into TV).
