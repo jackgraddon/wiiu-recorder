@@ -97,11 +97,17 @@ Menu names are kept short (v0.8.1); this table says what each one does.
 
 `wiiu-recorder-viewer.wuhb` in `sd:/wiiu/apps/` shows up on the Wii U Menu as **Recorder Viewer**.
 
-- Library: A play, X details, Y favorite, + sort & filter, - select (then A to select, X for actions on the
+- **Starting up**: "Looking for new recordings" reads each recording the app hasn't seen before once (its
+  thumbnail, length, size and markers) and saves that in the recording's `info.txt`, so later launches only process
+  new ones. The bar and time estimate cover just those.
+- **Two screens**: the GamePad shows the grid (touch a recording to select it, touch it again to play, drag to
+  scroll, tap the button hints at the bottom); the TV shows the selected recording in detail.
+- **Library**: A play, X details, Y favorite, + sort & filter, - select (then A to select, X for actions on the
   selection: tag, favorite, delete). The header shows the sort/filter and free SD space.
-- Details (X): play, edit title, edit tags, favorite, delete (with confirmation; frees the space at once).
-- Player: A pause, L/R 5 s, ZL/ZR 30 s, X jump to a marker (10 s before it), Y switch TV/GamePad audio, B back. The
-  TV shows the TV video and the GamePad its own video.
-- Keyboard: D-pad + A or touch; B delete, X shift, Y space, + done, - cancel.
+- **Details** (X): play, edit title, edit tags, favorite, delete (with confirmation; frees the space at once). Titles
+  and tags are typed on the Wii U's own keyboard.
+- **Player**: A pause, L/R 5 s, ZL/ZR 30 s (jumps land on 5-second boundaries, so they're instant), X jump to a
+  marker (10 s before it), Y switch TV/GamePad audio, B back. Tap the bar to jump there. The TV shows the TV video
+  and the GamePad its own video.
 - Each recording folder gets an `info.txt` (title, tags, favorite, game, length, size, resolution, codec, markers).
   `tools/wiiu/rwu2mp4.py` copies the title, game and tags into the MP4's metadata.

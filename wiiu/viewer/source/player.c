@@ -196,13 +196,16 @@ static void decode_pending(player_t *p) {
     p->shown_time = p->pend_time;
 }
 
-/* Seeks to `pos_ms` from the start: opens the part holding it and skips frames before it. */
+/* Seeks to the part (5 s) starting nearest `pos_ms` from the start. Starting at a part boundary means nothing has to
+ * be read and skipped: seeking into the middle of a part read up to 5 s of frames from the SD card first, which made
+ * every jump (and the TV/GamePad audio switch) stutter. */
 static void seek_ms(player_t *p, int64_t pos_ms) {
     if (pos_ms < 0) pos_ms = 0;
     if (pos_ms > p->rec->duration_ms) pos_ms = p->rec->duration_ms;
     uint32_t t = p->first_time + (uint32_t) pos_ms * 1000u;
     int k      = 0;
-    while (k + 1 < p->nparts && p->part_t0[k + 1] <= t) k++;
+    while (k + 1 < p->nparts && p->part_t0[k + 1] <= t + 2500000u) k++;
+    t = p->part_t0[k];
     if (p->audio) SDL_ClearQueuedAudio(p->audio);
     open_part(p, k);
     p->seek_to        = t;
@@ -233,10 +236,16 @@ static void draw_bar(player_t *p) {
     fmt_time(pos, a, sizeof a);
     fmt_time(r->duration_ms, b, sizeof b);
     snprintf(line, sizeof line, "%s%s / %s", p->ended ? "Ended   " : p->paused ? "Paused   " : "", a, b);
-    text(g_small, line, bx, by + 22, WHITE, 400);
-    snprintf(line, sizeof line, "A %s   L/R 5 s   ZL/ZR 30 s%s%s   B back", p->ended ? "replay" : p->paused ? "play" : "pause",
-             r->nmarks ? "   X markers" : "", p->has_gp_audio ? (p->audio_stream ? "   Y TV audio" : "   Y GamePad audio") : "");
-    text(g_tiny, line, SCREEN_W - 40 - text_w(g_tiny, line), by + 28, GREY, SCREEN_W - 480);
+    text(g_small, line, bx, by + 26, WHITE, 400);
+    int hx = bx + 330, hy = by + 26;
+    hx += hint(hx, hy, "A", p->ended ? "Replay" : p->paused ? "Play" : "Pause", VPAD_BUTTON_A);
+    hx += hint(hx, hy, "L", "", VPAD_BUTTON_L) - 40;
+    hx += hint(hx, hy, "R", "5 s", VPAD_BUTTON_R);
+    hx += hint(hx, hy, "ZL", "", VPAD_BUTTON_ZL) - 40;
+    hx += hint(hx, hy, "ZR", "30 s", VPAD_BUTTON_ZR);
+    if (r->nmarks) hx += hint(hx, hy, "X", "Markers", VPAD_BUTTON_X);
+    if (p->has_gp_audio) hx += hint(hx, hy, "Y", p->audio_stream ? "TV Audio" : "GamePad Audio", VPAD_BUTTON_Y);
+    hint(hx, hy, "B", "Back", VPAD_BUTTON_B);
 }
 
 static void draw_player(void *c) {
@@ -307,7 +316,14 @@ void play_recording(rec_t *r) {
         if (!input_poll(&in)) break;
         uint32_t t = in.trig;
         if (t & VPAD_BUTTON_B) break;
-        if (t) p.bar_until = SDL_GetTicks64() + 3000;
+        if (t || in.tap) p.bar_until = SDL_GetTicks64() + 3000;
+        if (in.tap) { /* tap the bar to seek there, anywhere else to pause or play */
+            int bx = 40, bw = SCREEN_W - 80, by = SCREEN_H - 92 + 18;
+            if (in.ty >= by - 24 && in.ty <= by + 32 && in.tx >= bx && in.tx <= bx + bw)
+                seek_ms(&p, (int64_t) (in.tx - bx) * r->duration_ms / bw);
+            else if (in.ty < SCREEN_H - 92)
+                t |= VPAD_BUTTON_A;
+        }
         if (t & VPAD_BUTTON_A) {
             if (p.ended) {
                 seek_ms(&p, 0);

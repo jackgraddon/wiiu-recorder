@@ -1,8 +1,13 @@
 /* wiiu-recorder Viewer: drawing on both screens, input, menus, dialogs, on-screen keyboard. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vpad/input.h>
+#ifdef __WIIU__
+#include <SDL_syswm.h>
+#include <SDL_system.h>
+#endif
 
 #include "viewer.h"
 
@@ -81,8 +86,65 @@ void ui_toast(const char *msg) {
     g_toast_until = SDL_GetTicks64() + 2200;
 }
 
+/* ---- button icons and tap targets ----------------------------------------------------------------------------- */
+/* Tap targets registered while drawing the GamePad screen; a tap on one acts like pressing its button. */
+typedef struct {
+    SDL_Rect r;
+    uint32_t mask;
+} hit_t;
+static hit_t s_hits[32], s_hits_new[32];
+static int s_nhits, s_nhits_new;
+
+void hit_add(int x, int y, int w, int h, uint32_t mask) {
+    if (g_scr == 1 && s_nhits_new < 32) s_hits_new[s_nhits_new++] = (hit_t) {{x, y, w, h}, mask};
+}
+
+static void circle(int cx, int cy, int r, SDL_Color c) {
+    SDL_Vertex v[26];
+    int idx[72];
+    v[0] = (SDL_Vertex) {{(float) cx, (float) cy}, c, {0, 0}};
+    for (int i = 0; i < 24; i++) {
+        float a  = i * 2 * (float) M_PI / 24;
+        v[i + 1] = (SDL_Vertex) {{cx + r * cosf(a), cy + r * sinf(a)}, c, {0, 0}};
+        idx[i * 3] = 0, idx[i * 3 + 1] = 1 + i, idx[i * 3 + 2] = 1 + (i + 1) % 24;
+    }
+    SDL_RenderGeometry(g_ren, NULL, v, 25, idx, 72);
+}
+
+/* A GamePad button drawn as an icon: round for A/B/X/Y/+/-, a pill for L/R/ZL/ZR. Returns its width. */
+int button_icon(int x, int y, int h, const char *b) {
+    const SDL_Color face = {222, 224, 232, 255}, ink = {30, 32, 40, 255};
+    TTF_Font *f = h >= 30 ? g_small : g_tiny;
+    int round   = strlen(b) == 1, w = round ? h : text_w(f, b) + h / 2 + 8;
+    if (round) {
+        circle(x + h / 2, y + h / 2, h / 2, face);
+    } else {
+        circle(x + h / 2, y + h / 2, h / 2, face);
+        circle(x + w - h / 2, y + h / 2, h / 2, face);
+        fill(x + h / 2, y, w - h, h, face.r, face.g, face.b);
+    }
+    if (!strcmp(b, "-")) { /* drawn, so it doesn't depend on the font having a minus sign */
+        fill(x + h / 4, y + h / 2 - 2, h / 2, 4, ink.r, ink.g, ink.b);
+        return w;
+    }
+    int tw = text_w(f, b);
+    text(f, b, x + (w - tw) / 2, y + (h - TTF_FontHeight(f)) / 2, ink, w);
+    return w;
+}
+
+/* "[A] Play": an icon and a Title Case label; also a tap target on the GamePad. Returns the width taken. */
+int hint(int x, int y, const char *b, const char *label, uint32_t mask) {
+    int h = 30, w = button_icon(x, y, h, b);
+    text(g_small, label, x + w + 10, y + (h - TTF_FontHeight(g_small)) / 2, GREY, 400);
+    int total = w + 10 + text_w(g_small, label);
+    if (mask) hit_add(x - 8, y - 10, total + 16, h + 20, mask);
+    return total + 34;
+}
+
 /* ---- input ---------------------------------------------------------------------------------------------------- */
 #define DIRS (VPAD_BUTTON_UP | VPAD_BUTTON_DOWN | VPAD_BUTTON_LEFT | VPAD_BUTTON_RIGHT)
+
+static VPADStatus s_last_vpad; /* for the system keyboard */
 
 int input_poll(input_t *in) {
     static uint32_t prev_dirs;
@@ -113,13 +175,27 @@ int input_poll(input_t *in) {
     prev_dirs = dirs;
     in->trig  = trig;
     in->hold  = hold;
+    static int was_touched;
+    VPADTouchData c = vs.tpNormal;
     if (vs.tpNormal.touched && vs.tpNormal.validity == 0) {
-        VPADTouchData c;
         VPADGetTPCalibratedPoint(VPAD_CHAN_0, &c, &vs.tpNormal);
         in->touched = 1;
         in->tx      = c.x;
         in->ty      = c.y;
     }
+    in->tap     = in->touched && !was_touched;
+    was_touched = in->touched;
+    if (in->tap) /* a tap on a button hint presses that button */
+        for (int i = 0; i < s_nhits; i++) {
+            SDL_Rect *h = &s_hits[i].r;
+            if (in->tx >= h->x && in->tx < h->x + h->w && in->ty >= h->y && in->ty < h->y + h->h) {
+                in->trig |= s_hits[i].mask;
+                in->tap = 0; /* used */
+                break;
+            }
+        }
+    s_last_vpad = vs;
+    s_last_vpad.tpNormal = c;
     return 1;
 }
 
@@ -127,7 +203,12 @@ void present_both(void (*draw)(void *ctx), void *ctx) {
     for (int i = 1; i >= 0; i--) { /* GamePad first: the TV's present waits for vsync */
         if (!g_rens[i]) continue;
         use_screen(i);
+        if (i == 1) s_nhits_new = 0;
         draw(ctx);
+        if (i == 1) { /* this frame's tap targets */
+            memcpy(s_hits, s_hits_new, sizeof s_hits);
+            s_nhits = s_nhits_new;
+        }
         SDL_RenderPresent(g_ren);
     }
 }
@@ -166,6 +247,17 @@ static void draw_menu(void *c) {
     }
     if (m->top > 0) text(g_small, "...", x + MENU_W - 60, y + 80 + msg_h - 28, GREY, 40);
     if (m->top + rows < m->n) text(g_small, "...", x + MENU_W - 60, y + h - 34, GREY, 40);
+    int hx = x + 28;
+    hx += hint(hx, y + h + 14, "A", "Choose", VPAD_BUTTON_A);
+    hint(hx, y + h + 14, "B", "Back", VPAD_BUTTON_B);
+}
+
+static void menu_geom(const menu_t *m, int *x, int *y, int *msg_h) {
+    int rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
+    *msg_h   = m->msg ? 70 : 0;
+    int h    = 80 + *msg_h + rows * ROW_H + 20;
+    *x       = (SCREEN_W - MENU_W) / 2;
+    *y       = (SCREEN_H - h) / 2;
 }
 
 static int run_menu(menu_t *m) {
@@ -175,6 +267,13 @@ static int run_menu(menu_t *m) {
         if (!input_poll(&in)) return -1;
         if (in.trig & VPAD_BUTTON_B) return -1;
         if (in.trig & VPAD_BUTTON_A) return m->sel;
+        if (in.tap) { /* tap a row to choose it */
+            int x, y, msg_h, rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
+            menu_geom(m, &x, &y, &msg_h);
+            int k = (in.ty - (y + 80 + msg_h)) / ROW_H;
+            if (in.tx >= x && in.tx < x + MENU_W && in.ty >= y + 80 + msg_h && k >= 0 && k < rows) return m->top + k;
+            if (in.tx < x || in.tx >= x + MENU_W || in.ty < y || in.ty > y + 80 + msg_h + rows * ROW_H + 20) return -1;
+        }
         if (in.trig & VPAD_BUTTON_UP) m->sel = (m->sel + m->n - 1) % m->n;
         if (in.trig & VPAD_BUTTON_DOWN) m->sel = (m->sel + 1) % m->n;
         if (m->sel < m->top) m->top = m->sel;
@@ -250,8 +349,13 @@ static void draw_kb(void *c) {
                  rc.y + (r < 4 ? 10 : 16), WHITE, rc.w);
         }
     }
-    text(g_tiny, "A type   B delete   X shift   Y space   + done   - cancel   (or touch the keys)", KB_X, KB_Y + 5 * KEY_H + 6,
-         GREY, 10 * KEY_W);
+    int hx = KB_X, hy = KB_Y + 5 * KEY_H + 4;
+    hx += hint(hx, hy, "A", "Type", 0);
+    hx += hint(hx, hy, "B", "Delete", VPAD_BUTTON_B);
+    hx += hint(hx, hy, "X", "Shift", VPAD_BUTTON_X);
+    hx += hint(hx, hy, "Y", "Space", VPAD_BUTTON_Y);
+    hx += hint(hx, hy, "+", "Done", VPAD_BUTTON_PLUS);
+    hint(hx, hy, "-", "Cancel", VPAD_BUTTON_MINUS);
 }
 
 static void kb_press(kb_t *k, int row, int col, int *done) {
@@ -273,7 +377,69 @@ static void kb_press(kb_t *k, int row, int col, int *done) {
     }
 }
 
+#ifdef __WIIU__
+/* The Wii U's own keyboard (swkbd), through the SDL2 port: SDL_StartTextInput() shows it; on OK the text arrives as
+ * SDL_TEXTINPUT events between two SDL_SYSWMEVENTs. We read the GamePad ourselves, so we pass it on every frame. */
+static int system_keyboard(const char *prompt, const char *hint_text, char *buf, size_t cap, void (*under)(void *),
+                           void *ctx) {
+    (void) prompt;
+    SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
+    SDL_WiiUSetSWKBDInitialText(buf);
+    SDL_WiiUSetSWKBDHighlightInitialText(SDL_TRUE);
+    SDL_WiiUSetSWKBDHintText(hint_text ? hint_text : prompt);
+    SDL_WiiUSetSWKBDOKLabel("Save");
+    SDL_WiiUSetSWKBDShowWordSuggestions(SDL_FALSE);
+    SDL_StartTextInput();
+    char out[256] = "";
+    int result    = 1; /* 1 still open, 0 OK, -1 cancel */
+    while (result == 1) {
+        VPADStatus vs;
+        VPADReadError err;
+        if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) == 1 && err == VPAD_READ_SUCCESS) {
+            if (vs.tpNormal.touched && vs.tpNormal.validity == 0) {
+                VPADTouchData c;
+                VPADGetTPCalibratedPoint(VPAD_CHAN_0, &c, &vs.tpNormal);
+                vs.tpNormal = c;
+            }
+            SDL_WiiUSetSWKBDVPAD(&vs);
+        }
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                g_quit = 1;
+                result = -1;
+            } else if (ev.type == SDL_TEXTINPUT) {
+                strncat(out, ev.text.text, sizeof out - strlen(out) - 1);
+            } else if (ev.type == SDL_SYSWMEVENT && ev.syswm.msg && ev.syswm.msg->subsystem == SDL_SYSWM_WIIU) {
+                unsigned e = ev.syswm.msg->msg.wiiu.event;
+                if (e == SDL_WIIU_SYSWM_SWKBD_OK_START_EVENT) out[0] = 0;
+                else if (e == SDL_WIIU_SYSWM_SWKBD_OK_FINISH_EVENT) result = 0;
+                else if (e == SDL_WIIU_SYSWM_SWKBD_CANCEL_EVENT) result = -1;
+            }
+        }
+        if (g_quit) break;
+        present_both(under, ctx); /* the keyboard draws itself over this */
+    }
+    SDL_StopTextInput();
+    if (result == 0) snprintf(buf, cap, "%s", out);
+    return result;
+}
+#endif
+
 int ui_keyboard(const char *prompt, const char *hint, char *buf, size_t cap, void (*under)(void *), void *ctx) {
+#ifdef __WIIU__
+    if (!getenv("VIEWER_OWN_KEYBOARD")) {
+        int r = system_keyboard(prompt, hint, buf, cap, under, ctx);
+        if (r == 0) { /* trim spaces */
+            size_t l = strlen(buf);
+            while (l && buf[l - 1] == ' ') buf[--l] = 0;
+            size_t s = 0;
+            while (buf[s] == ' ') s++;
+            memmove(buf, buf + s, strlen(buf + s) + 1);
+        }
+        return r;
+    }
+#endif
     char orig[256];
     snprintf(orig, sizeof orig, "%s", buf);
     kb_t k        = {under, ctx, prompt, hint, buf, cap, 1, 0, buf[0] == 0};

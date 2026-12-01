@@ -269,7 +269,7 @@ static int mtime_cmp(const void *a, const void *b) {
     return x->mtime < y->mtime ? 1 : x->mtime > y->mtime ? -1 : 0;
 }
 
-void library_scan(void (*progress)(int done, int total)) {
+void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
     for (int i = 0; i < g_nrecs; i++)
         for (int k = 0; k < 2; k++)
             if (g_recs[i].tex[k]) SDL_DestroyTexture(g_recs[i].tex[k]);
@@ -300,11 +300,15 @@ void library_scan(void (*progress)(int done, int total)) {
     closedir(d);
     qsort(g_recs, g_nrecs, sizeof(rec_t), mtime_cmp);
 
+    /* Pass 1 (fast): finished folders, game names, info.txt and thumbnails already made. Pass 2: walk every part of
+     * the new or changed ones (thumbnail, length, markers), reporting progress by parts. */
     static char parts[256][32];
-    int keep = 0;
+    static uint8_t need[MAX_RECS];
+    int keep = 0, nnew = 0;
+    uint32_t total_parts = 0;
+    if (progress) progress(0, 0, 0);
     for (int i = 0; i < g_nrecs; i++) {
         rec_t *r = &g_recs[i];
-        if (progress) progress(i, g_nrecs);
         char dir[160], p[200], tid[17];
         snprintf(dir, sizeof dir, "%s/%s", ROOT, r->name);
         int np = list_parts(dir, parts, 256);
@@ -316,32 +320,47 @@ void library_scan(void (*progress)(int done, int total)) {
         title_name(tid, r->game, sizeof r->game);
         int info_ok  = load_info(r, (uint32_t) np);
         int thumb_ok = load_thumb(r);
-        if (!info_ok || !thumb_ok) { /* first sight (or the folder changed): walk every part once */
-            walk_t w;
-            memset(&w, 0, sizeof w);
-            w.codec  = -1;
-            r->bytes = 0;
-            r->tv_w = r->tv_h = r->gp_w = r->gp_h = 0;
-            for (int k = 0; k < np; k++) {
-                snprintf(p, sizeof p, "%s/%s", dir, parts[k]);
-                struct stat st;
-                if (stat(p, &st) == 0) r->bytes += (uint64_t) st.st_size;
-                int t = walk_part(p, &w, r, !thumb_ok && !r->has_thumb);
-                if (t) r->has_thumb = 1;
-            }
-            r->nparts      = (uint32_t) np;
-            r->duration_ms = w.any ? (w.t_last - w.t_first) / 1000u : 0;
-            r->codec       = w.codec < 0 ? 0u : (uint32_t) w.codec;
-            r->nmarks      = 0;
-            for (uint32_t m = 0; m < w.nmarks; m++)
-                r->marks[r->nmarks++] = w.mark_us[m] > w.t_first ? (w.mark_us[m] - w.t_first) / 1000u : 0u;
-            if (r->has_thumb && !thumb_ok) save_thumb(r);
-            library_save_info(r);
+        r->nparts    = (uint32_t) np;
+        need[keep]   = !info_ok || !thumb_ok ? (uint8_t) (1 + thumb_ok) : 0; /* 1 needs a thumbnail, 2 doesn't */
+        if (need[keep]) {
+            nnew++;
+            total_parts += (uint32_t) np;
         }
         if (keep != i) g_recs[keep] = *r;
         keep++;
     }
     g_nrecs = keep;
+    uint32_t done_parts = 0;
+    for (int i = 0; i < g_nrecs && nnew; i++) {
+        if (!need[i]) continue;
+        rec_t *r = &g_recs[i];
+        char dir[160], p[200];
+        snprintf(dir, sizeof dir, "%s/%s", ROOT, r->name);
+        int np       = list_parts(dir, parts, 256);
+        int thumb_ok = need[i] == 2;
+        walk_t w;
+        memset(&w, 0, sizeof w);
+        w.codec  = -1;
+        r->bytes = 0;
+        r->tv_w = r->tv_h = r->gp_w = r->gp_h = 0;
+        for (int k = 0; k < np; k++) {
+            if (progress) progress(done_parts + (uint32_t) k, total_parts, nnew);
+            snprintf(p, sizeof p, "%s/%s", dir, parts[k]);
+            struct stat st;
+            if (stat(p, &st) == 0) r->bytes += (uint64_t) st.st_size;
+            if (walk_part(p, &w, r, !thumb_ok && !r->has_thumb)) r->has_thumb = 1;
+        }
+        done_parts += (uint32_t) np;
+        r->nparts      = (uint32_t) np;
+        r->duration_ms = w.any ? (w.t_last - w.t_first) / 1000u : 0;
+        r->codec       = w.codec < 0 ? 0u : (uint32_t) w.codec;
+        r->nmarks      = 0;
+        for (uint32_t m = 0; m < w.nmarks; m++)
+            r->marks[r->nmarks++] = w.mark_us[m] > w.t_first ? (w.mark_us[m] - w.t_first) / 1000u : 0u;
+        if (r->has_thumb && !thumb_ok) save_thumb(r);
+        library_save_info(r);
+    }
+    if (progress && nnew) progress(total_parts, total_parts, nnew);
     view_rebuild();
 }
 

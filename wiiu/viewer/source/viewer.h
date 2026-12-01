@@ -50,7 +50,9 @@ typedef struct {
 extern rec_t *g_recs;
 extern int g_nrecs;
 
-void library_scan(void (*progress)(int done, int total));
+/* progress(done, total, nnew): done/total in parts of the nnew recordings being read for the first time;
+ * (0, 0, 0) first, while it looks for them. */
+void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew));
 int library_save_info(rec_t *r);                /* writes info.txt; 0 on failure */
 int library_delete(rec_t *r);                   /* removes the folder and its thumbnail; 0 on failure */
 int list_parts(const char *dir, char (*parts)[32], int max);
@@ -92,11 +94,15 @@ void fill_a(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t
 void star(int cx, int cy, int r, SDL_Color c);
 void fmt_time(uint32_t ms, char *out, size_t cap);
 void fmt_bytes(uint64_t b, char *out, size_t cap);
+int button_icon(int x, int y, int h, const char *b);
+int hint(int x, int y, const char *b, const char *label, uint32_t mask); /* icon + label; a tap target */
+void hit_add(int x, int y, int w, int h, uint32_t mask);
 
 /* Buttons with D-pad/stick auto-repeat. Returns 0 when the app should quit. */
 typedef struct {
     uint32_t trig, hold;
     int touched, tx, ty; /* GamePad touch, in 1280x720 */
+    int tap;             /* a new touch that didn't land on a button hint */
 } input_t;
 int input_poll(input_t *in);
 
