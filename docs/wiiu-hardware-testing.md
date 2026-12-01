@@ -627,3 +627,11 @@ Memory guard: MK8's game heap had a largest free block of **19,274 KB**; the rec
 **32 kHz**), which the 144-sample check rejected. v0.6.6 moves CPU-only buffers (compressed-frame queue, frame
 scratch, audio rings, ~6.5 MB) to the plugin heap (freed when the next game starts), uses a 10 MB margin and a
 low-memory ladder (fewer GPU copy buffers, then TV only). 32 kHz audio is next.
+
+## v0.6.6 in Mario Kart 8: full race recorded (passed, 2026-11-30)
+
+Memory ladder picked **1 copy buffer per screen** (7.2 MB from MK8's heap, 10 MB margin left); 6.6 MB of CPU buffers
+came from the plugin heap. Recording from the menu through a whole race: **3:35, 814 MB, 44 parts**, no crash.
+A clip mid-race: 7 parts copied from the recording (149 MB) in the background, "clip saved: last 0:30". Skipped
+frames: TV 218 of 3290 (6.6%, the cost of a single copy buffer), GamePad 66, 7 ring drops; SD writer ~14.7 MB/s.
+No audio yet (MK8's 32 kHz layout `00060060` is still rejected).
