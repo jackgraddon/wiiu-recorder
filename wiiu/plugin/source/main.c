@@ -56,7 +56,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.7.4"
+#define WR_VERSION "v0.7.5"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -461,6 +461,7 @@ typedef struct {
     uint32_t nbufs; /* GPU copy buffers: 2 (copy overlaps encode) or 1 in low-memory mode */
     uint32_t src_w, src_h, src_fmt, step, out_w, out_h;
     bool gpu; /* v0.7.0: buffers hold the GPU-downscaled frame (out_w x out_h) instead of a full-size copy */
+    bool bgr; /* v0.7.5 (Fast): the GPU writes 8-bit sRGB with red and blue swapped, for c420's 8-bit reader */
     OSTime next_capture;
     uint32_t slots, drop_busy;
 } stream_t;
@@ -799,7 +800,7 @@ static bool gs_init(void) {
 }
 
 /* Draws `src` scaled into `dst` (a buffer set up by ensure_stream with st->gpu). Returns false to fall back. */
-static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
+static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst, bool bgr) {
     GX2ContextState *game = s_game_ctx;
     if (!s_gs.ready || !game) return false;
     GX2Texture tex;
@@ -810,7 +811,8 @@ static bool gs_draw(const GX2ColorBuffer *src, copy_buf_t *dst) {
     tex.viewNumMips       = 1;
     tex.viewFirstSlice    = src->viewFirstSlice;
     tex.viewNumSlices     = 1;
-    tex.compMap           = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+    tex.compMap           = bgr ? GX2_COMP_MAP(GX2_SQ_SEL_B, GX2_SQ_SEL_G, GX2_SQ_SEL_R, GX2_SQ_SEL_A)
+                                : GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
     GX2InitTextureRegs(&tex);
     GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->surface.image, src->surface.imageSize);
 
@@ -872,6 +874,7 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
     uint32_t total = 0;
     uint32_t nbufs = st->nbufs ? st->nbufs : 2u;
     st->gpu        = s_dbg_stage != 3u && s_game_ctx && gs_init();
+    st->bgr        = st->gpu && s_cfg_quality == 2u && s_dbg_stage != 6u;
     for (uint32_t k = 0; k < 2; k++) {
         GX2Surface *l = &st->bufs[k].surf;
         memset(&st->bufs[k], 0, sizeof(st->bufs[k]));
@@ -885,6 +888,9 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
         l->depth     = 1;
         l->mipLevels = 1;
         l->format    = st->gpu && s_dbg_stage == 6u ? GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 : src->format;
+        if (st->bgr) /* linear 10-bit and sRGB sources: the target's sRGB encode does the gamma on the GPU */
+            l->format = src->format == GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 ? GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8
+                                                                         : GX2_SURFACE_FORMAT_SRGB_R8_G8_B8_A8;
         l->aa        = GX2_AA_MODE1X;
         l->use       = st->gpu ? (GX2SurfaceUse) (GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER)
                                : GX2_SURFACE_USE_TEXTURE;
@@ -904,8 +910,8 @@ static bool ensure_stream(uint32_t idx, const GX2Surface *src) {
             return false;
         }
     }
-    wr_log("%s ready src=%ux%u fmt=0x%X out=%ux%u step=%u bytes=%u gpu_downscale=%d", s_stream_name[idx], st->src_w,
-           st->src_h, st->src_fmt, st->out_w, st->out_h, st->step, total, st->gpu);
+    wr_log("%s ready src=%ux%u fmt=0x%X out=%ux%u step=%u bytes=%u gpu_downscale=%d fast_8bit=%d", s_stream_name[idx],
+           st->src_w, st->src_h, st->src_fmt, st->out_w, st->out_h, st->step, total, st->gpu, st->bgr);
     st->failed = false;
     st->ready  = true;
     return true;
@@ -963,6 +969,7 @@ static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, 
     const uint32_t *src = (const uint32_t *) lin->image;
     uint32_t step       = st->gpu && lin->width == st->out_w ? 1u : st->step; /* GPU already downscaled */
     bool ten_bit        = lin->format == GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
+    bool bgr            = st->bgr && step == 1u && lin->width == st->out_w; /* not HOME's full-size copies */
     for (uint32_t y = 0; y < st->out_h; y++) {
         const uint32_t *row = src + (size_t) (y * step) * lin->pitch;
         DCInvalidateRange((void *) row, st->out_w * step * 4u); /* only the rows we sample */
@@ -974,9 +981,9 @@ static void downscale(const stream_t *st, const GX2Surface *lin, uint16_t *dst, 
                 g6 = s_lin2srgb[(v >> 10) & 0x3FFu] >> 2;
                 b5 = s_lin2srgb[(v >> 20) & 0x3FFu] >> 3;
             } else { /* RGBA8: R bits 0-7, G 8-15, B 16-23 */
-                r5 = (v & 0xFFu) >> 3;
+                r5 = ((bgr ? v >> 16 : v) & 0xFFu) >> 3;
                 g6 = ((v >> 8) & 0xFFu) >> 2;
-                b5 = ((v >> 16) & 0xFFu) >> 3;
+                b5 = ((bgr ? v : v >> 16) & 0xFFu) >> 3;
             }
             *dst++ = mask & (uint16_t) (r5 << 11 | g6 << 5 | b5);
         }
@@ -1075,13 +1082,23 @@ static int encoder_main(int argc, void *argv) {
             uint32_t codec     = s_enc_codec[idx];
             const stream_t *st = &s_streams[idx];
             uint32_t stage = s_dbg_stage == 1u || s_dbg_stage == 2u ? s_dbg_stage : 0u; /* speed tests only */
-            if (stage != 1u) {
-                downscale(st, &st->bufs[s_enc_buf[idx]].surf, s_frame[idx],
-                          codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
+            const GX2Surface *gsurf = &st->bufs[s_enc_buf[idx]].surf;
+            bool direct = codec == 3u && st->bgr && !stage && gsurf->width == st->out_w;
+            if (stage != 1u && !direct) {
+                downscale(st, gsurf, s_frame[idx], codec == 2u ? (uint16_t) 0xF7DEu : (uint16_t) 0xFFFFu);
             }
             OSTime t1 = OSGetTime();
             size_t n = 0;
             if (stage) {
+            } else if (direct) {
+                /* v0.7.5: c420 straight from the GPU's 8-bit output, no conversion pass. Its 8-bit reader takes
+                 * bytes B, G, R from offsets 1-3 of each pixel; our buffer holds B, G, R, A at 0-3 (red/blue swapped
+                 * by the draw), so start one byte early. It only ever reads offsets >= 1 from that pointer. */
+                DCInvalidateRange(gsurf->image, gsurf->imageSize);
+                n = codec_c420_encode_888((const uint8_t *) gsurf->image - 1, st->out_h, st->out_w,
+                                          gsurf->pitch * 4u, 4u, slot->data + 32);
+                uint32_t *o = (uint32_t *) (slot->data + 32);
+                for (uint32_t i = 0; i < n / 4u; i++) o[i] = __builtin_bswap32(o[i]);
             } else if (codec == 3u) {
                 /* v0.7.3 "Fast": c420 (the 3DS project's 4:2:0 codec, ~8x faster than q565, 1 byte/pixel, ~30 dB).
                  * It reads pixel pairs as little-endian 32-bit words and writes little-endian words: swap each
@@ -2380,7 +2397,7 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
         return;
     }
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
-    if (!st->gpu || !gs_draw(buffer, dst)) {
+    if (!st->gpu || !gs_draw(buffer, dst, st->bgr)) {
         if (st->gpu) { /* no known game context state any more: this buffer can't take a full-size copy */
             st->drop_busy++;
             return;
