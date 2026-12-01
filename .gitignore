@@ -66,3 +66,5 @@ tests/host/test_stats
 tests/host/test_srvtoken
 tests/host/test_update
 tests/host/test_support
+*.wuhb
+*.rpx

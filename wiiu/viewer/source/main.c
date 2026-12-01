@@ -1,0 +1,392 @@
+/* wiiu-recorder Viewer v0.1: library screen.
+ *
+ * Lists the recordings the plugin wrote to sd:/wiiu-recorder/ (newest first) with a thumbnail, the game's name,
+ * date, length and a "clip" badge for Replay clips. Thumbnails and lengths are made here, not by the plugin: on
+ * first sight of a folder the app decodes the first TV frame and caches it in sd:/wiiu-recorder/.viewer/thumbs/.
+ * Folders still being written (.work/, or a last part without an END! record) are skipped.
+ *
+ * .rwu layout: see tools/wiiu/rwu2raw.c. FRAM record: "FRAM", seq, time_us, flags, size, hold, sticks, 0, then
+ * `size` payload bytes. Flags bit 0 key, bits 8-15 codec (1/2 = q565), bits 16-23 stream.
+ */
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include <coreinit/memory.h>
+#include <dirent.h>
+#include <malloc.h>
+#include <nn/acp/client.h>
+#include <nn/acp/title.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <vpad/input.h>
+
+#include "codec.h"
+
+#define ROOT       "fs:/vol/external01/wiiu-recorder"
+#define THUMBDIR   ROOT "/.viewer/thumbs"
+#define THUMB_W    160
+#define THUMB_H    90
+#define MAX_RECS   512
+#define SCREEN_W   1280
+#define SCREEN_H   720
+#define COLS       4
+#define TILE_W     296
+#define TILE_H     236
+#define GRID_X     24
+#define GRID_Y     96
+
+typedef struct {
+    char name[96];          /* folder name: <title id>-<id>[-replayN] */
+    char title[64];         /* game name, or the title ID */
+    time_t mtime;
+    uint32_t duration_ms;
+    int clip;
+    int has_thumb;
+    uint16_t thumb[THUMB_W * THUMB_H];
+    SDL_Texture *tex;
+} rec_t;
+
+static rec_t *s_recs;
+static int s_nrecs;
+
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
+}
+
+/* ---- recordings on the SD card ---------------------------------------------------------------------------- */
+
+static int part_cmp(const void *a, const void *b) { return strcmp((const char *) a, (const char *) b); }
+
+/* Part files of a folder, sorted. Returns the count (0 = not a recording). */
+static int list_parts(const char *dir, char (*parts)[32], int max) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < max) {
+        size_t l = strlen(e->d_name);
+        if (l < 31 && strncmp(e->d_name, "part-", 5) == 0 && l > 4 && strcmp(e->d_name + l - 4, ".rwu") == 0) {
+            strcpy(parts[n++], e->d_name);
+        }
+    }
+    closedir(d);
+    qsort(parts, n, 32, part_cmp);
+    return n;
+}
+
+/* A part is finished when it ends with the 20-byte END! record. */
+static int part_finished(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t e[4] = {0};
+    int ok = fseek(f, -20, SEEK_END) == 0 && fread(e, 1, 4, f) == 4 && memcmp(e, "END!", 4) == 0;
+    fclose(f);
+    return ok;
+}
+
+/* Walks the record headers of a part (payloads skipped). first_tv: decode the first TV frame into `thumb`.
+ * Returns the first and last frame times (us) seen. */
+static int scan_part(const char *path, int want_thumb, uint16_t *thumb, uint32_t *t_first, uint32_t *t_last) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    setvbuf(f, NULL, _IOFBF, 64 * 1024);
+    uint8_t h[32];
+    int got_thumb = 0, any = 0;
+    if (fread(h, 1, 32, f) != 32 || memcmp(h, "RWU1", 4) != 0) {
+        fclose(f);
+        return 0;
+    }
+    uint32_t tv_w = be32(h + 8), tv_h = be32(h + 12);
+    for (;;) {
+        if (fread(h, 1, 16, f) != 16) break;
+        if (memcmp(h, "FRAM", 4) == 0) {
+            uint8_t r[16];
+            if (fread(r, 1, 16, f) != 16) break;
+            uint32_t t = be32(h + 8), flags = be32(h + 12), size = be32(r);
+            if (!any) *t_first = t;
+            *t_last = t;
+            any     = 1;
+            uint32_t codec = (flags >> 8) & 0xFF, stream = (flags >> 16) & 0xFF;
+            if (want_thumb && !got_thumb && stream == 0 && (codec == 1 || codec == 2) && tv_w && tv_h &&
+                tv_w * tv_h <= 1280u * 720u) {
+                uint8_t *payload = malloc(size);
+                uint16_t *frame  = malloc(tv_w * tv_h * 2u);
+                if (payload && frame && fread(payload, 1, size, f) == size &&
+                    codec_q565_decode(payload, size, frame, tv_w * tv_h) == 0) {
+                    for (int y = 0; y < THUMB_H; y++)
+                        for (int x = 0; x < THUMB_W; x++)
+                            thumb[y * THUMB_W + x] = frame[(y * tv_h / THUMB_H) * tv_w + x * tv_w / THUMB_W];
+                    got_thumb = 1;
+                } else if (payload) {
+                    free(payload);
+                    free(frame);
+                    break;
+                }
+                free(payload);
+                free(frame);
+                if (!want_thumb) continue;
+                /* the thumbnail is all we need from the first part; keep walking only for times */
+                continue;
+            }
+            if (fseek(f, size, SEEK_CUR) != 0) break;
+        } else if (memcmp(h, "AUDI", 4) == 0) {
+            if (fseek(f, (long) be32(h + 8) * (be32(h + 12) & 0xFFFF) * 2, SEEK_CUR) != 0) break;
+        } else if (memcmp(h, "MARK", 4) == 0) {
+            continue;
+        } else {
+            break; /* END! or unknown */
+        }
+    }
+    fclose(f);
+    return got_thumb ? 2 : any;
+}
+
+/* Thumbnail cache: "RWVT", duration ms, then THUMB_W x THUMB_H RGB565. */
+static int load_cache(rec_t *r) {
+    char p[192];
+    snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    uint8_t h[8];
+    int ok = fread(h, 1, 8, f) == 8 && memcmp(h, "RWVT", 4) == 0 && fread(r->thumb, 2, THUMB_W * THUMB_H, f) ==
+                                                                        THUMB_W * THUMB_H;
+    fclose(f);
+    if (ok) {
+        r->duration_ms = be32(h + 4);
+        r->has_thumb   = 1;
+    }
+    return ok;
+}
+
+static void save_cache(const rec_t *r) {
+    mkdir(ROOT "/.viewer", 0777);
+    mkdir(THUMBDIR, 0777);
+    char p[192];
+    snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
+    FILE *f = fopen(p, "wb");
+    if (!f) return;
+    uint8_t h[8] = {'R', 'W', 'V', 'T', (uint8_t) (r->duration_ms >> 24), (uint8_t) (r->duration_ms >> 16),
+                    (uint8_t) (r->duration_ms >> 8), (uint8_t) r->duration_ms};
+    fwrite(h, 1, 8, f);
+    fwrite(r->thumb, 2, THUMB_W * THUMB_H, f);
+    fclose(f);
+}
+
+/* Game name from the console's title metadata (falls back to the title ID). Cached per title. */
+static void title_name(const char *tid_hex, char *out, size_t out_size) {
+    static struct {
+        char tid[17];
+        char name[64];
+    } cache[32];
+    static int ncache;
+    for (int i = 0; i < ncache; i++)
+        if (strcmp(cache[i].tid, tid_hex) == 0) {
+            snprintf(out, out_size, "%s", cache[i].name);
+            return;
+        }
+    snprintf(out, out_size, "%s", tid_hex);
+    ACPMetaXml *meta = memalign(0x40, sizeof(ACPMetaXml));
+    if (meta) {
+        memset(meta, 0, sizeof(ACPMetaXml));
+        uint64_t tid = strtoull(tid_hex, NULL, 16);
+        if (ACPGetTitleMetaXml(tid, meta) == ACP_RESULT_SUCCESS && meta->longname_en[0]) {
+            snprintf(out, out_size, "%.63s", meta->longname_en);
+            for (char *c = out; *c; c++)
+                if (*c == '\n') *c = ' ';
+        }
+        free(meta);
+    }
+    if (ncache < 32) {
+        snprintf(cache[ncache].tid, sizeof cache[ncache].tid, "%s", tid_hex);
+        snprintf(cache[ncache].name, sizeof cache[ncache].name, "%s", out);
+        ncache++;
+    }
+}
+
+static int rec_cmp(const void *a, const void *b) {
+    const rec_t *x = a, *y = b;
+    return x->mtime < y->mtime ? 1 : x->mtime > y->mtime ? -1 : 0;
+}
+
+/* Builds the list; `progress` is called while new thumbnails are made (they can take a moment each). */
+static void scan_library(void (*progress)(int done, int total)) {
+    s_nrecs = 0;
+    DIR *d  = opendir(ROOT);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && s_nrecs < MAX_RECS) {
+        const char *n = e->d_name;
+        if (n[0] == '.' || strlen(n) < 18 || n[16] != '-' || strlen(n) >= sizeof s_recs[0].name) continue;
+        rec_t *r = &s_recs[s_nrecs];
+        memset(r, 0, sizeof *r);
+        snprintf(r->name, sizeof r->name, "%s", n);
+        char path[160];
+        snprintf(path, sizeof path, "%s/%s", ROOT, n);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        r->mtime = st.st_mtime;
+        r->clip  = strstr(n, "-replay") != NULL;
+        s_nrecs++;
+    }
+    closedir(d);
+    qsort(s_recs, s_nrecs, sizeof(rec_t), rec_cmp);
+
+    static char parts[256][32];
+    int keep = 0;
+    for (int i = 0; i < s_nrecs; i++) {
+        rec_t *r = &s_recs[i];
+        if (progress) progress(i, s_nrecs);
+        char dir[160], p[200], tid[17];
+        snprintf(dir, sizeof dir, "%s/%s", ROOT, r->name);
+        int np = list_parts(dir, parts, 256);
+        if (np == 0) continue;
+        snprintf(p, sizeof p, "%s/%s", dir, parts[np - 1]);
+        if (!part_finished(p)) continue; /* still being written */
+        if (!load_cache(r)) {
+            uint32_t f0 = 0, l0 = 0, f1 = 0, l1 = 0;
+            snprintf(p, sizeof p, "%s/%s", dir, parts[0]);
+            r->has_thumb = scan_part(p, 1, r->thumb, &f0, &l0) == 2;
+            l1           = l0;
+            if (np > 1) {
+                snprintf(p, sizeof p, "%s/%s", dir, parts[np - 1]);
+                scan_part(p, 0, NULL, &f1, &l1);
+            }
+            r->duration_ms = (l1 - f0) / 1000u;
+            if (r->has_thumb) save_cache(r);
+        }
+        memcpy(tid, r->name, 16);
+        tid[16] = 0;
+        title_name(tid, r->title, sizeof r->title);
+        if (keep != i) s_recs[keep] = *r;
+        keep++;
+    }
+    s_nrecs = keep;
+}
+
+/* ---- drawing ------------------------------------------------------------------------------------------------ */
+
+static SDL_Renderer *s_ren;
+static TTF_Font *s_font, *s_small;
+
+static void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w) {
+    if (!str[0]) return;
+    SDL_Surface *s = TTF_RenderUTF8_Blended(font, str, c);
+    if (!s) return;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(s_ren, s);
+    int w          = s->w < max_w ? s->w : max_w;
+    SDL_Rect src = {0, 0, w, s->h}, dst = {x, y, w, s->h};
+    SDL_RenderCopy(s_ren, t, &src, &dst);
+    SDL_DestroyTexture(t);
+    SDL_FreeSurface(s);
+}
+
+static void fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    SDL_SetRenderDrawColor(s_ren, r, g, b, 255);
+    SDL_Rect rc = {x, y, w, h};
+    SDL_RenderFillRect(s_ren, &rc);
+}
+
+static const SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK = {20, 20, 28, 255};
+
+static void draw_progress(int done, int total) {
+    SDL_SetRenderDrawColor(s_ren, 24, 26, 34, 255);
+    SDL_RenderClear(s_ren);
+    char msg[64];
+    snprintf(msg, sizeof msg, "Reading recordings... %d / %d", done, total);
+    text(s_font, msg, GRID_X, GRID_Y, WHITE, SCREEN_W);
+    SDL_RenderPresent(s_ren);
+}
+
+static void draw_library(int sel, int top_row) {
+    SDL_SetRenderDrawColor(s_ren, 24, 26, 34, 255);
+    SDL_RenderClear(s_ren);
+    text(s_font, "Recordings", GRID_X, 28, WHITE, SCREEN_W);
+    char count[48];
+    snprintf(count, sizeof count, "%d", s_nrecs);
+    text(s_small, count, 230, 38, GREY, 200);
+    if (s_nrecs == 0) text(s_font, "No recordings yet. Record with the wiiu-recorder plugin.", GRID_X, GRID_Y, GREY,
+                           SCREEN_W);
+    int rows_visible = (SCREEN_H - GRID_Y) / TILE_H + 1;
+    for (int i = top_row * COLS; i < s_nrecs && i < (top_row + rows_visible) * COLS; i++) {
+        rec_t *r = &s_recs[i];
+        int x = GRID_X + (i % COLS) * (TILE_W + 16), y = GRID_Y + (i / COLS - top_row) * TILE_H;
+        if (i == sel) fill(x - 6, y - 6, TILE_W + 12, TILE_H - 10, 70, 140, 230);
+        fill(x, y, TILE_W, 166, 0, 0, 0);
+        if (r->has_thumb && !r->tex) {
+            r->tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
+            if (r->tex) SDL_UpdateTexture(r->tex, NULL, r->thumb, THUMB_W * 2);
+        }
+        if (r->tex) {
+            SDL_Rect dst = {x, y, TILE_W, 166};
+            SDL_RenderCopy(s_ren, r->tex, NULL, &dst);
+        }
+        if (r->clip) {
+            fill(x + 8, y + 8, 56, 28, 230, 180, 40);
+            text(s_small, "clip", x + 14, y + 10, DARK, 60);
+        }
+        char len[16];
+        snprintf(len, sizeof len, "%u:%02u", (unsigned) (r->duration_ms / 60000), (unsigned) (r->duration_ms / 1000 % 60));
+        fill(x + TILE_W - 76, y + 132, 70, 28, 0, 0, 0);
+        text(s_small, len, x + TILE_W - 68, y + 134, WHITE, 70);
+        text(s_small, r->title, x, y + 172, WHITE, TILE_W);
+        char date[32];
+        struct tm *tm = localtime(&r->mtime);
+        strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
+        text(s_small, date, x, y + 198, GREY, TILE_W);
+    }
+    text(s_small, "+ Rescan   HOME Exit", GRID_X, SCREEN_H - 34, GREY, SCREEN_W);
+    SDL_RenderPresent(s_ren);
+}
+
+int main(int argc, char **argv) {
+    (void) argc;
+    (void) argv;
+    if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) return 1;
+    SDL_Window *win = SDL_CreateWindow("Recorder Viewer", 0, 0, SCREEN_W, SCREEN_H, 0);
+    s_ren           = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    void *font_data = NULL;
+    uint32_t font_size = 0;
+    OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &font_data, &font_size);
+    s_font  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 34);
+    s_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 22);
+    ACPInitialize();
+
+    s_recs = calloc(MAX_RECS, sizeof(rec_t));
+    if (s_recs) scan_library(draw_progress);
+
+    int sel = 0, top_row = 0, running = 1;
+    while (running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev))
+            if (ev.type == SDL_QUIT) running = 0;
+        VPADStatus vs;
+        VPADReadError err;
+        if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) == 1 && err == VPAD_READ_SUCCESS) {
+            uint32_t t = vs.trigger;
+            if (t & (VPAD_BUTTON_RIGHT | VPAD_STICK_L_EMULATION_RIGHT)) sel++;
+            if (t & (VPAD_BUTTON_LEFT | VPAD_STICK_L_EMULATION_LEFT)) sel--;
+            if (t & (VPAD_BUTTON_DOWN | VPAD_STICK_L_EMULATION_DOWN)) sel += COLS;
+            if (t & (VPAD_BUTTON_UP | VPAD_STICK_L_EMULATION_UP)) sel -= COLS;
+            if (t & VPAD_BUTTON_PLUS) {
+                for (int i = 0; i < s_nrecs; i++)
+                    if (s_recs[i].tex) SDL_DestroyTexture(s_recs[i].tex);
+                scan_library(draw_progress);
+                sel = top_row = 0;
+            }
+        }
+        if (sel >= s_nrecs) sel = s_nrecs - 1;
+        if (sel < 0) sel = 0;
+        int row = sel / COLS;
+        if (row < top_row) top_row = row;
+        if (row > top_row + 1) top_row = row - 1;
+        draw_library(sel, top_row);
+    }
+
+    ACPFinalize();
+    TTF_Quit();
+    SDL_Quit();
+    return 0;
+}
