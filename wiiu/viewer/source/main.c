@@ -71,9 +71,8 @@ static void draw_progress(uint32_t done, uint32_t total, int nnew) {
     if (done != total && now - last < 100) return; /* redraw ~10 times a second, not per part */
     last = now;
     SDL_Event ev;
-    while (SDL_PollEvent(&ev))
-        if (ev.type == SDL_QUIT) g_quit = 1;
-    if (!g_quit) present_both(draw_progress_cb, &v);
+    while (SDL_PollEvent(&ev)) ui_event(&ev);
+    present_both(draw_progress_cb, &v);
 }
 
 static void filter_desc(char *out, size_t cap) {
@@ -555,10 +554,12 @@ int main(int argc, char **argv) {
     g_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 24);
     g_tiny  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 20);
     ACPInitialize();
+    vlog("viewer %s start; renderers tv=%p gamepad=%p", VIEWER_VERSION, (void *) g_rens[0], (void *) g_rens[1]);
     idle_audio(1);
 
     g_recs = calloc(MAX_RECS, sizeof(rec_t));
     if (g_recs) library_scan(draw_progress);
+    vlog("library: %d recordings", g_nrecs);
     refresh_sd();
 
 #ifndef __WIIU__
@@ -641,6 +642,7 @@ int main(int argc, char **argv) {
         present_both(draw_library, L);
     }
 
+    vlog("exit (quit=%d background=%d)", g_quit, g_background);
     /* Tear down in reverse: textures, renderers, windows, audio, fonts, then SDL. */
     for (int i = 0; i < g_nrecs; i++)
         for (int k = 0; k < 2; k++)
@@ -655,6 +657,8 @@ int main(int argc, char **argv) {
     TTF_CloseFont(g_font);
     ACPFinalize();
     TTF_Quit();
+    vlog("teardown done");
+    vlog_close();
     SDL_Quit();
     return 0;
 }

@@ -79,11 +79,16 @@ const char *kind_name(int k);
 int distinct_games(const char **out, int max);
 int distinct_tags(char (*out)[48], int max);
 
+#define VIEWER_VERSION "v0.5.1"
+
 /* ---- ui.c ------------------------------------------------------------------------------------------------------ */
 extern SDL_Renderer *g_rens[2], *g_ren;
 extern int g_scr;
 extern TTF_Font *g_font, *g_small, *g_tiny;
-extern volatile int g_quit;
+extern volatile int g_quit, g_background;
+void ui_event(const SDL_Event *ev); /* every event loop passes events here (quit, background) */
+void vlog(const char *fmt, ...);    /* sd:/wiiu-recorder/.viewer/viewer.log */
+void vlog_close(void);
 extern const SDL_Color WHITE, GREY, DARK, ACCENT, GOLD, RED;
 
 void use_screen(int i);

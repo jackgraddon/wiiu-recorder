@@ -1,5 +1,7 @@
 /* wiiu-recorder Viewer: drawing on both screens, input, menus, dialogs, on-screen keyboard. */
 #include <math.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,77 @@ uint64_t g_toast_until;
 
 const SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK = {20, 20, 28, 255},
                 ACCENT = {90, 160, 255, 255}, GOLD = {240, 190, 50, 255}, RED = {235, 90, 80, 255};
+
+/* ---- debug log ------------------------------------------------------------------------------------------------
+ * sd:/wiiu-recorder/.viewer/viewer.log: every system event (background/foreground, window, quit), screen changes and
+ * errors, flushed per line so a crash leaves the trail. The previous run is kept as viewer-prev.log. */
+static FILE *s_log;
+static uint64_t s_log_t0;
+
+void vlog(const char *fmt, ...) {
+    if (!s_log) {
+        if (s_log_t0) return; /* opening failed once */
+        s_log_t0 = SDL_GetTicks64() + 1;
+        mkdir(ROOT "/.viewer", 0777);
+        remove(ROOT "/.viewer/viewer-prev.log");
+        rename(ROOT "/.viewer/viewer.log", ROOT "/.viewer/viewer-prev.log");
+        s_log = fopen(ROOT "/.viewer/viewer.log", "w");
+        if (!s_log) return;
+    }
+    fprintf(s_log, "%8.3f ", (SDL_GetTicks64() - (s_log_t0 - 1)) / 1000.0);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(s_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', s_log);
+    fflush(s_log);
+}
+
+void vlog_close(void) {
+    if (s_log) fclose(s_log);
+    s_log = NULL;
+}
+
+/* ---- background / foreground ----------------------------------------------------------------------------------
+ * HOME (and the power button's menu) put the app in the background. Drawing then crashes the Wii U, so every event
+ * loop goes through ui_event(), and present_both() does nothing while g_background is set. */
+volatile int g_background;
+
+static const char *event_name(uint32_t t) {
+    switch (t) {
+    case SDL_QUIT: return "QUIT";
+    case SDL_APP_TERMINATING: return "APP_TERMINATING";
+    case SDL_APP_LOWMEMORY: return "APP_LOWMEMORY";
+    case SDL_APP_WILLENTERBACKGROUND: return "APP_WILLENTERBACKGROUND";
+    case SDL_APP_DIDENTERBACKGROUND: return "APP_DIDENTERBACKGROUND";
+    case SDL_APP_WILLENTERFOREGROUND: return "APP_WILLENTERFOREGROUND";
+    case SDL_APP_DIDENTERFOREGROUND: return "APP_DIDENTERFOREGROUND";
+    case SDL_WINDOWEVENT: return "WINDOWEVENT";
+    case SDL_RENDER_TARGETS_RESET: return "RENDER_TARGETS_RESET";
+    case SDL_RENDER_DEVICE_RESET: return "RENDER_DEVICE_RESET";
+    case SDL_AUDIODEVICEADDED: return "AUDIODEVICEADDED";
+    case SDL_AUDIODEVICEREMOVED: return "AUDIODEVICEREMOVED";
+    case SDL_SYSWMEVENT: return "SYSWMEVENT";
+    }
+    return NULL;
+}
+
+void ui_event(const SDL_Event *ev) {
+    const char *n = event_name(ev->type);
+    if (ev->type == SDL_WINDOWEVENT)
+        vlog("event WINDOWEVENT window=%u event=%u", ev->window.windowID, ev->window.event);
+    else if (n)
+        vlog("event %s", n);
+    switch (ev->type) {
+    case SDL_QUIT:
+    case SDL_APP_TERMINATING: g_quit = 1; break;
+    case SDL_APP_WILLENTERBACKGROUND:
+    case SDL_APP_DIDENTERBACKGROUND: g_background = 1; break;
+    case SDL_APP_WILLENTERFOREGROUND:
+    case SDL_APP_DIDENTERFOREGROUND: g_background = 0; break;
+    /* window events are only logged: one screen's window can be hidden without the app going to the background */
+    }
+}
 
 void use_screen(int i) {
     g_scr = i;
@@ -151,9 +224,9 @@ int input_poll(input_t *in) {
     static uint64_t repeat_at;
     memset(in, 0, sizeof *in);
     SDL_Event ev;
-    while (SDL_PollEvent(&ev))
-        if (ev.type == SDL_QUIT) g_quit = 1;
+    while (SDL_PollEvent(&ev)) ui_event(&ev);
     if (g_quit) return 0;
+    if (g_background) return 1; /* no input while HOME is open */
     VPADStatus vs;
     VPADReadError err;
     if (VPADRead(VPAD_CHAN_0, &vs, 1, &err) != 1 || err != VPAD_READ_SUCCESS) return 1;
@@ -200,6 +273,10 @@ int input_poll(input_t *in) {
 }
 
 void present_both(void (*draw)(void *ctx), void *ctx) {
+    if (g_background || g_quit) { /* nothing may be drawn now; don't spin either */
+        SDL_Delay(16);
+        return;
+    }
     for (int i = 1; i >= 0; i--) { /* GamePad first: the TV's present waits for vsync */
         if (!g_rens[i]) continue;
         use_screen(i);
@@ -389,6 +466,7 @@ static int system_keyboard(const char *prompt, const char *hint_text, char *buf,
     SDL_WiiUSetSWKBDHintText(hint_text ? hint_text : prompt);
     SDL_WiiUSetSWKBDOKLabel("Save");
     SDL_WiiUSetSWKBDShowWordSuggestions(SDL_FALSE);
+    vlog("keyboard: open (%s)", prompt);
     SDL_StartTextInput();
     char out[256] = "";
     int result    = 1; /* 1 still open, 0 OK, -1 cancel */
@@ -405,8 +483,8 @@ static int system_keyboard(const char *prompt, const char *hint_text, char *buf,
         }
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) {
-                g_quit = 1;
+            ui_event(&ev);
+            if (g_quit) {
                 result = -1;
             } else if (ev.type == SDL_TEXTINPUT) {
                 strncat(out, ev.text.text, sizeof out - strlen(out) - 1);
@@ -421,6 +499,7 @@ static int system_keyboard(const char *prompt, const char *hint_text, char *buf,
         present_both(under, ctx); /* the keyboard draws itself over this */
     }
     SDL_StopTextInput();
+    vlog("keyboard: closed result=%d", result);
     if (result == 0) snprintf(buf, cap, "%s", out);
     return result;
 }

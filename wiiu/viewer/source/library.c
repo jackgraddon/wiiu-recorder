@@ -381,6 +381,7 @@ int library_delete(rec_t *r) {
     snprintf(p, sizeof p, "%s/%s.bin", THUMBDIR, r->name);
     remove(p);
     int ok = rmdir(dir) == 0;
+    vlog("delete %s: %s", r->name, ok ? "ok" : "failed");
     for (int k = 0; k < 2; k++)
         if (r->tex[k]) SDL_DestroyTexture(r->tex[k]), r->tex[k] = NULL;
     return ok;

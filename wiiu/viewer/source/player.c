@@ -306,7 +306,12 @@ void play_recording(rec_t *r) {
     index_parts(&p);
     p.first_time     = part_t0[0];
     p.clock_base_rec = -1;
-    if (!open_part(&p, 0)) return;
+    if (!open_part(&p, 0)) {
+        vlog("player: can't open %s", r->name);
+        return;
+    }
+    vlog("player: start %s (%d parts, gamepad %ux%u, gamepad audio %d)", r->name, p.nparts, p.gp_w, p.gp_h,
+         p.has_gp_audio);
     idle_audio(0);
 #ifndef __WIIU__
     uint64_t started = SDL_GetTicks64();
@@ -314,6 +319,11 @@ void play_recording(rec_t *r) {
     for (;;) {
         input_t in;
         if (!input_poll(&in)) break;
+        if (g_background) { /* HOME is open: pause, draw nothing */
+            if (!p.paused) set_paused(&p, 1);
+            present_both(draw_player, &p);
+            continue;
+        }
         uint32_t t = in.trig;
         if (t & VPAD_BUTTON_B) break;
         if (t || in.tap) p.bar_until = SDL_GetTicks64() + 3000;
@@ -392,6 +402,7 @@ void play_recording(rec_t *r) {
         }
 #endif
     }
+    vlog("player: end (quit=%d)", g_quit);
     if (p.audio) SDL_CloseAudioDevice(p.audio);
     if (p.f) fclose(p.f);
     if (p.tex) SDL_DestroyTexture(p.tex);
