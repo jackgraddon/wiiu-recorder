@@ -49,7 +49,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.6.10"
+#define WR_VERSION "v0.6.11"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -1940,7 +1940,7 @@ static bool update_recording_state(OSTime now) {
             s_aud_on                  = s_ax_installed;
             s_manual_start            = now;
             s_streams[0].next_capture = now;
-            s_streams[1].next_capture = now;
+            s_streams[1].next_capture = now + OSMicrosecondsToTicks(s_interval_us / 2u); /* staggered (v0.6.11) */
             s_last_stats              = now;
             if (s_manual) {
                 notify("wiiu-recorder: recording started");
@@ -2072,6 +2072,10 @@ static bool foreign_process(void) {
     return s_game_upid && OSGetUPID() != s_game_upid;
 }
 
+static volatile uint32_t s_game_swaps;                   /* game-process GX2SwapScanBuffers calls */
+static uint32_t s_copy_frame[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}; /* s_game_swaps when each screen was last copied */
+static uint32_t s_deferred;                               /* captures moved to the next frame */
+
 static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     if (!buffer || (target != GX2_SCAN_TARGET_TV && target != GX2_SCAN_TARGET_DRC)) return;
     if (foreign_process()) {
@@ -2099,6 +2103,13 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
 
     stream_t *st = &s_streams[idx];
     if (!st->wanted || now < st->next_capture) return;
+    /* v0.6.11: never copy both screens in the same game frame. The copies are the recorder's main GPU cost
+     * (measured: MK8 200cc 59 -> ~53 fps with copies alone), so spreading them keeps each frame's extra work to
+     * one screen. A deferred capture just happens on the next frame, 1/60 s later. */
+    if (s_copy_frame[idx ^ 1u] == s_game_swaps && s_streams[idx ^ 1u].wanted) {
+        s_deferred++;
+        return;
+    }
     uint32_t interval_us = s_interval_us * (idx == 1 ? (s_cfg_gp_div == 2u ? 2u : 1u) : 1u);
     st->next_capture += OSMicrosecondsToTicks(interval_us);
     if (st->next_capture < now) st->next_capture = now + OSMicrosecondsToTicks(interval_us); /* game ran slow */
@@ -2121,6 +2132,7 @@ static void capture_tick(const GX2ColorBuffer *buffer, GX2ScanTarget target) {
     }
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU, dst->surf.image, dst->surf.imageSize);
     GX2CopySurface(&buffer->surface, buffer->viewMip, buffer->viewFirstSlice, &dst->surf, 0, 0);
+    s_copy_frame[idx] = s_game_swaps;
     dst->captured_at = now;
     dst->pad_hold    = s_pad_hold;
     for (uint32_t k = 0; k < 4; k++) dst->pad_sticks[k] = s_pad_sticks[k];
@@ -2155,8 +2167,8 @@ static void game_fps_tick(OSTime now) {
     uint64_t span = OSTicksToMicroseconds(now - start);
     if (span >= 10000000u) {
         uint32_t fps10 = (uint32_t) ((uint64_t) swaps * 10000000u / span); /* fps x 10 */
-        wr_log("game fps=%u.%u slow_frames=%u worst_ms=%u session=%d", fps10 / 10u, fps10 % 10u, slow,
-               worst_us / 1000u, (int) s_sess);
+        wr_log("game fps=%u.%u slow_frames=%u worst_ms=%u session=%d deferred=%u", fps10 / 10u, fps10 % 10u,
+               slow, worst_us / 1000u, (int) s_sess, s_deferred);
         start = now;
         swaps = slow = worst_us = 0;
     }
@@ -2176,6 +2188,7 @@ DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
         return;
     }
     OSTime now = OSGetTime();
+    s_game_swaps++;
     audio_probe_tick(now);
     game_fps_tick(now);
     for (uint32_t i = 0; i < 2; i++) {
