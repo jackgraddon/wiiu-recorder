@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.9"
+#define WR_VERSION "v0.6.0"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -135,6 +135,7 @@ static uint32_t s_cfg_save_combo = DEFAULT_SAVE_COMBO;
 static uint32_t s_cfg_wm_combo = DEFAULT_WM_COMBO, s_cfg_wm_save_combo = DEFAULT_WM_SAVE_COMBO;
 static uint32_t s_cfg_replay_s = 0;   /* Replay length in seconds; 0 = off */
 static uint32_t s_cfg_clip_fresh = 0; /* 0: clips may overlap earlier clips; 1: a clip starts after the previous one */
+static bool s_cfg_sdlog = false;    /* write the debug log to sd:/wiiu-recorder/wiiu-recorder.log */
 static bool s_cfg_home = true;       /* keep recording through the HOME Menu (always on since v0.5.7) */
 static uint32_t s_cfg_rec_save = 2;   /* save combo during a recording: 0 clip, 1 marker, 2 clip + marker */
 static volatile uint32_t s_replay_window_us = 0; /* active Replay window for the writer; 0 = keep no history */
@@ -184,6 +185,7 @@ static int index_of(const ConfigItemMultipleValuesPair *pairs, int count, uint32
 
 static void on_enabled_changed(ConfigItemBoolean *item, bool value) {
     if (strcmp(item->identifier, "prewarm") == 0) s_cfg_prewarm = value;
+    else if (strcmp(item->identifier, "sdlog") == 0) s_cfg_sdlog = value;
     else if (strcmp(item->identifier, "home") == 0) s_cfg_home = value;
     else if (strcmp(item->identifier, "buttons") == 0) s_cfg_buttons = value;
     else s_cfg_enabled = value;
@@ -263,6 +265,8 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "prewarm", "Prepare SD card when a game starts", false,
                                             s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Save debug log to SD card", false, s_cfg_sdlog,
+                                            on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sd_bench", "Run SD speed test before next recording (~1 min)",
                                             false, s_bench_requested, on_bench_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "reset", "Reset all settings to defaults (on menu close)", false,
@@ -303,6 +307,8 @@ static void config_closed(void) {
         WUPSButtonComboAPI_UpdateButtonCombo(s_wm_save_combo_handle, (WUPSButtonCombo_Buttons) s_cfg_wm_save_combo,
                                              &save_status);
         s_cfg_buttons     = true;
+        s_cfg_sdlog       = false;
+        WUPSStorageAPI_StoreItem(NULL, "sdlog", WUPS_STORAGE_ITEM_BOOL, &s_cfg_sdlog, sizeof(s_cfg_sdlog));
 
         WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
         WUPSStorageAPI_StoreItem(NULL, "buttons", WUPS_STORAGE_ITEM_BOOL, &s_cfg_buttons, sizeof(s_cfg_buttons));
@@ -1321,6 +1327,10 @@ static OSTime s_log_flushed = 0;
 static void log_flush(bool force) {
     OSTime now = OSGetTime();
     uint32_t w = __atomic_load_n(&s_log_w, __ATOMIC_ACQUIRE), r = s_log_r;
+    if (!s_cfg_sdlog) {
+        s_log_r = w; /* setting off: discard */
+        return;
+    }
     if (w == r || !s_fs_client || (!force && OSTicksToSeconds(now - s_log_flushed) < 5)) return;
     s_log_flushed = now;
     if (w - r > WR_LOGBUF) r = w - WR_LOGBUF; /* overwritten: keep the newest */
@@ -2378,6 +2388,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("gamepad_rate", &s_cfg_gp_div);
     storage_get_bool("prewarm", &s_cfg_prewarm);
     storage_get_bool("buttons", &s_cfg_buttons);
+    storage_get_bool("sdlog", &s_cfg_sdlog);
     s_cfg_home = true; /* not a setting any more: a recording should never stop at the HOME Menu */
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);

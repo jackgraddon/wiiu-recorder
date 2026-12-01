@@ -1,4 +1,4 @@
-# Using wiiu-recorder (v0.5.7)
+# Using wiiu-recorder (v0.6.0)
 
 1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
 2. In any game, press **R + right stick click** to start recording. An on-screen notification confirms each
@@ -62,6 +62,7 @@ hold-for-1-second combos, and the Wii Remote that pressed one gets the rumble fe
 | Frame rate | 10 / 15 / 20 fps | 15 fps |
 | Quality | Lossless / Smaller (slightly lossy) | Lossless |
 | Stop recording after | 5 / 10 / 15 min | 10 min |
+| Save debug log to SD card | on / off: writes `sd:/wiiu-recorder/wiiu-recorder.log` (useful for bug reports) | off |
 | Run SD speed test before next recording | turn on; runs once (~30 s), result shown on screen | off |
 | Reset all settings to defaults | turn on, then close the menu | off |
 
