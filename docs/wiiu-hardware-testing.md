@@ -553,3 +553,9 @@ either encoder take either screen's HOME frame. Session closed cleanly on game e
 - **Wii Remote combos did nothing.** Likely cause per the WUPS docs: non-observer combos that overlap are inactive
   (CONFLICT) — "1+2" overlaps "1+2+Down". v0.5.4 makes them observers, suppresses the clip when the same hold was
   1+2+Down, and logs every combo's status when a game starts.
+
+## v0.5.4: Wii Remote combos work (2026-11-30)
+
+All four combos report status 1 (valid) at game start. Holding 1+2+D-pad Down and 1+2 on a Wii Remote worked. Held
+sideways, Aroma reports the D-pad in the upright orientation (so "Down" is the physical right when sideways);
+that is how the button-combo system reads Wii Remote buttons, and the combo can be changed in the settings.

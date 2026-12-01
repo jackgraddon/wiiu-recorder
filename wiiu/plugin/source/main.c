@@ -48,7 +48,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.5.4"
+#define WR_VERSION "v0.5.5"
 
 WUPS_PLUGIN_NAME("wiiu-recorder");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -932,10 +932,11 @@ static bool seg_open(void) {
 }
 
 static bool audio_flush(bool all);
+static bool home_audio_flush(bool all);
 
 static void seg_close(void) {
     if (!s_seg_open) return;
-    while (audio_flush(true)) { /* audio up to now belongs to this part */
+    while (audio_flush(true) || home_audio_flush(true)) { /* audio up to now belongs to this part */
     }
     uint8_t *e = s_fs_small;
     memset(e, 0, 64);
@@ -1317,7 +1318,7 @@ static int writer_main(int argc, void *argv) {
             __atomic_add_fetch(&s_mark_head, 1u, __ATOMIC_RELEASE);
             continue;
         }
-        if (s_file_open && s_seg_open && audio_flush(false)) continue;
+        if (s_file_open && s_seg_open && (audio_flush(false) || home_audio_flush(false))) continue;
         ring_slot_t *slot = &s_ring[s_wr_slot];
         if (s_file_open && __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == 1u) {
             write_slot(slot);
@@ -1862,11 +1863,13 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *buffer
 }
 
 static void audio_probe_tick(OSTime now);
+static void home_audio_tick(void);
 
 DECL_FUNCTION(void, GX2SwapScanBuffers, void) {
     real_GX2SwapScanBuffers();
     if (foreign_process()) {
         s_foreign_swaps++;
+        if (OSGetUPID() == 5u) home_audio_tick();
         for (uint32_t i = 0; i < 2; i++) {
             if (s_hb[i].phase == 1) { /* HOME Menu copy submitted with this swap */
                 s_hb[i].ts    = GX2GetLastSubmittedTimeStamp();
@@ -2030,6 +2033,99 @@ static bool ax_resolve(void) {
         }
     }
     return false;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * HOME Menu audio (v0.5.5). The HOME Menu has its own AX instance. From its process (our swap hook runs there), we
+ * install a final-mix tap through whichever AX library it loaded, and write its front L/R into a ring in plugin
+ * memory (shared between processes; the game's audio ring is in the game's own heap and unreachable from HOME).
+ * The tap stays installed in the resident HOME process but only records while the game is in the background with a
+ * session running; the game's writer stores it as ordinary AUDI records on the same timeline.
+ * ------------------------------------------------------------------------------------------------------------- */
+#define WR_HAUD_BLOCKS 400u /* ~1.2 s */
+#define WR_HAUD_FRAMES (WR_AUD_BLOCK * WR_HAUD_BLOCKS)
+static int16_t s_haud_ring[WR_HAUD_FRAMES * 2];
+static OSTime s_haud_time[WR_HAUD_BLOCKS];
+static volatile uint32_t s_haud_w = 0, s_haud_r = 0;
+static volatile bool s_home_audio_on = false;
+static volatile bool s_hax_installed = false;
+static AXDeviceFinalMixCallback s_hax_prev = NULL;
+static volatile uint32_t s_hax_calls = 0, s_hax_bad = 0, s_hax_layout = 0, s_hax_lib = 0;
+
+static void ax_home_cb(void *arg) {
+    if (s_hax_prev) s_hax_prev(arg);
+    s_hax_calls++;
+    const uint32_t *w = (const uint32_t *) arg;
+    if (!w || !plausible_ptr(w[0])) return;
+    s_hax_layout = w[1];
+    uint32_t nch = w[1] >> 16, nsmp = w[1] & 0xFFFFu;
+    const uint32_t *chs = (const uint32_t *) (uintptr_t) w[0];
+    if (nch < 2 || nch > 8 || nsmp != WR_AUD_BLOCK || !plausible_ptr(chs[0]) || !plausible_ptr(chs[1])) {
+        s_hax_bad++;
+        return;
+    }
+    if (!s_home_audio_on) return;
+    const int32_t *l = (const int32_t *) (uintptr_t) chs[0];
+    const int32_t *r = (const int32_t *) (uintptr_t) chs[1];
+    uint32_t wpos    = s_haud_w;
+    int16_t *dst     = &s_haud_ring[(wpos % WR_HAUD_FRAMES) * 2];
+    for (uint32_t i = 0; i < nsmp; i++) {
+        dst[i * 2]     = sat16(l[i]);
+        dst[i * 2 + 1] = sat16(r[i]);
+    }
+    s_haud_time[(wpos / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] = OSGetTime();
+    __atomic_store_n(&s_haud_w, wpos + nsmp, __ATOMIC_RELEASE);
+}
+
+/* Runs in the HOME Menu process (from our swap hook). Function pointers are resolved there, per process. */
+static void home_audio_tick(void) {
+    if (s_hax_installed || !s_cfg_home) return;
+    static const char *const libs[] = {"sndcore2.rpl", "snd_core.rpl"};
+    for (int i = 0; i < 2; i++) {
+        OSDynLoad_Module m = NULL;
+        if (OSDynLoad_IsModuleLoaded(libs[i], &m) != OS_DYNLOAD_OK || !m) continue;
+        void *a = NULL, *g = NULL, *r = NULL;
+        OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "AXIsInit", &a);
+        OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "AXGetDeviceFinalMixCallback", &g);
+        OSDynLoad_FindExport(m, OS_DYNLOAD_EXPORT_FUNC, "AXRegisterDeviceFinalMixCallback", &r);
+        if (!a || !g || !r || !((ax_isinit_fn) a)()) continue;
+        ((ax_getcb_fn) g)(AX_DEVICE_TYPE_TV, &s_hax_prev);
+        ((ax_regcb_fn) r)(AX_DEVICE_TYPE_TV, ax_home_cb);
+        s_hax_installed = true;
+        s_hax_lib       = (uint32_t) i + 1u;
+        return;
+    }
+}
+
+/* Writer: same as audio_flush, for the HOME ring. */
+static bool home_audio_flush(bool all) {
+    if (!s_seg_open) return false;
+    uint32_t w = __atomic_load_n(&s_haud_w, __ATOMIC_ACQUIRE), r = s_haud_r;
+    if (w - r > WR_HAUD_FRAMES - WR_AUD_BLOCK * 4u) {
+        uint32_t nr = w - WR_HAUD_FRAMES / 2u;
+        nr -= nr % WR_AUD_BLOCK;
+        s_aud_dropped += nr - r;
+        r = nr;
+    }
+    uint32_t avail = w - r;
+    if (avail > WR_AUD_FLUSH) avail = WR_AUD_FLUSH;
+    if (avail == 0 || (!all && avail < WR_AUD_FLUSH)) {
+        s_haud_r = r;
+        return false;
+    }
+    uint8_t *h = s_fs_small;
+    memset(h, 0, 64);
+    memcpy(h, "AUDI", 4);
+    put_be32(h + 4, (uint32_t) OSTicksToMicroseconds(s_haud_time[(r / WR_AUD_BLOCK) % WR_HAUD_BLOCKS] - s_rec_start));
+    put_be32(h + 8, avail);
+    put_be32(h + 12, 2);
+    stage_write(h, 16, false);
+    uint32_t start = r % WR_HAUD_FRAMES, first = avail;
+    if (start + first > WR_HAUD_FRAMES) first = WR_HAUD_FRAMES - start;
+    stage_write((const uint8_t *) &s_haud_ring[start * 2], first * 4u, false);
+    if (first < avail) stage_write((const uint8_t *) &s_haud_ring[0], (avail - first) * 4u, false);
+    s_haud_r = r + avail;
+    return true;
 }
 
 static void audio_probe_remove(void) {
@@ -2241,12 +2337,15 @@ ON_APPLICATION_REQUESTS_EXIT() {
 /* HOME Menu / other foreground switches: take the audio probe out of the game's mixer while the game is in the
  * background, and log the switch (the capture itself stops anyway: the game does not render in the background). */
 ON_RELEASE_FOREGROUND() {
+    s_haud_r        = s_haud_w;
+    s_home_audio_on = s_cfg_home && s_sess == SESS_ON; /* the HOME Menu's audio fills the gap */
     s_ax_bg = true;
     audio_probe_remove();
     wr_log("foreground released (written=%u ring=%u session=%d)", s_written, ring_used(), s_sess);
 }
 
 ON_ACQUIRED_FOREGROUND() {
+    s_home_audio_on = false;
     s_ax_bg = false;
     wr_log("foreground acquired");
     wr_log("menu probe: other process upid=%u title=%016llX tv_copies=%u (%ux%u fmt=0x%X aa=%u) drc_copies=%u "
@@ -2261,5 +2360,8 @@ ON_ACQUIRED_FOREGROUND() {
            s_hb_alloc_fail[0], s_hb_alloc_fail[1], s_hb_mismatch[0], s_hb_mismatch[1], s_hb_us_max / 1000u);
     s_hb_copies[0] = s_hb_copies[1] = s_xf_done[0] = s_xf_done[1] = s_xf_dropped[0] = s_xf_dropped[1] = 0;
     s_hb_us_max = 0;
+    wr_log("home audio: lib=%u installed=%d calls=%u bad=%u layout=%08X frames=%u", s_hax_lib, s_hax_installed,
+           s_hax_calls, s_hax_bad, s_hax_layout, s_haud_w);
+    s_hax_calls = 0;
     s_foreign_copies[0] = s_foreign_copies[1] = s_foreign_swaps = 0;
 }
