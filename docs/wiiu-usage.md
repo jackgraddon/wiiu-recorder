@@ -8,13 +8,44 @@
 3. Press the combo again to stop. Recordings also stop automatically after the configured length, before a file
    reaches the FAT32 size limit, or when you close the game (the file is finished first).
 4. Recordings are saved as folders: `sd:/wiiu-recorder/<title id>-<time>/part-0001.rwu, part-0002.rwu, ...`
-   (5-second parts). Convert a folder on a PC (needs `cc` and `ffmpeg`):
+   (5-second parts). Convert them with the [Replaii Converter](#replaii-converter-desktop-app) app, or from a
+   checkout (needs `cc` and `ffmpeg`):
 
    ```sh
    python3 tools/wiiu/rwu2mp4.py 0005000010106100-XXXXXXXX
    ```
 
    Older single `.rwu` files still convert the same way.
+
+## Replaii Converter (desktop app)
+
+A small app for macOS (Apple silicon) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
+ffmpeg inside. Download it from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest):
+
+- **macOS**: unzip `replaii-converter-macos-arm64.zip` and move **Replaii Converter** to Applications. It isn't
+  notarized, so the first time right-click it → **Open** → **Open** (or run
+  `xattr -dr com.apple.quarantine "/Applications/Replaii Converter.app"`).
+- **Linux**: `tar xzf replaii-converter-linux-x64.tar.gz` (or `-arm64`), then run `replaii-converter/replaii-converter`.
+  Needs glibc 2.35+ (Ubuntu 22.04, Debian 12, Fedora 36 or newer).
+
+Then:
+
+1. **Open Folder…** a recording folder, the `wiiu-recorder` folder on the SD card (or the SD card itself), or
+   **Open .rwu File…** for an older single-file recording. On a Mac you can also drop any of these on the app's icon.
+2. Pick recordings in the list (shift/cmd/ctrl-click for several); it shows each one's game, title, length and screens.
+3. Choose the options: **TV** and/or **GamePad** (one MP4 each), **Show GamePad buttons on the TV video**
+   (`--buttons`), and **Also cut a clip at each marker** with how many seconds before it (`--markers=N`; markers
+   added in Replaii count too). MP4s are saved next to each recording, or wherever **Save To…** points.
+4. **Convert**. The bar shows progress per recording and the log what was written; **Show MP4s** opens the folder.
+
+The MP4s are the same as `rwu2mp4.py` makes: H.264 (CRF 18) with AAC sound, and the title, game and tags from Replaii
+in the metadata. Converting from the SD card works but is slow; copy the folders to the computer first for speed.
+
+`replaii-converter --convert FOLDER [--buttons] [--markers=N]` converts without the window (Linux; on a Mac the
+binary is `Replaii Converter.app/Contents/MacOS/replaii-converter`). Build it yourself with
+`tools/wiiu/converter/build.sh` (macOS or Linux: needs Python 3 with Tk, `cc`, `nasm`, `git`, `curl`), or for Linux
+from any machine with `docker buildx build -f tools/wiiu/converter/Dockerfile -o out .`; the release workflow
+builds and attaches both.
 
 ## Replay
 

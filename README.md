@@ -51,7 +51,13 @@ See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, Replaii's cont
 
 ## Convert to MP4
 
-Needs a C compiler and ffmpeg. Copy the recording folder from the SD card, then:
+**Replaii Converter** (macOS and Linux): download `replaii-converter-macos-arm64.zip` or
+`replaii-converter-linux-<arch>.tar.gz` from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest).
+Nothing else to install (ffmpeg is inside). Open a recording folder or the SD card's `wiiu-recorder` folder (or drop
+it on the app's icon on a Mac), tick the recordings, choose TV/GamePad, the button overlay and marker clips, and press
+**Convert**. Details in [`docs/wiiu-usage.md`](docs/wiiu-usage.md#replaii-converter-desktop-app).
+
+From a checkout (needs a C compiler and ffmpeg), copy the recording folder from the SD card, then:
 
 ```sh
 python3 tools/wiiu/rwu2mp4.py path/to/000500001010EC00-32A0A27D/              # -> ...-tv.mp4, ...-gamepad.mp4
@@ -68,6 +74,8 @@ make -C wiiu/plugin CAPTURE_HOOK=1          # Capture Plugin: wiiu/plugin/wiiu-r
 make -C wiiu/viewer                         # Replaii: wiiu/viewer/wiiu-recorder-viewer.wuhb
 make -C wiiu/viewer/desktop run             # Replaii on a Mac/PC (keyboard = GamePad), for UI work
 make -C wiiu/viewer/desktop icons brand     # redraw the column icons, app icon and splash from their SVGs
+tools/wiiu/converter/build.sh               # Replaii Converter for this Mac/Linux PC: dist/converter/*.zip|tar.gz
+docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Replaii Converter for Linux, from any machine
 ```
 
 [`docs/wiiu-building.md`](docs/wiiu-building.md) covers the toolchain and installing over FTP.
@@ -80,7 +88,7 @@ make -C wiiu/viewer/desktop icons brand     # redraw the column icons, app icon 
 | [`wiiu/viewer/`](wiiu/viewer/) | Replaii (SDL2); `assets/` holds its icon and brand SVGs, `desktop/` builds it for a computer |
 | [`wiiu/tests/`](wiiu/tests/) | Host tests for the recorder state machine |
 | [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0) |
-| [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers |
+| [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers; `converter/` is the Replaii Converter desktop app |
 | [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Replaii design](docs/wiiu-viewer-app-design.md), [Replaii console checks](docs/wiiu-viewer-test-notes.md) |
 | `app/`, `plugin/`, `sysmod/`, `spike/`, `prep/`, `web/`, `stats/`, `third_party/` | The original 3DS project, kept for reference and attribution |
 | [`README.3ds-upstream.md`](README.3ds-upstream.md) | The upstream 3DS README |
