@@ -1865,12 +1865,14 @@ static int writer_main(int argc, void *argv) {
     return 0;
 }
 
-static OSThread *start_thread(const char *name, OSThreadEntryPointFn fn, int arg, OSThreadAttributes core) {
+/* The thread functions take (int, void *); newer wut declares OSThreadEntryPointFn's second argument differently,
+ * so cast here (the ABI is the same: both are a pointer in r4). */
+static OSThread *start_thread(const char *name, int (*fn)(int, void *), int arg, OSThreadAttributes core) {
     OSThread *thread = mem2_alloc(sizeof(OSThread), 16);
     uint8_t *stack   = mem2_alloc(WR_THREAD_STACK, 16);
     if (!thread || !stack) return NULL;
     memset(thread, 0, sizeof(OSThread));
-    if (!OSCreateThread(thread, fn, arg, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO, core)) {
+    if (!OSCreateThread(thread, (OSThreadEntryPointFn) (void *) fn, arg, NULL, stack + WR_THREAD_STACK, WR_THREAD_STACK, WR_THREAD_PRIO, core)) {
         return NULL;
     }
     OSSetThreadName(thread, name);
