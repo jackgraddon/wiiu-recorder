@@ -24,9 +24,11 @@
 #include <coreinit/memexpheap.h>
 #include <coreinit/mutex.h>
 #include <coreinit/memheap.h>
+#include <coreinit/memorymap.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
+#include <sysapp/switch.h>
 #include <gx2/context.h>
 #include <gx2/texture.h>
 #include <gx2/draw.h>
@@ -56,7 +58,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.8.2"
+#define WR_VERSION "v0.8.6"
 
 WUPS_PLUGIN_NAME("Capture Plugin");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2887,6 +2889,60 @@ static void audio_probe_tick(OSTime now) {
     s_ax_calls = 0;
 }
 
+/* TVii -> viewer: on the Wii U Menu the TVii icon calls SYSSwitchTo(SYSAPP_PFID_TVII). Launch our
+ * viewer through RPXLoader instead (resolved at run time; no librpxloader needed). Nothing on the
+ * console's system storage is changed. */
+#define WR_VIEWER_WUHB "wiiu/apps/wiiu-recorder-viewer.wuhb" /* relative to the SD root */
+static bool launch_viewer(void) {
+    OSDynLoad_Module rl = NULL;
+    int32_t (*launch)(const char *) = NULL;
+    if (OSDynLoad_Acquire("homebrew_rpx_loader", &rl) != OS_DYNLOAD_OK) {
+        wr_log("tvii: RPXLoader module not found");
+        return false;
+    }
+    if (OSDynLoad_FindExport(rl, OS_DYNLOAD_EXPORT_FUNC, "RL_LaunchHomebrew", (void **) &launch) != OS_DYNLOAD_OK || !launch) {
+        wr_log("tvii: RL_LaunchHomebrew missing");
+        return false;
+    }
+    int32_t r = launch(WR_VIEWER_WUHB);
+    wr_log("tvii: RL_LaunchHomebrew(%s) = %d", WR_VIEWER_WUHB, (int) r);
+    return r == 0;
+}
+
+DECL_FUNCTION(int32_t, SYSSwitchTo, SysAppPFID pfid) {
+    wr_log("menu: SYSSwitchTo(%d)", (int) pfid);
+    if (pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
+    return real_SYSSwitchTo(pfid);
+}
+WUPS_MUST_REPLACE_FOR_PROCESS(SYSSwitchTo, WUPS_LOADER_LIBRARY_SYSAPP, SYSSwitchTo, WUPS_FP_TARGET_PROCESS_WII_U_MENU);
+
+DECL_FUNCTION(int32_t, _SYSSwitchTo, SysAppPFID pfid) {
+    wr_log("menu: _SYSSwitchTo(%d)", (int) pfid);
+    if (pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
+    return real__SYSSwitchTo(pfid);
+}
+WUPS_MUST_REPLACE_FOR_PROCESS(_SYSSwitchTo, WUPS_LOADER_LIBRARY_SYSAPP, _SYSSwitchTo, WUPS_FP_TARGET_PROCESS_WII_U_MENU);
+
+/* TVii icon on the Wii U Menu. men.rpx (USA, title version 213 = 5.5.2) hides the TVii tile when a tiny
+ * check at .text+0x1e0a10 (`return cfg->field16 == 0;`) says so. Replace that function in RAM so it
+ * returns 1 (same change Rosé Patcher makes on 5.5.5+). Only applied if the exact original bytes are
+ * there; nothing on system storage changes. */
+static const uint64_t s_men_usa[] = {0x0005001010040100ull};
+#define WR_MEN_TVII_OFF  0x001e0a10u
+DECL_FUNCTION(int32_t, men_tvii_check, void) { return 1; }
+static function_replacement_data_t s_men_tvii_patch =
+    REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(men_tvii_check, s_men_usa, 1, "men.rpx", WR_MEN_TVII_OFF, 213, 213);
+static PatchedFunctionHandle s_men_tvii_handle = 0;
+
+static void men_show_tvii(void) {
+    if (s_men_tvii_handle) return;
+    wr_log("tvii icon: patching men.rpx v213 +0x1e0a10");
+    if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) return;
+    bool patched = false;
+    FunctionPatcherStatus r = FunctionPatcher_AddFunctionPatch(&s_men_tvii_patch, &s_men_tvii_handle, &patched);
+    wr_log("tvii icon: patch r=%d patched=%d real=%08X", (int) r, patched ? 1 : 0, (unsigned) real_men_tvii_check);
+}
+
 /* Library exports, so use the library-export patch type (executable-by-name does not resolve them). */
 static function_replacement_data_t s_patches[] = {
     REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers, LIBRARY_GX2, GX2SwapScanBuffers, FP_TARGET_PROCESS_ALL),
@@ -2902,6 +2958,8 @@ static void reset_for_new_process(void) {
         if (s_patch_handles[i]) FunctionPatcher_RemoveFunctionPatch(s_patch_handles[i]);
         s_patch_handles[i] = 0;
     }
+    if (s_men_tvii_handle) FunctionPatcher_RemoveFunctionPatch(s_men_tvii_handle);
+    s_men_tvii_handle = 0;
     s_patched_game = false;
     memset(s_streams, 0, sizeof(s_streams));
     memset(&s_gs, 0, sizeof(s_gs)); /* its memory was the previous process's heap */
@@ -3020,6 +3078,7 @@ ON_APPLICATION_START() {
     }
     s_notify_ready = NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
     uint64_t title = OSGetTitleID();
+    if (title == s_men_usa[0]) men_show_tvii();
     if (!is_game_title(title) || s_patched_game) return;
     s_app_start = OSGetTime();
     s_game_upid = OSGetUPID();
