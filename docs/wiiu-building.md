@@ -25,9 +25,7 @@ make wiiu-plugin CAPTURE_HOOK=1  # also registers the frame-counting GX2SwapScan
 make clean
 ```
 
-Copy the resulting `.wps` to `sd:/wiiu/environments/<environment>/plugins/` and reboot into Aroma. The plugin
-has no on-screen UI yet; it only maintains lifecycle state. Enabling `CAPTURE_HOOK=1` counts swap calls but
-does not copy or save pixels. See [`wiiu-capture-plan.md`](wiiu-capture-plan.md) before extending the hook.
+Copy the resulting `.wps` to `sd:/wiiu/environments/<environment>/plugins/` and reboot into Aroma. Build with `CAPTURE_HOOK=1` to get the real recorder. Without it, the plugin only maintains lifecycle state.
 
 The build pattern follows the public `example_plugin` Makefile from the WiiUPluginSystem project (LGPL-3.0);
 no WUPS source, headers or binaries are vendored here. They are linked from the installed SDK.

@@ -16,8 +16,6 @@ build-perf/
 
 # Docker buildx local exports
 dist/
-dist-probe/
-dist-minimal/
 
 
 # Host test and tool binaries

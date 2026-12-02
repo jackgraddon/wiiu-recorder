@@ -1,38 +1,42 @@
-# wiiu-recorder roadmap
+# Roadmap
 
-Working list of features and polish items, roughly in order. See `wiiu-usage.md` for what exists today.
+What's planned, roughly in order. [`wiiu-usage.md`](wiiu-usage.md) describes what exists today, and
+[`wiiu-hardware-testing.md`](wiiu-hardware-testing.md) holds the measurements behind these decisions.
 
 ## Next
 
-- **Replay clips**: done (v0.3.0–v0.3.6), including overlapping clips, markers and clip options.
-- **Audio**: done (v0.4.2–v0.4.3): TV mix front L/R, in sync (user-verified). Later: GamePad speaker, 5.1 downmix for
-  games that use the center/rear channels.
-- **HOME Menu capture**: done (v0.5.2–v0.5.9): video on both screens and audio (TV + GamePad mix), always on.
-- **Make in-game + HOME capture rock solid** before anything else (user priority, 2026-11-30).
-- **Wii U Menu capture (later, optional):** carry one recording across programs (menu → game → menu) on a single
-  timeline, using plugin-shared memory, rather than separate per-program recordings.
+- Make recording in games and the HOME Menu rock solid. This comes before any new feature.
+- Run a soak test of 5 to 10 minutes with Replay on, HOME Menu visits, clips, a marker, and a game exit.
+- Check the Riiplay console list in [`wiiu-viewer-test-notes.md`](wiiu-viewer-test-notes.md) on real hardware.
+- Test Riiplay Converter conversions on Windows and on Intel Macs.
+- Build one index file for the library, so start-up reads one file instead of one per recording (about 1.2 s with
+  56 recordings).
+- Show game icons on library tiles, remember the sort and filter between launches, and move deleted recordings to a
+  trash folder instead of removing them outright.
 
-## Next for the Viewer app (2026-11-30)
+## Later
 
-- **Splash image** for the ~7 s while the Wii U hands the screen to the app (the `.wuhb` TV/DRC splash images),
-  instead of a grey screen.
-- **App icon** for the Wii U Menu (`APP_ICON` in `wiiu/viewer/Makefile`).
-- Optional: one index file for the library so start-up reads one file instead of one per recording (~1.2 s with 56).
-- Sharing to a phone (QR code + HTTP, see the Viewer design doc); game icons on tiles; remember sort/filter;
-  trash instead of permanent delete.
+- **Wii U Menu capture.** Carry one recording across programs (menu, game, menu) on a single timeline, using
+  plugin-shared memory, instead of separate per-program recordings.
+- **Controller overlay.** The `--buttons` overlay works but looks rough. Make it look good, support themes (a file
+  with a background image, button positions, shapes, and colors), and cover Pro Controller and Wii Remote input
+  (KPAD) as well as the GamePad.
+- **More capture options.** Higher resolution and frame rate now that the pipeline has headroom (the SD card
+  sustains 12 to 16 MB/s and each screen has its own encoder). A 5.1 downmix for games that use the center and rear
+  channels.
+- **Converter layouts.** Side by side and picture in picture for TV plus GamePad.
+- **Sharing to a phone.** A Share screen in Riiplay shows a QR code and the console's address. The console serves a
+  small web page and the raw `.rwu` parts over HTTP (plain BSD sockets, LAN only, only while the screen is open,
+  with a random token in the URL, `Range` support). The page decodes frames in the browser and encodes an MP4 with
+  WebCodecs, so the phone saves a real video and the console only serves files. Expect it to be slow, because the
+  console's network moved about 0.3 to 1.4 MB/s in tests. Phone sharing is a convenience, and copying the SD card to
+  a computer stays the fast path. Safari needs version 17 or later for WebCodecs. The same page could also be hosted
+  as a drag-and-drop converter.
+- **Languages.**
 
-## Later / polish
+## Done
 
-- **Controller overlay polish + themes.** The v0.2.0 `--buttons` overlay works but looks rough. Make it look good,
-  and let people make their own themes (e.g. a theme file with a background image, button positions/shapes and
-  colors), applied by the converter. Also cover Pro Controller / Wii Remote input (KPAD), not just the GamePad.
-- Browser-based converter like the 3DS project's (drag and drop a `.rwu`, nothing uploaded).
-- Higher resolution / frame-rate options now that the pipeline has headroom (SD ~12–16 MB/s, one encoder per
-  screen).
-- Combined TV + GamePad layout option in the converter (side by side / picture in picture).
-- Languages.
-- **GamePad speaker audio** and **save combo inside HOME**: done in v0.6.1 (needs hardware test).
-- **Soak test** (5–10 min, Replay, HOME visits, clips, marker, exit) once the above are verified.
-- **On-console viewer app (optional add-on, requires the plugin):** a Wii U Menu app to browse and play recordings,
-  and share them to a phone: QR code → HTTP server on the console. Since recordings are .rwu, the phone would get a
-  web page that converts in the browser (like the 3DS project's converter), or the app converts on console.
+- Replay, including overlapping clips, markers, and clip options.
+- Audio from games and the HOME Menu (TV and GamePad mix), and the save combo inside the HOME Menu.
+- Riiplay: library, details, player with a draggable playhead, an icon, a splash screen, and the Wii U system look.
+- Riiplay Converter for Windows, macOS, and Linux.

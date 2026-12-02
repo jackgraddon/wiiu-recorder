@@ -3,6 +3,13 @@
 Changes made without console access (previewed only on the Mac, whose renderer and font differ). Tick these off on
 real hardware, newest first.
 
+## Glossy button prompts (2026-12-02)
+
+- [ ] Footer prompts (library, player, dialogs, keyboard) show glossy gray button images (A, B, X, Y, L, R, ZL, ZR, plus, minus) instead of flat discs.
+- [ ] The letters are readable at arm's length on the GamePad, in both light and dark themes.
+- [ ] L and R (and ZL and ZR) sit close together in the player footer with no gap or overlap.
+- [ ] Tapping a prompt still presses in and triggers its button, and the TV still shows none.
+
 ## System-app restyle (2026-12-01)
 
 Look and feel

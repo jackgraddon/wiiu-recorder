@@ -115,6 +115,8 @@ void ui_init(void);
 void ui_draw_background(void); /* full-screen themed background for the current screen */
 void ui_icon_draw(int kind, int x, int y, int size, SDL_Color c);
 void ui_icon_shutdown(void);
+int ui_button_width(int h, const char *b); /* glossy button glyph; 0 if there is none for b */
+int ui_button_draw(int x, int y, int h, const char *b);
 
 void use_screen(int i);
 void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w);

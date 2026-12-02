@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="46" height="32" viewBox="0 0 46 32"><defs>
+<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f5f6"/><stop offset=".55" stop-color="#d9dcdf"/><stop offset="1" stop-color="#bfc3c7"/></linearGradient>
+<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#8d949b"/></linearGradient>
+<linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<radialGradient id="b" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#6cc4ff"/><stop offset="1" stop-color="#6cc4ff" stop-opacity="0"/></radialGradient>
+</defs><ellipse cx="23.0" cy="16" rx="22.0" ry="11.0" fill="url(#r)"/><ellipse cx="23.0" cy="16" rx="20.5" ry="9.5" fill="url(#g)"/><ellipse cx="23.0" cy="12" rx="16.0" ry="5.5" fill="url(#s)"/><text x="23.0" y="20.8" text-anchor="middle" font-family="Helvetica Neue,Helvetica,Arial,sans-serif" font-weight="300" font-size="13" fill="#69717a">ZR</text></svg>

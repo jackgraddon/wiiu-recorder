@@ -612,6 +612,8 @@ void dashed_h(int x, int y, int w, SDL_Color c) {
 
 /* A GamePad button drawn as an icon: round for A/B/X/Y/+/-, a pill for L/R/ZL/ZR. Returns its width. */
 int button_icon(int x, int y, int h, const char *b) {
+    int gw = ui_button_draw(x, y, h, b);
+    if (gw) return gw;
     /* Wii U on-screen prompts: a dark grey disc (or pill) with a white letter */
     SDL_Color face = rgba(80, 80, 80, 255), ink = rgba(255, 255, 255, 255), border = rgba(60, 60, 60, 255);
     if (g_theme.dark) { face = rgba(222, 224, 232, 255); ink = rgba(40, 40, 46, 255); border = rgba(200, 202, 210, 255); }
@@ -642,7 +644,8 @@ int hint(int x, int y, const char *b, const char *label, uint32_t mask) {
     int h = 30;
     /* pressed in for a moment after it's tapped, like the Friend List's footer buttons */
     if (mask && mask == s_press_mask && SDL_GetTicks64() - s_press_at < 220) {
-        int iw = strlen(b) == 1 ? h : text_w(h >= 30 ? g_small : g_tiny, b) + h / 2 + 8;
+        int iw = ui_button_width(h, b);
+        if (!iw) iw = strlen(b) == 1 ? h : text_w(h >= 30 ? g_small : g_tiny, b) + h / 2 + 8;
         int tw = iw + 10 + text_w(g_small, label);
         SDL_Color pg = g_theme.page;
         rr_a(x - 12, y - 7, tw + 24, h + 14, (h + 14) / 2, (SDL_Color) {(uint8_t) (pg.r * 4 / 5), (uint8_t) (pg.g * 4 / 5), (uint8_t) (pg.b * 4 / 5), 255});

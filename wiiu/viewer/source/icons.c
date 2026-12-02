@@ -54,7 +54,54 @@ void ui_icon_draw(int kind, int x, int y, int size, SDL_Color c) {
     SDL_RenderCopy(g_ren, ic->tex[k], NULL, &dst);
 }
 
+/* A button glyph ("A", "ZL", "+", "-" ...) drawn h tall; returns its width, or 0 when there's no image for it. */
+static SDL_Texture *s_btn[2][10];
+static const char *const BTN_KEYS[10] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-"};
+static const char *const BTN_NAMES[10] = {"btn_a", "btn_b", "btn_x", "btn_y", "btn_l", "btn_r", "btn_zl", "btn_zr", "btn_plus", "btn_minus"};
+
+static int btn_index(const char *b) {
+    for (int i = 0; i < 10; i++) if (!strcmp(b, BTN_KEYS[i])) return i;
+    return -1;
+}
+
+static SDL_Texture *btn_tex(int i) {
+    int k = g_scr;
+    if (!s_btn[k][i]) {
+        const icon_asset_t *a = find_asset(BTN_NAMES[i]);
+        if (!a) return NULL;
+        SDL_RWops *rw = SDL_RWFromConstMem(a->data, (int) a->len);
+        SDL_Surface *s = rw ? IMG_Load_RW(rw, 1) : NULL;
+        if (!s) return NULL;
+        s_btn[k][i] = SDL_CreateTextureFromSurface(g_ren, s);
+        SDL_FreeSurface(s);
+        if (!s_btn[k][i]) return NULL;
+        SDL_SetTextureBlendMode(s_btn[k][i], SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(s_btn[k][i], SDL_ScaleModeLinear);
+    }
+    return s_btn[k][i];
+}
+
+int ui_button_width(int h, const char *b) {
+    int i = btn_index(b);
+    SDL_Texture *t = i < 0 ? NULL : btn_tex(i);
+    if (!t) return 0;
+    int tw, th;
+    SDL_QueryTexture(t, NULL, NULL, &tw, &th);
+    return h * tw / th;
+}
+
+int ui_button_draw(int x, int y, int h, const char *b) {
+    int w = ui_button_width(h, b);
+    if (!w) return 0;
+    SDL_Rect dst = {x, y, w, h};
+    SDL_RenderCopy(g_ren, btn_tex(btn_index(b)), NULL, &dst);
+    return w;
+}
+
 void ui_icon_shutdown(void) {
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < 10; i++)
+            if (s_btn[k][i]) { SDL_DestroyTexture(s_btn[k][i]); s_btn[k][i] = NULL; }
     for (int i = 0; i < s_nicons; i++)
         for (int k = 0; k < 2; k++)
             if (s_icons[i].tex[k]) { SDL_DestroyTexture(s_icons[i].tex[k]); s_icons[i].tex[k] = NULL; }
