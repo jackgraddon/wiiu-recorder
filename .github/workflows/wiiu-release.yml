@@ -51,7 +51,10 @@ jobs:
           if-no-files-found: error
 
   converter-macos:
-    runs-on: macos-15
+    strategy:
+      matrix:
+        runner: [macos-15, macos-15-intel]   # Apple silicon, Intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,7 +65,7 @@ jobs:
         run: PYTHON=python tools/wiiu/converter/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: converter-macos
+          name: converter-${{ matrix.runner }}
           path: dist/converter/riiplay-converter-macos-*.zip
           if-no-files-found: error
 
