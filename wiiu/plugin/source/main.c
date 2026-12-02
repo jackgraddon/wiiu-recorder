@@ -60,7 +60,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.9.1"
+#define WR_VERSION "v0.9.2"
 
 WUPS_PLUGIN_NAME("Capture Plugin");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -140,7 +140,7 @@ static void wr_log(const char *fmt, ...) {
 #define WM_SAVE_DELAY_MS      300u
 
 static bool s_cfg_enabled      = true;
-/* v0.9.0: the Wii U Menu's TVii icon is shown and opens the viewer (Replaii). Off by default; only tested on
+/* v0.9.0: the Wii U Menu's TVii icon is shown and opens the viewer (Riiplay). Off by default; only tested on
  * firmware 5.5.2 USA, applies when the Wii U Menu next starts. */
 static bool s_cfg_tvii         = false;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
@@ -300,7 +300,7 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Debug log", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
-        WUPSConfigItemBoolean_AddToCategory(root, "tvii_redirect", "TVii icon opens Replaii (5.5.2 tested, at own risk)",
+        WUPSConfigItemBoolean_AddToCategory(root, "tvii_redirect", "TVii icon opens Riiplay (5.5.2 tested, at own risk)",
                                             false, s_cfg_tvii, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Speed test", 0,
                                                    index_of(s_dbg_values, 7, s_dbg_stage), s_dbg_values, 7,
@@ -2996,21 +2996,21 @@ static bool men_write_instr(uint32_t addr, uint32_t value) {
 }
 
 /* Rename the TVii icon's label: the Menu's messages (AllMessage.szs, UTF-16BE) are decompressed into its heap at
- * start-up. A short-lived thread scans the Menu's memory a few times and rewrites "Nintendo TVii" to "Replaii"
+ * start-up. A short-lived thread scans the Menu's memory a few times and rewrites "Nintendo TVii" to "Riiplay"
  * inside each string in place (shorter, so the rest is NUL-padded). Nothing on storage changes. */
 static const uint16_t s_tvii_u16[] = {'N', 'i', 'n', 't', 'e', 'n', 'd', 'o', ' ', 'T', 'V', 'i', 'i'};
-static const uint16_t s_replaii_u16[] = {'R', 'e', 'p', 'l', 'a', 'i', 'i'};
+static const uint16_t s_riiplay_u16[] = {'R', 'i', 'i', 'p', 'l', 'a', 'y'};
 #define WR_TVII_LEN    13u
-#define WR_REPLAII_LEN 7u
+#define WR_RIIPLAY_LEN 7u
 
 /* p points at "Nintendo TVii" inside a NUL-terminated UTF-16 string; rewrite that string. */
 static void men_rename_at(uint16_t *p, uint32_t limit) {
     uint16_t *src = p + WR_TVII_LEN, *dst = p;
-    for (uint32_t i = 0; i < WR_REPLAII_LEN; i++) *dst++ = s_replaii_u16[i];
+    for (uint32_t i = 0; i < WR_RIIPLAY_LEN; i++) *dst++ = s_riiplay_u16[i];
     uint32_t n = 0;
     while (n < limit && src[n] != 0) n++;
     for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
-    for (uint32_t i = n; i < n + (WR_TVII_LEN - WR_REPLAII_LEN); i++) dst[i] = 0;
+    for (uint32_t i = n; i < n + (WR_TVII_LEN - WR_RIIPLAY_LEN); i++) dst[i] = 0;
     DCFlushRange(p, (WR_TVII_LEN + n) * 2);
 }
 
