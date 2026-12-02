@@ -19,6 +19,8 @@
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
 #include <coreinit/dynload.h>
+#include <coreinit/exception.h>
+#include <coreinit/context.h>
 #include <coreinit/filesystem.h>
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/memexpheap.h>
@@ -58,7 +60,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.8.6"
+#define WR_VERSION "v0.9.0"
 
 WUPS_PLUGIN_NAME("Capture Plugin");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -138,6 +140,9 @@ static void wr_log(const char *fmt, ...) {
 #define WM_SAVE_DELAY_MS      300u
 
 static bool s_cfg_enabled      = true;
+/* v0.9.0: the Wii U Menu's TVii icon is shown and opens the viewer (Replaii). Off by default; only tested on
+ * firmware 5.5.2 USA, applies when the Wii U Menu next starts. */
+static bool s_cfg_tvii         = false;
 static uint32_t s_cfg_fps      = 15;  /* 10, 15, 20 */
 static uint32_t s_cfg_res      = 0;   /* v0.8.0: 0 standard (640x360 TV, 426x240 GamePad), 1 high (960x540, 640x360) */
 static uint32_t s_cfg_quality  = 2;   /* 0 lossless (q565), 1 smaller (q565, 1 low bit/channel dropped), 2 fast (c420; default since v0.7.6) */
@@ -211,6 +216,7 @@ static void on_enabled_changed(ConfigItemBoolean *item, bool value) {
     else if (strcmp(item->identifier, "sdlog") == 0) s_cfg_sdlog = value;
     else if (strcmp(item->identifier, "home") == 0) s_cfg_home = value;
     else if (strcmp(item->identifier, "buttons") == 0) s_cfg_buttons = value;
+    else if (strcmp(item->identifier, "tvii_redirect") == 0) s_cfg_tvii = value;
     else s_cfg_enabled = value;
     WUPSStorageAPI_StoreItem(NULL, item->identifier, WUPS_STORAGE_ITEM_BOOL, &value, sizeof(value));
 }
@@ -294,6 +300,8 @@ static WUPSConfigAPICallbackStatus config_opened(WUPSConfigCategoryHandle root) 
                                             s_cfg_prewarm, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemBoolean_AddToCategory(root, "sdlog", "Debug log", false, s_cfg_sdlog,
                                             on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
+        WUPSConfigItemBoolean_AddToCategory(root, "tvii_redirect", "TVii icon opens Replaii (5.5.2 tested, at own risk)",
+                                            false, s_cfg_tvii, on_enabled_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
         WUPSConfigItemMultipleValues_AddToCategory(root, "dbg_stage", "Speed test", 0,
                                                    index_of(s_dbg_values, 7, s_dbg_stage), s_dbg_values, 7,
                                                    on_dbg_changed) != WUPSCONFIG_API_RESULT_SUCCESS ||
@@ -339,6 +347,8 @@ static void config_closed(void) {
                                              &save_status);
         s_cfg_buttons     = true;
         s_cfg_sdlog       = false;
+        s_cfg_tvii        = false;
+        WUPSStorageAPI_StoreItem(NULL, "tvii_redirect", WUPS_STORAGE_ITEM_BOOL, &s_cfg_tvii, sizeof(s_cfg_tvii));
         WUPSStorageAPI_StoreItem(NULL, "sdlog", WUPS_STORAGE_ITEM_BOOL, &s_cfg_sdlog, sizeof(s_cfg_sdlog));
 
         WUPSStorageAPI_StoreItem(NULL, "prewarm", WUPS_STORAGE_ITEM_BOOL, &s_cfg_prewarm, sizeof(s_cfg_prewarm));
@@ -2911,37 +2921,104 @@ static bool launch_viewer(void) {
 
 DECL_FUNCTION(int32_t, SYSSwitchTo, SysAppPFID pfid) {
     wr_log("menu: SYSSwitchTo(%d)", (int) pfid);
-    if (pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
+    if (s_cfg_tvii && pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
     return real_SYSSwitchTo(pfid);
 }
 WUPS_MUST_REPLACE_FOR_PROCESS(SYSSwitchTo, WUPS_LOADER_LIBRARY_SYSAPP, SYSSwitchTo, WUPS_FP_TARGET_PROCESS_WII_U_MENU);
 
 DECL_FUNCTION(int32_t, _SYSSwitchTo, SysAppPFID pfid) {
     wr_log("menu: _SYSSwitchTo(%d)", (int) pfid);
-    if (pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
+    if (s_cfg_tvii && pfid == SYSAPP_PFID_TVII && launch_viewer()) return 0;
     return real__SYSSwitchTo(pfid);
 }
 WUPS_MUST_REPLACE_FOR_PROCESS(_SYSSwitchTo, WUPS_LOADER_LIBRARY_SYSAPP, _SYSSwitchTo, WUPS_FP_TARGET_PROCESS_WII_U_MENU);
 
 /* TVii icon on the Wii U Menu. men.rpx (USA, title version 213 = 5.5.2) hides the TVii tile when a tiny
- * check at .text+0x1e0a10 (`return cfg->field16 == 0;`) says so. Replace that function in RAM so it
- * returns 1 (same change Rosé Patcher makes on 5.5.5+). Only applied if the exact original bytes are
- * there; nothing on system storage changes. */
-static const uint64_t s_men_usa[] = {0x0005001010040100ull};
+ * check at .text+0x1e0a10 (`return cfg->field16 == 0;`) says so. Make it return 1 (same change Rosé
+ * Patcher makes on 5.5.5+). Only applied if the exact original bytes are there; nothing on system storage
+ * changes. */
+static bool is_wiiu_menu(uint64_t t) {
+    return t == 0x0005001010040000ull || t == 0x0005001010040100ull || t == 0x0005001010040200ull;
+}
 #define WR_MEN_TVII_OFF  0x001e0a10u
-DECL_FUNCTION(int32_t, men_tvii_check, void) { return 1; }
-static function_replacement_data_t s_men_tvii_patch =
-    REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(men_tvii_check, s_men_usa, 1, "men.rpx", WR_MEN_TVII_OFF, 213, 213);
-static PatchedFunctionHandle s_men_tvii_handle = 0;
+static uint32_t s_men_text = 0;
+
+/* Menu crash logger: where it died, as men.rpx text offsets when inside it. */
+static void men_log_addr(const char *what, uint32_t a) {
+    if (s_men_text && a >= s_men_text && a < s_men_text + 0x400000u)
+        wr_log("crash: %s %08X = men +%06X", what, (unsigned) a, (unsigned) (a - s_men_text));
+    else
+        wr_log("crash: %s %08X", what, (unsigned) a);
+}
+static BOOL men_crash_cb(OSContext *c, const char *kind) {
+    wr_log("crash: %s in Menu, srr0=%08X lr=%08X dar=%08X dsisr=%08X r1=%08X r3=%08X", kind, (unsigned) c->srr0,
+           (unsigned) c->lr, (unsigned) c->dar, (unsigned) c->dsisr, (unsigned) c->gpr[1], (unsigned) c->gpr[3]);
+    men_log_addr("pc", c->srr0);
+    men_log_addr("lr", c->lr);
+    uint32_t sp = c->gpr[1];
+    for (int i = 0; i < 12 && sp && OSIsAddressValid(sp) && OSIsAddressValid(sp + 4); i++) {
+        uint32_t next = *(uint32_t *) (uintptr_t) sp;
+        if (!next || !OSIsAddressValid(next + 4)) break;
+        men_log_addr("frame", *(uint32_t *) (uintptr_t) (next + 4));
+        sp = next;
+    }
+    return FALSE;
+}
+static BOOL men_dsi_cb(OSContext *c) { return men_crash_cb(c, "DSI"); }
+static BOOL men_isi_cb(OSContext *c) { return men_crash_cb(c, "ISI"); }
+static BOOL men_prog_cb(OSContext *c) { return men_crash_cb(c, "PROGRAM"); }
+static BOOL men_align_cb(OSContext *c) { return men_crash_cb(c, "ALIGNMENT"); }
+
+/* Patch the one instruction in place (srwi r3,r0,5 -> li r3,1), like Rosé Patcher. A function hook is not
+ * possible: callers rely on the check leaving r4-r11 untouched, and the hook's jump clobbers r11 (v0.8.6-8 DSI'd
+ * at men +1E1900). The code is found by its exact bytes in the Menu's code area; written with Aroma's
+ * KernelCopyData (homebrew_kernel), resolved at run time. RAM only. */
+static uint32_t s_men_tvii_instr = 0; /* address of the patched srwi, 0 = not patched */
+static void (*s_kcopy)(uint32_t dst, uint32_t src, uint32_t len) = NULL;
+
+static bool men_write_instr(uint32_t addr, uint32_t value) {
+    if (!s_kcopy) {
+        OSDynLoad_Module km = NULL;
+        if (OSDynLoad_Acquire("homebrew_kernel", &km) != OS_DYNLOAD_OK ||
+            OSDynLoad_FindExport(km, OS_DYNLOAD_EXPORT_FUNC, "KernelCopyData", (void **) &s_kcopy) != OS_DYNLOAD_OK)
+            s_kcopy = NULL;
+        if (!s_kcopy) { wr_log("tvii icon: KernelCopyData unavailable"); return false; }
+    }
+    static uint32_t v __attribute__((aligned(32)));
+    v = value;
+    DCFlushRange(&v, 4);
+    s_kcopy((uint32_t) OSEffectiveToPhysical(addr), (uint32_t) OSEffectiveToPhysical((uint32_t) (uintptr_t) &v), 4);
+    DCFlushRange((void *) (uintptr_t) addr, 4);
+    ICInvalidateRange((void *) (uintptr_t) addr, 4);
+    return *(volatile uint32_t *) (uintptr_t) addr == value;
+}
 
 static void men_show_tvii(void) {
-    if (s_men_tvii_handle) return;
-    wr_log("tvii icon: patching men.rpx v213 +0x1e0a10");
-    if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) return;
-    bool patched = false;
-    FunctionPatcherStatus r = FunctionPatcher_AddFunctionPatch(&s_men_tvii_patch, &s_men_tvii_handle, &patched);
-    wr_log("tvii icon: patch r=%d patched=%d real=%08X", (int) r, patched ? 1 : 0, (unsigned) real_men_tvii_check);
+    if (s_men_tvii_instr) return;
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI, men_dsi_cb);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, men_isi_cb);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, men_prog_cb);
+    OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ALIGNMENT, men_align_cb);
+    /* lis r12,?; lwz r12,?(r12); lwz r0,16(r12); cntlzw r0,r0; srwi r3,r0,5; blr; stwu r1,-136(r1); stmw r20,88(r1) */
+    static const uint32_t tail[6] = {0x800c0010, 0x7c000034, 0x5403d97e, 0x4e800020, 0x9421ff78, 0xbe810058};
+    uint32_t found = 0, hits = 0;
+    for (uint32_t page = 0x0D000000u; page < 0x10000000u; page += 0x1000u) {
+        if (!OSIsAddressValid(page)) continue;
+        const uint32_t *w = (const uint32_t *) (uintptr_t) page;
+        for (uint32_t i = 0; i < 0x1000u / 4u - 8u; i++) {
+            if (w[i + 4] != 0x5403d97eu || (w[i] >> 16) != 0x3d80u || (w[i + 1] >> 16) != 0x818cu) continue;
+            if (memcmp(&w[i + 2], tail, sizeof(tail)) != 0) continue;
+            found = (uint32_t) (uintptr_t) &w[i];
+            hits++;
+        }
+    }
+    wr_log("tvii icon: check function at %08X (hits=%u)", (unsigned) found, (unsigned) hits);
+    if (hits != 1) return;
+    s_men_text = found - 0x1e0a10u;
+    if (men_write_instr(found + 16, 0x38600001u)) s_men_tvii_instr = found + 16; /* li r3,1 */
+    wr_log("tvii icon: patched=%d", s_men_tvii_instr ? 1 : 0);
 }
+
 
 /* Library exports, so use the library-export patch type (executable-by-name does not resolve them). */
 static function_replacement_data_t s_patches[] = {
@@ -2958,8 +3035,8 @@ static void reset_for_new_process(void) {
         if (s_patch_handles[i]) FunctionPatcher_RemoveFunctionPatch(s_patch_handles[i]);
         s_patch_handles[i] = 0;
     }
-    if (s_men_tvii_handle) FunctionPatcher_RemoveFunctionPatch(s_men_tvii_handle);
-    s_men_tvii_handle = 0;
+    s_men_tvii_instr = 0; /* the old Menu process (and its patched code) is gone */
+    s_men_text = 0;
     s_patched_game = false;
     memset(s_streams, 0, sizeof(s_streams));
     memset(&s_gs, 0, sizeof(s_gs)); /* its memory was the previous process's heap */
@@ -3034,6 +3111,7 @@ INITIALIZE_PLUGIN() {
     storage_get_bool("prewarm", &s_cfg_prewarm);
     storage_get_bool("buttons", &s_cfg_buttons);
     storage_get_bool("sdlog", &s_cfg_sdlog);
+    storage_get_bool("tvii_redirect", &s_cfg_tvii);
     s_cfg_home = true; /* not a setting any more: a recording should never stop at the HOME Menu */
     storage_get_u32("replay", &s_cfg_replay_s);
     storage_get_u32("save_combo", &s_cfg_save_combo);
@@ -3078,7 +3156,7 @@ ON_APPLICATION_START() {
     }
     s_notify_ready = NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
     uint64_t title = OSGetTitleID();
-    if (title == s_men_usa[0]) men_show_tvii();
+    if (s_cfg_tvii && is_wiiu_menu(title)) men_show_tvii();
     if (!is_game_title(title) || s_patched_game) return;
     s_app_start = OSGetTime();
     s_game_upid = OSGetUPID();

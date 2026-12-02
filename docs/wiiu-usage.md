@@ -67,6 +67,7 @@ Menu names are kept short (v0.8.1); this table says what each one does.
 | Record inputs | Stores GamePad buttons/sticks with each frame (drawn with `--buttons`) | on / off | on |
 | Pre-warm SD | Does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | on / off | off |
 | Debug log | Writes `sd:/wiiu-recorder/wiiu-recorder.log` (useful for bug reports) | on / off | off |
+| TVii icon opens Replaii | Shows the Nintendo TVii icon on the Wii U Menu and makes it open the viewer app. Takes effect the next time the Wii U Menu starts. **Tested only on firmware 5.5.2 USA — use at your own risk** (see below) | on / off | off |
 | Speed test | Diagnostic: turns off parts of the capture pipeline; resets on reboot | Off / Copy only / Copy + scale / Old copy / Ctx switch / No texture / 8-bit | Off |
 | SD speed test | Runs once before the next recording (~30 s), result shown on screen | turn on | off |
 | Reset settings | Resets everything to defaults when the menu closes | turn on | off |
@@ -92,6 +93,20 @@ Menu names are kept short (v0.8.1); this table says what each one does.
 - Needs game memory for the first recording in a session: ~11 MB for the TV, ~3.3 MB more for the GamePad. If a
   screen can't be set up, a notification says so and the other screen is still recorded.
 - Source formats supported: R10G10B10A2, RGBA8 and sRGB RGBA8 TV buffers without MSAA.
+
+## TVii icon → Replaii (optional, experimental)
+
+With **TVii icon opens Replaii** on, the plugin re-shows the Nintendo TVii icon on the Wii U Menu and tapping it
+opens Replaii (`sd:/wiiu/apps/wiiu-recorder-viewer.wuhb`) instead of the discontinued TVii.
+
+- Everything happens in memory while the Wii U Menu runs; nothing on the console's system storage is changed.
+  Turning the setting off (and restarting the Menu) puts everything back.
+- It changes one instruction in the Wii U Menu, found by its exact bytes. If your Menu version doesn't match, the
+  plugin leaves it alone (the debug log says `check function at 00000000 (hits=0)`).
+- **Tested only on firmware 5.5.2 USA.** Other versions or regions may not show the icon, or in the worst case
+  could freeze the Wii U Menu at start-up; if that happens, turn the setting off from the plugin menu or delete
+  `wiiu-recorder.wps` from the SD card on a computer.
+- Started this way, Replaii opens without its splash screen.
 
 ## Viewer app (optional)
 
