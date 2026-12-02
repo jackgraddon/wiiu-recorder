@@ -4,20 +4,25 @@ $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/de
 endif
 
 TOPDIR ?= $(CURDIR)
-APP_NAME      := wiiu-recorder Viewer
-APP_SHORTNAME := Recorder Viewer
-APP_AUTHOR    := wiiu-recorder
+APP_NAME      := Replaii
+APP_SHORTNAME := Replaii
+APP_AUTHOR    := jackgraddon
+# brand images, made from assets/brand/*.svg by `make -C desktop brand`
+APP_ICON       := $(TOPDIR)/assets/brand/icon.png
+APP_TV_SPLASH  := $(TOPDIR)/assets/brand/splash-tv.png
+APP_DRC_SPLASH := $(TOPDIR)/assets/brand/splash-drc.png
 include $(DEVKITPRO)/wut/share/wut_rules
 
 TARGET   := wiiu-recorder-viewer
 BUILD    := build
 SOURCES  := source
+# icons are embedded as PNGs pre-rendered from assets/icons/*.svg (see source/icon_assets.h)
 INCLUDES := source ../../codec/include
 
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(MACHDEP) $(INCLUDE) -D__WIIU__ -D__WUT__ -I$(DEVKITPRO)/portlibs/wiiu/include/SDL2
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
-LIBS     := -lSDL2_ttf -lfreetype -lharfbuzz -lpng -lbz2 -lz -lbrotlidec -lbrotlicommon -lSDL2 -lwut -lm
+LIBS     := -lSDL2_ttf -lSDL2_image -lfreetype -lharfbuzz -lpng -ljpeg -lwebp -lbz2 -lz -lbrotlidec -lbrotlicommon -lSDL2 -lwut -lm
 LIBDIRS  := $(PORTLIBS) $(WUT_ROOT)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6a5f"/><stop offset="1" stop-color="#e5352f"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e9e9ec"/>
+    </linearGradient>
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2483f"/><stop offset="1" stop-color="#cf2a25"/>
+    </linearGradient>
+  </defs>
+  <!-- stand -->
+  <rect x="112" y="186" width="32" height="24" fill="#b92420"/>
+  <rect x="78" y="206" width="100" height="24" rx="12" fill="#b92420"/>
+  <rect x="78" y="202" width="100" height="24" rx="12" fill="url(#stand)"/>
+  <!-- body with a darker lip underneath for depth -->
+  <rect x="26" y="34" width="204" height="160" rx="36" fill="#b92420"/>
+  <rect x="26" y="26" width="204" height="160" rx="36" fill="url(#body)"/>
+  <!-- screen -->
+  <rect x="50" y="50" width="156" height="112" rx="16" fill="#c42a25"/>
+  <rect x="52" y="52" width="152" height="108" rx="14" fill="url(#screen)"/>
+  <!-- replay mark: a circular arrow around a play triangle -->
+  <path d="M 128 72 A 34 34 0 1 1 95 98" fill="none" stroke="#e5352f" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 81 86 L 101 76 L 104 100 Z" fill="#e5352f" stroke="#e5352f" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M 120 92 L 145 106 L 120 120 Z" fill="#e5352f" stroke="#e5352f" stroke-width="5" stroke-linejoin="round"/>
+  <!-- gloss -->
+  <path d="M 62 30 L 194 30 Q 226 30 226 62 L 226 66 Q 140 52 30 96 L 30 62 Q 30 30 62 30 Z" fill="#ffffff" fill-opacity="0.22"/>
+  <ellipse cx="52" cy="46" rx="11" ry="7" fill="#ffffff" fill-opacity="0.7" transform="rotate(-35 52 46)"/>
+</svg>
