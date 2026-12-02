@@ -1,0 +1,22 @@
+# The Wii U release bundle: the plugin and the viewer app, laid out like the SD card, ready to zip.
+#    docker buildx build -f tools/wiiu/Dockerfile.release --output type=local,dest=sd .
+#    # sd/wiiu/environments/aroma/plugins/wiiu-recorder.wps
+#    # sd/wiiu/apps/wiiu-recorder-viewer.wuhb
+FROM ghcr.io/wiiu-env/devkitppc:20260225 AS build
+
+COPY --from=ghcr.io/wiiu-env/wiiupluginsystem:20260418 /artifacts/wups $DEVKITPRO/wups
+COPY --from=ghcr.io/wiiu-env/libfunctionpatcher:20260331 /artifacts $DEVKITPRO
+# libnotifications (the plugin's on-screen messages) and the module system it builds against, from source
+RUN git clone --depth 1 https://github.com/wiiu-env/WiiUModuleSystem /tmp/wums && make -C /tmp/wums install && \
+    git clone --depth 1 https://github.com/wiiu-env/libnotifications /tmp/libnotifications && \
+    make -C /tmp/libnotifications install
+# the viewer's SDL2 libraries (Wii U portlibs)
+RUN dkp-pacman -Syu --noconfirm --needed wiiu-sdl2 wiiu-sdl2_ttf wiiu-sdl2_image
+
+WORKDIR /src
+COPY . .
+RUN make -C wiiu/plugin CAPTURE_HOOK=1 && make -C wiiu/viewer
+
+FROM scratch
+COPY --from=build /src/wiiu/plugin/wiiu-recorder.wps /wiiu/environments/aroma/plugins/wiiu-recorder.wps
+COPY --from=build /src/wiiu/viewer/wiiu-recorder-viewer.wuhb /wiiu/apps/wiiu-recorder-viewer.wuhb

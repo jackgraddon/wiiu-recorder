@@ -46,8 +46,10 @@ docker buildx build -f tools/wiiu/Dockerfile --build-arg CAPTURE_HOOK=1 \
 # dist-probe/wiiu-recorder.wps (frame-counting probe)
 ```
 
-GitHub Actions builds the probe artifact on every push; download it from the workflow run and copy it to
-`sd:/wiiu/environments/<environment>/plugins/`. Reported hardware results go in
+Releases: the **Wii U release** workflow (`.github/workflows/wiiu-release.yml`, built by
+`tools/wiiu/Dockerfile.release`) builds the plugin and the viewer and attaches `wiiu-recorder-sd.zip` to each
+published release; it can also be run by hand from the Actions tab. The zip is laid out like the SD card: extract
+it to the card's root. Reported hardware results go in
 [`wiiu-hardware-testing.md`](wiiu-hardware-testing.md).
 
 ## Upstream 3DS build
@@ -61,8 +63,7 @@ See [`building.md`](building.md) for those commands.
 Install devkitPro's pacman package, then `sudo dkp-pacman -S wiiu-dev`. WUPS, libfunctionpatcher and wums are
 not in that repo: clone `wiiu-env/WiiUModuleSystem`, `wiiu-env/libfunctionpatcher` and
 `wiiu-env/WiiUPluginSystem` and run `sudo make install` in each (in that order) with `DEVKITPRO=/opt/devkitpro`
-and `DEVKITPPC` set. Then `make wiiu-plugin CAPTURE_HOOK=1` and copy the `.wps` to the SD card. The GitHub
-workflow is manual-only.
+and `DEVKITPPC` set. Then `make wiiu-plugin CAPTURE_HOOK=1` and copy the `.wps` to the SD card.
 
 The plugin also links `libnotifications` (wiiu-env, LGPL-3.0, for on-screen messages). Install it like the others
 (`git clone https://github.com/wiiu-env/libnotifications && sudo make install`), or point the build at an
