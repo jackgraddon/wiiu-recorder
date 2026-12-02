@@ -58,10 +58,10 @@
 
 #define WR_VERSION "v0.8.2"
 
-WUPS_PLUGIN_NAME("wiiu-recorder");
+WUPS_PLUGIN_NAME("Capture Plugin");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
 WUPS_PLUGIN_VERSION(WR_VERSION);
-WUPS_PLUGIN_AUTHOR("wiiu-recorder contributors");
+WUPS_PLUGIN_AUTHOR("jackgraddon");
 WUPS_PLUGIN_LICENSE("MIT");
 
 WUPS_USE_WUT_DEVOPTAB();
@@ -2985,7 +2985,7 @@ INITIALIZE_PLUGIN() {
     storage_get_u32("rec_save", &s_cfg_rec_save);
     WUPSStorageAPI_SaveStorage(false);
 
-    WUPSConfigAPIOptionsV1 options = {.name = "wiiu-recorder"};
+    WUPSConfigAPIOptionsV1 options = {.name = "Capture Plugin"};
     WUPSConfigAPIStatus cs = WUPSConfigAPI_Init(options, config_opened, config_closed);
     WUPSButtonCombo_ComboStatus status = WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS;
     WUPSButtonCombo_Error be = WUPSButtonComboAPI_AddButtonComboPressDown(
