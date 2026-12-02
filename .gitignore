@@ -70,3 +70,5 @@ tests/host/test_support
 *.rpx
 wiiu/viewer/desktop/viewer-preview
 *.dSYM/
+wiiu/viewer/desktop/make-icons
+wiiu/viewer/desktop/make-brand
