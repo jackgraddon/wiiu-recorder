@@ -1,6 +1,7 @@
 # r3d2video: the .r3d -> high-quality video converter for computers (tools/r3d2video.py).
 # Tests it on Linux with a synthetic recording, builds a Windows zip (r3d2video.exe + r3dconv.exe),
-# and checks the zip on Windows. A published release gets the zip as one more asset.
+# and checks the zip on Windows. This is the original 3DS project's converter, so it no longer attaches anything
+# to releases (Wii U releases come from wiiu-release.yml); run it by hand to get the zip as a workflow artifact.
 # Contributed by noctis1008-wq (fork noctis1008-wq/3ds-recorder, branch pc-converter).
 name: PC converter
 
@@ -10,8 +11,6 @@ on:
     paths: ['tools/r3d2video.py', 'tools/r3dconv/**', 'codec/**', 'tests/pcconv/**', '.github/workflows/pc-converter.yml']
   pull_request:
     paths: ['tools/r3d2video.py', 'tools/r3dconv/**', 'codec/**', 'tests/pcconv/**', '.github/workflows/pc-converter.yml']
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -74,19 +73,3 @@ jobs:
         with:
           name: r3d2video-windows
           path: r3d2video-windows.zip
-
-  release-asset:
-    if: github.event_name == 'release'
-    needs: windows
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: r3d2video-windows
-      - name: Attach to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" r3d2video-windows.zip --clobber --repo "$GITHUB_REPOSITORY"
