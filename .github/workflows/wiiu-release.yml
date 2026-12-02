@@ -1,6 +1,6 @@
 # The Wii U download: one zip laid out like the SD card (plugin + Riiplay viewer app). Extract it to the root of the
 # SD card. Built for every published release (attached as an asset) and on demand (as a workflow artifact).
-# Also the Riiplay Converter desktop app (recordings to MP4) for macOS and Linux, attached the same way.
+# Also the Riiplay Converter desktop app (recordings to MP4) for Windows, macOS and Linux, attached the same way.
 name: Wii U release
 
 on:
@@ -62,9 +62,34 @@ jobs:
           path: dist/converter/riiplay-converter-macos-*.zip
           if-no-files-found: error
 
+  converter-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: >-
+            make git curl tar xz diffutils
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+      - name: Build the Riiplay Converter (MinGW rwu2raw + static ffmpeg, PyInstaller; runs its self-test)
+        run: CC=gcc PYTHON=python tools/wiiu/converter/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: converter-windows
+          path: dist/converter/riiplay-converter-windows-*.zip
+          if-no-files-found: error
+
   release-asset:
     if: github.event_name == 'release'
-    needs: [bundle, converter-linux, converter-macos]
+    needs: [bundle, converter-linux, converter-macos, converter-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
