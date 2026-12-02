@@ -1,6 +1,6 @@
 <p align="center"><img src="wiiu/viewer/assets/brand/splash-tv.png" alt="Replaii" width="640"></p>
 
-# wiiu-recorder
+# Replaii
 
 A gameplay recorder for the Wii U, in two parts:
 
