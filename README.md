@@ -10,7 +10,7 @@ A gameplay recorder for the Wii U, in two parts:
 - **Replaii**, a Wii U Menu app for your clip library: browse, play, title, tag and favorite your recordings, in
   the style of the Wii U's own system apps.
 
-A desktop tool converts recordings to MP4.
+It also includes a desktop tool that converts recordings to MP4 for sharing!
 
 It started as a fork of [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) and keeps that project's
 model: capture cheaply on the console, store compressed frames on the SD card, convert on a computer.
