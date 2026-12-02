@@ -10,8 +10,11 @@ COPY --from=ghcr.io/wiiu-env/libfunctionpatcher:20260331 /artifacts $DEVKITPRO
 RUN git clone --depth 1 https://github.com/wiiu-env/WiiUModuleSystem /tmp/wums && make -C /tmp/wums install && \
     git clone --depth 1 https://github.com/wiiu-env/libnotifications /tmp/libnotifications && \
     make -C /tmp/libnotifications install
-# the viewer's SDL2 libraries (Wii U portlibs)
-RUN dkp-pacman -Syu --noconfirm --needed wiiu-sdl2 wiiu-sdl2_ttf wiiu-sdl2_image
+# the viewer's SDL2 libraries (Wii U portlibs). The base image normally has them; pkg.devkitpro.org refuses
+# GitHub's runners (403), so only ask pacman when one is missing.
+RUN ls $DEVKITPRO/portlibs/wiiu/lib/libSDL2.a $DEVKITPRO/portlibs/wiiu/lib/libSDL2_ttf.a \
+       $DEVKITPRO/portlibs/wiiu/lib/libSDL2_image.a || \
+    dkp-pacman -Syu --noconfirm --needed wiiu-sdl2 wiiu-sdl2_ttf wiiu-sdl2_image
 
 WORKDIR /src
 COPY . .
