@@ -6,7 +6,8 @@
 
 --buttons draws the recorded GamePad buttons and sticks onto the TV video (recordings from v0.2.0 on).
 --markers[=SECONDS] also cuts a clip around each marker added while recording (v0.3.6+): the SECONDS before the
-marker (default 30) plus 2 s after, as <name>-tv-mark1.mp4, ... Marker times are always printed.
+marker (default 30) plus 2 s after, as <name>-tv-mark1.mp4, ... Marker times are always printed. Markers come from
+the recording itself and from info.txt (so ones added later in Replaii count too).
 
 Builds tools/wiiu/rwu2raw.c (with the upstream codec) into dist/rwu2raw on first use, decodes the recording to
 raw RGB565 frames, and pipes them to ffmpeg (H.264, CRF 18). See rwu2raw.c for the .rwu layout.
@@ -16,12 +17,20 @@ import sys
 import tempfile
 from pathlib import Path
 
+import os
+import threading
+
+# The Replaii Converter app (tools/wiiu/converter) runs this module frozen, with rwu2raw and ffmpeg bundled next to it.
+BUNDLE = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None
 REPO = Path(__file__).resolve().parents[2]
-TOOL = REPO / "dist" / "rwu2raw"
+TOOL = Path(os.environ.get("RWU2RAW") or (BUNDLE / "rwu2raw" if BUNDLE else REPO / "dist" / "rwu2raw"))
+FFMPEG = os.environ.get("FFMPEG") or (str(BUNDLE / "ffmpeg") if BUNDLE else "ffmpeg")
 SOURCES = [REPO / "tools" / "wiiu" / "rwu2raw.c", REPO / "codec" / "source" / "codec.c"]
 
 
 def ensure_tool():
+    if BUNDLE or os.environ.get("RWU2RAW"):
+        return
     if TOOL.exists() and all(TOOL.stat().st_mtime >= s.stat().st_mtime for s in SOURCES):
         return
     TOOL.parent.mkdir(parents=True, exist_ok=True)
@@ -53,29 +62,42 @@ def streams(src):
     return found
 
 
+def run(src, out=None, buttons=False, cut_s=0.0, which=("tv", "gamepad"), log=print, progress=None, out_dir=None):
+    """Convert one recording (a .rwu file or a recording folder); returns the exit status. The MP4s go next to the
+    recording, or into `out_dir`; `which` limits the streams written; `log(text)` gets the report lines; `progress(stream_suffix, fraction)` is called while encoding."""
+    src = Path(src)
+    ensure_tool()
+    rc = 0
+    stem = src.name if src.is_dir() else src.stem
+    for stream, suffix in streams(src):
+        if suffix and suffix.lstrip("-") not in which:
+            continue
+        dest = Path(out) if out and suffix == "" else Path(out_dir or src.parent) / (stem + suffix + ".mp4")
+        marks = []
+        rc = convert(src, stream, dest, buttons and stream == 0, marks, log=log,
+                     progress=(lambda f, s=suffix: progress(s, f)) if progress else None) or rc
+        for t in info_marks(src):
+            if all(abs(t - m) > 0.5 for m in marks):
+                marks.append(t)
+        marks.sort()
+        if marks and stream == 0 or (marks and suffix == "-gamepad"):
+            log(f"  markers at: {', '.join(f'{m:.1f} s' for m in marks)}")
+        for i, t in enumerate(marks if cut_s else [], 1):
+            clip = dest.with_name(f"{dest.stem}-mark{i}.mp4")
+            start = max(0.0, t - cut_s)
+            subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", f"{start:.2f}", "-i", str(dest),
+                            "-t", f"{t + 2 - start:.2f}", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                            str(clip)], check=True)
+            log(f"  wrote {clip}")
+    return rc
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "--buttons" and not a.startswith("--markers")]
     buttons = "--buttons" in sys.argv
     cut = next((a for a in sys.argv if a.startswith("--markers")), None)
     cut_s = float(cut.split("=", 1)[1]) if cut and "=" in cut else (30.0 if cut else 0.0)
-    src = Path(args[0])
-    ensure_tool()
-    rc = 0
-    stem = src.name if src.is_dir() else src.stem
-    for stream, suffix in streams(src):
-        out = Path(args[1]) if len(args) > 1 and suffix == "" else src.parent / (stem + suffix + ".mp4")
-        marks = []
-        rc = convert(src, stream, out, buttons and stream == 0, marks) or rc
-        if marks and stream == 0 or (marks and suffix == "-gamepad"):
-            print(f"  markers at: {', '.join(f'{m:.1f} s' for m in marks)}")
-        for i, t in enumerate(marks if cut_s else [], 1):
-            clip = out.with_name(f"{out.stem}-mark{i}.mp4")
-            start = max(0.0, t - cut_s)
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.2f}", "-i", str(out),
-                            "-t", f"{t + 2 - start:.2f}", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                            str(clip)], check=True)
-            print(f"  wrote {clip}")
-    return rc
+    return run(args[0], args[1] if len(args) > 1 else None, buttons, cut_s)
 
 
 def read_info(src):
@@ -88,6 +110,17 @@ def read_info(src):
                 k, v = line.split("=", 1)
                 info[k.strip()] = v.strip()
     return info
+
+
+def info_marks(src):
+    """Markers in info.txt (milliseconds; also the ones added in Replaii), in seconds."""
+    out = []
+    for v in read_info(src).get("markers", "").split(","):
+        try:
+            out.append(int(v) / 1000)
+        except ValueError:
+            pass
+    return out
 
 
 def metadata_args(src):
@@ -104,6 +137,17 @@ def metadata_args(src):
     return args
 
 
+def duration_s(src):
+    """The recording's length in seconds for the progress bar: info.txt's length_ms, else 5 s per part; None if unknown."""
+    info = read_info(src)
+    try:
+        if int(info.get("length_ms", 0)) > 0:
+            return int(info["length_ms"]) / 1000
+    except ValueError:
+        pass
+    return len(parts(src)) * 5.0 if src.is_dir() else None
+
+
 def extract_audio(src, stream):
     """Write the recording's audio (v0.4.2+) aligned to `stream` into a temp s16be file: (path or None, rate)."""
     tmp = tempfile.NamedTemporaryFile(suffix=".pcm", delete=False)
@@ -117,20 +161,33 @@ def extract_audio(src, stream):
     return Path(tmp.name), rate
 
 
-def convert(src, stream, out, buttons=False, marks=None):
+def convert(src, stream, out, buttons=False, marks=None, log=print, progress=None):
     pcm, rate = extract_audio(src, stream)
     cmd = [str(TOOL), "-s", str(stream)] + (["-b"] if buttons else []) + [str(p) for p in parts(src)]
     dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     w, h, fps = dec.stderr.readline().decode().split()
+    total = duration_s(src) if progress else None
     ff = subprocess.Popen(
-        ["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
+        [FFMPEG, "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
          "-r", fps, "-i", "-"]
         + (["-f", "s16be", "-ar", str(rate), "-ac", "2", "-i", str(pcm), "-c:a", "aac", "-b:a", "192k"] if pcm else [])
         + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"] + metadata_args(src)
-        + ["-movflags", "+use_metadata_tags", str(out)],
-        stdin=dec.stdout)
+        + ["-movflags", "+use_metadata_tags"] + (["-progress", "pipe:1", "-nostats"] if progress else []) + [str(out)],
+        stdin=dec.stdout, stdout=subprocess.PIPE if progress else None)
     dec.stdout.close()
-    lines = dec.stderr.read().decode().strip().splitlines()
+    err = []
+    reader = threading.Thread(target=lambda: err.append(dec.stderr.read().decode()))
+    reader.start()
+    if progress:
+        for line in ff.stdout:
+            if line.startswith(b"out_time_us=") and total:
+                try:
+                    progress(min(1.0, int(line.split(b"=")[1]) / 1e6 / total))
+                except ValueError:
+                    pass
+        progress(1.0)
+    reader.join()
+    lines = "".join(err).strip().splitlines()
     if marks is not None:
         marks.extend(float(l.split()[1]) for l in lines if l.startswith("MARK "))
     summary = "; ".join(l for l in lines if not l.startswith("MARK "))
@@ -138,7 +195,7 @@ def convert(src, stream, out, buttons=False, marks=None):
     ff.wait()
     if pcm:
         pcm.unlink()
-    print(f"{src.name}: {w}x{h} @ {fps} fps; {summary}; audio={'yes' if pcm else 'no'}; wrote {out}")
+    log(f"{src.name}: {w}x{h} @ {fps} fps; {summary}; audio={'yes' if pcm else 'no'}; wrote {out}")
     return dec.returncode or ff.returncode
 
 
