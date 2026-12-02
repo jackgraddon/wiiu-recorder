@@ -1,9 +1,16 @@
+<p align="center"><img src="wiiu/viewer/assets/brand/splash-tv.png" alt="Replaii" width="640"></p>
+
 # wiiu-recorder
 
-A gameplay recorder for the Wii U. It runs as an [Aroma](https://aroma.foryour.cafe/) plugin, records the TV and
-GamePad screens with sound while you play, and saves the recordings to the SD card. A Replay buffer lets you save
-the last 15 s to 2 min after something happens. A separate Wii U Menu app browses and plays the recordings, and
-a desktop tool converts them to MP4.
+A gameplay recorder for the Wii U, in two parts:
+
+- **Capture Plugin**, an [Aroma](https://aroma.foryour.cafe/) plugin that records the TV and GamePad screens with
+  sound while you play and saves the recordings to the SD card. A Replay buffer lets you save the last 15 s to
+  2 min after something happens.
+- **Replaii**, a Wii U Menu app for your clip library: browse, play, title, tag and favorite your recordings, in
+  the style of the Wii U's own system apps.
+
+A desktop tool converts recordings to MP4.
 
 It started as a fork of [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) and keeps that project's
 model: capture cheaply on the console, store compressed frames on the SD card, convert on a computer.
@@ -19,8 +26,12 @@ model: capture cheaply on the console, store compressed frames on the SD card, c
   Mario Kart 8 at 200cc the game stays at ~58-59 fps while recording, with ~1% of TV frames skipped.
 - **Settings in the Aroma menu** (L + D-pad Down + Minus): combos, frame rate (10/15/20 fps), resolution
   (Standard 640x360 or High 960x540 TV), quality (Fast, Smaller, Lossless), screens, Replay length and more.
-- **Viewer app** (optional): browse recordings by game, tag or favorite; title, tag, favorite or delete them;
-  play the TV video on the TV and the GamePad video on the GamePad.
+- **Replaii**: a library on the GamePad (All Recordings, Clips, Favorites; sort and filter by game or tag) with
+  the selected recording's details on the TV; title, tag, favorite or delete recordings; play the TV video on the
+  TV and the GamePad video on the GamePad, with a draggable playhead and marker jumps. Touch or buttons
+  throughout, light and dark themes.
+- **TVii button** (experimental): the plugin can put the Nintendo TVii icon back on the Wii U Menu and open
+  Replaii from it, patched in memory only (nothing is written to system storage).
 - **MP4 conversion** on a computer, with the recording's title, game and tags in the MP4's metadata, optional
   button overlay and marker clips.
 
@@ -29,12 +40,14 @@ Recordings are folders of 5-second `.rwu` parts in `sd:/wiiu-recorder/` (format:
 
 ## Install
 
-1. Copy `wiiu-recorder.wps` to `sd:/wiiu/environments/aroma/plugins/` and reboot.
-2. Optional: copy `wiiu-recorder-viewer.wuhb` to `sd:/wiiu/apps/` for the Viewer app.
+1. Extract `wiiu-recorder-sd.zip` to the root of the SD card. It holds both parts, laid out like the card:
+   `wiiu/environments/aroma/plugins/wiiu-recorder.wps` (Capture Plugin) and `wiiu/apps/wiiu-recorder-viewer.wuhb`
+   (Replaii). Or copy the two files there yourself.
+2. Reboot the console. Replaii appears on the Wii U Menu.
 3. In a game, press **R + right stick click** to start/stop recording (**L + right stick click** saves a Replay
    clip when Replay is on). Wii Remotes: hold **1 + 2 + Down** to record, **1 + 2** to save a clip.
 
-See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, the Viewer's controls and converting to MP4.
+See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, Replaii's controls and converting to MP4.
 
 ## Convert to MP4
 
@@ -47,13 +60,14 @@ python3 tools/wiiu/rwu2mp4.py path/to/recording/ --buttons --markers=20       # 
 
 ## Build
 
-Requires devkitPro (devkitPPC, wut, WUPS, libfunctionpatcher, libnotifications; SDL2 for the Viewer).
+Requires devkitPro (devkitPPC, wut, WUPS, libfunctionpatcher, libnotifications; SDL2 for Replaii).
 
 ```sh
 make test                                   # host tests, no Wii U toolchain needed
-make -C wiiu/plugin CAPTURE_HOOK=1          # wiiu/plugin/wiiu-recorder.wps
-make -C wiiu/viewer                         # wiiu/viewer/wiiu-recorder-viewer.wuhb
-make -C wiiu/viewer/desktop run             # the Viewer on a Mac/PC (keyboard = GamePad), for UI work
+make -C wiiu/plugin CAPTURE_HOOK=1          # Capture Plugin: wiiu/plugin/wiiu-recorder.wps
+make -C wiiu/viewer                         # Replaii: wiiu/viewer/wiiu-recorder-viewer.wuhb
+make -C wiiu/viewer/desktop run             # Replaii on a Mac/PC (keyboard = GamePad), for UI work
+make -C wiiu/viewer/desktop icons brand     # redraw the column icons, app icon and splash from their SVGs
 ```
 
 [`docs/wiiu-building.md`](docs/wiiu-building.md) covers the toolchain and installing over FTP.
@@ -62,12 +76,12 @@ make -C wiiu/viewer/desktop run             # the Viewer on a Mac/PC (keyboard =
 
 | Path | Role |
 |---|---|
-| [`wiiu/plugin/`](wiiu/plugin/) | The recorder plugin (capture, GPU downscale, encoders, writer, audio, Replay, settings) |
-| [`wiiu/viewer/`](wiiu/viewer/) | The Viewer app (SDL2); `desktop/` builds it for a computer |
+| [`wiiu/plugin/`](wiiu/plugin/) | Capture Plugin (capture, GPU downscale, encoders, writer, audio, Replay, settings, TVii button) |
+| [`wiiu/viewer/`](wiiu/viewer/) | Replaii (SDL2); `assets/` holds its icon and brand SVGs, `desktop/` builds it for a computer |
 | [`wiiu/tests/`](wiiu/tests/) | Host tests for the recorder state machine |
 | [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0) |
 | [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers |
-| [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Viewer design](docs/wiiu-viewer-app-design.md) |
+| [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Replaii design](docs/wiiu-viewer-app-design.md), [Replaii console checks](docs/wiiu-viewer-test-notes.md) |
 | `app/`, `plugin/`, `sysmod/`, `spike/`, `prep/`, `web/`, `stats/`, `third_party/` | The original 3DS project, kept for reference and attribution |
 | [`README.3ds-upstream.md`](README.3ds-upstream.md) | The upstream 3DS README |
 
