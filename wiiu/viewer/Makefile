@@ -4,8 +4,8 @@ $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/de
 endif
 
 TOPDIR ?= $(CURDIR)
-APP_NAME      := Replaii
-APP_SHORTNAME := Replaii
+APP_NAME      := Riiplay
+APP_SHORTNAME := Riiplay
 APP_AUTHOR    := jackgraddon
 # brand images, made from assets/brand/*.svg by `make -C desktop brand`
 APP_ICON       := $(TOPDIR)/assets/brand/icon.png

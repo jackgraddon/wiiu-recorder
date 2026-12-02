@@ -55,7 +55,7 @@ static void draw_header(int x0, const char *title, const char *tab);
 static void draw_progress_cb(void *c) {
     scan_progress_t *v = c;
     ui_draw_background();
-    draw_header(0, "Replaii", NULL);
+    draw_header(0, "Riiplay", NULL);
     int pw = 760, ph = v->nnew ? 210 : 150, px = (SCREEN_W - pw) / 2, py = (SCREEN_H - ph) / 2 + 20;
     rr_a(px + 2, py + 5, pw, ph, 16, (SDL_Color) {0, 0, 0, 40});
     rr_a(px, py, pw, ph, 16, g_theme.card);
@@ -301,7 +301,7 @@ static void draw_settings(void *c) {
          (SDL_Color) {255, 255, 255, 255});
     dashed_h(px, py + 76, pw, g_theme.faint);
     py += 100;
-    text_bold(g_mid, "Replaii", px + 8, py, g_theme.text, 600);
+    text_bold(g_mid, "Riiplay", px + 8, py, g_theme.text, 600);
     char ver[64];
     snprintf(ver, sizeof ver, "Version %s  |  browses and plays wiiu-recorder recordings", VIEWER_VERSION);
     text(g_tiny, ver, px + 8, py + 40, g_theme.muted, pw);
@@ -380,7 +380,7 @@ static void draw_grid(void *c) {
         hint(hx, hy, "-", "Select", VPAD_BUTTON_MINUS);
     }
     draw_toast(RAIL_W);
-    draw_header(RAIL_W - 28, "Replaii", sort_name(g_view_opts.sort));
+    draw_header(RAIL_W - 28, "Riiplay", sort_name(g_view_opts.sort));
     draw_rail(L);
 }
 
@@ -396,7 +396,7 @@ static void draw_library(void *c) {
  * framed picture and the info rows (dashed dividers), and the next few as framed pictures below. */
 static void draw_tv_info(lib_t *L) {
     ui_draw_background();
-    draw_header(0, "Replaii", NULL); /* the TV has no touch: no tappable tab, no prompts */
+    draw_header(0, "Riiplay", NULL); /* the TV has no touch: no tappable tab, no prompts */
     if (!g_nview) {
         draw_band(40, SCREEN_W - 80, g_nrecs ? "Nothing matches the filter" : "No recordings yet", NULL);
         return;
@@ -699,14 +699,14 @@ int main(int argc, char **argv) {
 #else
     const Uint32 tv_flag = 0, gp_flag = 0; /* Mac preview: two desktop windows */
 #endif
-    SDL_Window *win  = SDL_CreateWindow("Replaii (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
+    SDL_Window *win  = SDL_CreateWindow("Riiplay (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
     ulog("tv window %p", (void *) win);
 #ifdef __WIIU__
     int gp_w = 854, gp_h = 480;
 #else /* Mac preview captures (VIEWER_SHOT) render the GamePad unscaled: the software renderer drops 1 px rows */
     int gp_w = getenv("VIEWER_SHOT") ? SCREEN_W : 854, gp_h = getenv("VIEWER_SHOT") ? SCREEN_H : 480;
 #endif
-    SDL_Window *gwin = SDL_CreateWindow("Replaii (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+    SDL_Window *gwin = SDL_CreateWindow("Riiplay (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                         gp_w, gp_h, gp_flag);
     ulog("gamepad window %p", (void *) gwin);
     g_rens[0] = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);

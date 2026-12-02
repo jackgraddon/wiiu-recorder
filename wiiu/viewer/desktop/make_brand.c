@@ -54,14 +54,15 @@ static void splash(const char *out, int W1, int H1, const char *icon, const char
     SDL_Surface *ic = svg(icon, isz);
     TTF_Font *big = TTF_OpenFont(font, H / 7);
     TTF_SetFontStyle(big, TTF_STYLE_BOLD);
-    const char *a = "Repla", *b = "ii";
-    int wa = tw(big, a), wb = tw(big, b), total = isz + H / 20 + wa + wb;
+    const char *a = "R", *b = "ii", *c = "play"; /* the "ii" in red, as TVii did */
+    int wa = tw(big, a), wb = tw(big, b), total = isz + H / 20 + wa + wb + tw(big, c);
     int x0 = (W - total) / 2, y0 = (H - isz) / 2 - H / 30;
     SDL_Rect ir = {x0, y0, isz, isz};
     SDL_BlitSurface(ic, NULL, s, &ir);
     int tx = x0 + isz + H / 20, ty = y0 + isz / 2 - TTF_FontHeight(big) / 2;
     blit_text(s, big, a, (SDL_Color) {112, 112, 112, 255}, tx, ty);
     blit_text(s, big, b, (SDL_Color) {229, 53, 47, 255}, tx + wa, ty);
+    blit_text(s, big, c, (SDL_Color) {112, 112, 112, 255}, tx + wa + wb, ty);
     SDL_Surface *o = shrink(s, K);
     IMG_SavePNG(o, out);
     printf("wrote %s\n", out);
