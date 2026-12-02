@@ -1,5 +1,6 @@
 # The Wii U download: one zip laid out like the SD card (plugin + Replaii viewer app). Extract it to the root of the
 # SD card. Built for every published release (attached as an asset) and on demand (as a workflow artifact).
+# Also the Replaii Converter desktop app (recordings to MP4) for macOS and Linux, attached the same way.
 name: Wii U release
 
 on:
@@ -29,18 +30,50 @@ jobs:
           path: wiiu-recorder-sd.zip
           if-no-files-found: error
 
+  converter-linux:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Replaii Converter (Docker, Ubuntu 22.04)
+        run: docker buildx build --file tools/wiiu/converter/Dockerfile --output type=local,dest=out .
+      - run: ls -la out && tar tzf out/replaii-converter-linux-*.tar.gz | head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: converter-${{ matrix.runner }}
+          path: out/replaii-converter-linux-*.tar.gz
+          if-no-files-found: error
+
+  converter-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: brew install nasm
+      - name: Build the Replaii Converter app
+        run: PYTHON=python tools/wiiu/converter/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: converter-macos
+          path: dist/converter/replaii-converter-macos-*.zip
+          if-no-files-found: error
+
   release-asset:
     if: github.event_name == 'release'
-    needs: bundle
+    needs: [bundle, converter-linux, converter-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: wiiu-recorder-sd
+          merge-multiple: true
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" wiiu-recorder-sd.zip --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" wiiu-recorder-sd.zip replaii-converter-*.zip replaii-converter-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
