@@ -1,10 +1,7 @@
-/* wiiu-recorder Viewer v0.4: library screen.
+/* wiiu-recorder Viewer: library screen.
  *
- * Lists the recordings the plugin wrote to sd:/wiiu-recorder/ with a thumbnail, title (or game), date, length, a
- * "clip" badge and a favorite star. Each recording's info lives in its folder's info.txt (library.c).
- *
- * Library controls: A play, X details (edit, favorite, delete), Y favorite, + sort & filter, - select mode,
- * HOME exit. In select mode: A selects, X acts on the selection, B leaves.
+ * Lists recordings from sd:/wiiu-recorder/ with thumbnails, metadata, sort/filter, and playback.
+ * UI is inspired by Wii U system apps: light/dark theme, red accent, clean card layout.
  */
 #include <coreinit/memory.h>
 #include <nn/acp/client.h>
@@ -15,21 +12,35 @@
 
 #include "viewer.h"
 
-#define HEADER_H 92
-#define FOOTER_H 52
-#define COLS     4
-#define TILE_W   296
-#define TILE_H   236
-#define GRID_X   24
-#define GRID_Y   (HEADER_H + 8)
+/* Layout after Wii U system apps (Miiverse): a white column on the left with rounded right corners, a glossy
+ * colour bar along the top, a rounded section band, then two columns of list rows with dashed dividers. */
+#define HEADER_H 66
+#define FOOTER_H 50
+#define RAIL_W   164
+#define CLOSE_H  96
+#define BAND_Y   (HEADER_H + 14)
+#define BAND_H   50
+#define COLS     2
+#define TILE_GAP 20
+#define TILE_W   ((SCREEN_W - GRID_X - 24 - TILE_GAP) / 2)
+#define TILE_H   118
+#define GRID_X   (RAIL_W + 24)
+#define GRID_Y   (BAND_Y + BAND_H + 12)
+#define ROWS_VIS 4
+
+/* The column holds places only; Sort is the header tab (+) and Select a prompt (-), like the system apps. */
+enum { NAV_LIBRARY, NAV_CLIPS, NAV_FAVORITES, NAV_SETTINGS, NAV_COUNT };
 
 typedef struct {
     int sel, top_row, select_mode, drag_y0;
+    int nav_sel;      /* selected nav rail item */
+    int focus_rail;   /* 1 = D-pad focus on rail, 0 = on grid */
+    int settings_sel;
     uint64_t sd_free, sd_total;
     int sd_ok;
 } lib_t;
 
-static lib_t s_lib = {.drag_y0 = -1};
+static lib_t s_lib = {.drag_y0 = -1, .nav_sel = NAV_LIBRARY};
 
 /* ---- drawing -------------------------------------------------------------------------------------------------- */
 typedef struct {
@@ -38,25 +49,43 @@ typedef struct {
     uint64_t started;
 } scan_progress_t;
 
+static void draw_header(int x0, const char *title, const char *tab);
+
+/* Start-up: the glossy bar and a white panel with a title strip and a rounded progress bar. */
 static void draw_progress_cb(void *c) {
     scan_progress_t *v = c;
-    SDL_SetRenderDrawColor(g_ren, 24, 26, 34, 255);
-    SDL_RenderClear(g_ren);
-    int x = 200, w = SCREEN_W - 400, y = SCREEN_H / 2 - 70;
-    text(g_font, "Looking for new recordings", x, y, WHITE, w);
-    if (!v->nnew) return;
+    ui_draw_background();
+    draw_header(0, "Replaii", NULL);
+    int pw = 760, ph = v->nnew ? 210 : 150, px = (SCREEN_W - pw) / 2, py = (SCREEN_H - ph) / 2 + 20;
+    rr_a(px + 2, py + 5, pw, ph, 16, (SDL_Color) {0, 0, 0, 40});
+    rr_a(px, py, pw, ph, 16, g_theme.card);
+    rr_a(px, py, pw, 60, 16, g_theme.accent);
+    fill(px, py + 44, pw, 16, g_theme.accent.r, g_theme.accent.g, g_theme.accent.b);
+    vgrad(px + 16, py, pw - 32, 30, g_theme.accent_hi, g_theme.accent);
+    text_shadow(g_mid, "Looking for new recordings", px + 26, py + (60 - TTF_FontHeight(g_mid)) / 2,
+                g_theme.accent_text, pw - 52);
+    if (!v->nnew) {
+        text(g_small, "One moment...", px + 28, py + 86, g_theme.muted, pw - 56);
+        return;
+    }
     char sub[96];
-    snprintf(sub, sizeof sub, "Processing %d new recording%s...", v->nnew, v->nnew == 1 ? "" : "s");
-    text(g_small, sub, x, y + 54, GREY, w);
-    fill(x, y + 100, w, 12, 60, 64, 80);
-    if (v->total) fill(x, y + 100, (int) ((uint64_t) w * v->done / v->total), 12, ACCENT.r, ACCENT.g, ACCENT.b);
+    snprintf(sub, sizeof sub, "Processing %d new recording%s", v->nnew, v->nnew == 1 ? "" : "s");
+    text_bold(g_small, sub, px + 28, py + 84, g_theme.text, pw - 56);
+    int bx = px + 28, bw = pw - 56, by = py + 136;
+    rr_a(bx, by, bw, 18, 9, (SDL_Color) {214, 214, 214, 255});
+    if (v->total) {
+        int fw = (int) ((uint64_t) bw * v->done / v->total);
+        if (fw < 18) fw = 18;
+        rr_a(bx, by, fw, 18, 9, g_theme.accent);
+        fill_a(bx + 9, by + 2, fw - 18, 5, 255, 255, 255, 70);
+    }
     uint64_t el = SDL_GetTicks64() - v->started;
-    if (v->done >= 2 && el > 1500 && v->total > v->done) { /* estimate from the parts read so far */
+    if (v->done >= 2 && el > 1500 && v->total > v->done) {
         uint32_t left_s = (uint32_t) (el * (v->total - v->done) / v->done / 1000u) + 1u;
         char eta[48];
         if (left_s >= 60) snprintf(eta, sizeof eta, "About %u min left", (left_s + 30) / 60);
         else snprintf(eta, sizeof eta, "About %u s left", left_s);
-        text(g_small, eta, x + w - text_w(g_small, eta), y + 54, GREY, w);
+        text(g_small, eta, px + pw - 28 - text_w(g_small, eta), py + 84, g_theme.muted, 260);
     }
 }
 
@@ -84,199 +113,366 @@ static void filter_desc(char *out, size_t cap) {
     if (g_view_opts.tag[0] && l < cap) snprintf(out + l, cap - l, "  |  #%s", g_view_opts.tag);
 }
 
-static void draw_tile(const rec_t *r, int x, int y, int is_sel, int select_mode) {
-    if (is_sel) fill(x - 5, y - 5, TILE_W + 10, 176, ACCENT.r, ACCENT.g, ACCENT.b);
-    fill(x, y, TILE_W, 166, 0, 0, 0);
-    SDL_Texture *tx = rec_texture((rec_t *) r);
+static const char *nav_label(int n) {
+    static const char *names[] = {"Library", "Clips", "Favorites", "Settings"};
+    return n >= 0 && n < NAV_COUNT ? names[n] : "";
+}
+
+/* A vertical divider in the header bar: a dark line beside a light one. */
+static void header_divider(int x) {
+    fill_a(x, 0, 1, HEADER_H, 0, 0, 0, 50);
+    fill_a(x + 1, 0, 1, HEADER_H, 255, 255, 255, 70);
+}
+
+/* The glossy colour bar along the top, starting at x0 (under the rail's rounded corner). Title, a divider, and an
+ * optional dropdown tab (the sort, tappable on the GamePad). */
+static void draw_header(int x0, const char *title, const char *tab) {
+    vgrad(x0, 0, SCREEN_W - x0, HEADER_H, g_theme.accent_hi, g_theme.accent);
+    fill_a(x0, 0, SCREEN_W - x0, HEADER_H * 45 / 100, 255, 255, 255, 34); /* gloss on the upper half */
+    fill(x0, HEADER_H - 2, SCREEN_W - x0, 2, g_theme.accent_lo.r, g_theme.accent_lo.g, g_theme.accent_lo.b);
+    int x = x0 + (x0 ? 56 : 28); /* clear of the column's rounded corner */
+    text_shadow(g_mid, title, x, (HEADER_H - TTF_FontHeight(g_mid)) / 2, g_theme.accent_text, 520);
+    x += text_w(g_mid, title) + 28;
+    header_divider(x);
+    if (tab && tab[0]) {
+        int tw = text_w(g_small, tab);
+        text_shadow(g_small, tab, x + 22, (HEADER_H - TTF_FontHeight(g_small)) / 2, g_theme.accent_text, tw);
+        int ax = x + 22 + tw + 12, ay = HEADER_H / 2 - 3; /* the dropdown arrow */
+        fill_tri((float) ax, (float) ay, (float) ax + 12, (float) ay, (float) ax + 6, (float) ay + 8, g_theme.accent_text);
+        header_divider(ax + 30);
+        hit_add(x, 0, ax + 30 - x, HEADER_H, VPAD_BUTTON_PLUS);
+    }
+}
+
+/* The rounded colour band that heads a list ("New Communities" in Miiverse), with a lighter checker pattern
+ * fading in on the right. */
+static void draw_band(int x, int w, const char *title, const char *right) {
+    rr_a(x, BAND_Y, w, BAND_H, 10, g_theme.accent);
+    for (int cx = x + w / 2, k = 0; cx < x + w - 14; cx += 14, k++)
+        for (int cy = BAND_Y + 4, j = 0; cy < BAND_Y + BAND_H - 12; cy += 14, j++)
+            if ((k + j) % 2) fill_a(cx, cy, 14, 14, 255, 255, 255, (uint8_t) (8 + 28 * (cx - x - w / 2) / (w / 2)));
+    text_shadow(g_mid, title, x + 22, BAND_Y + (BAND_H - TTF_FontHeight(g_mid)) / 2, g_theme.accent_text, w / 2);
+    if (right && right[0]) {
+        int rw = text_w(g_tiny, right);
+        text_shadow(g_tiny, right, x + w - 22 - rw, BAND_Y + (BAND_H - TTF_FontHeight(g_tiny)) / 2, g_theme.accent_text, rw);
+    }
+}
+
+/* Footer: a white strip with a hairline above it, holding the button prompts. */
+static void draw_footer(int x0) {
+    fill_a(x0, SCREEN_H - FOOTER_H, SCREEN_W - x0, FOOTER_H, g_theme.card.r, g_theme.card.g, g_theme.card.b, 236);
+    fill(x0, SCREEN_H - FOOTER_H, SCREEN_W - x0, 1, g_theme.border.r, g_theme.border.g, g_theme.border.b);
+}
+
+/* Nav icons are pre-rendered from SVG assets and tinted at draw time (see icons.c). */
+
+#define NAV_H ((SCREEN_H - CLOSE_H) / NAV_COUNT)
+static int nav_item_y(int i) { return i * NAV_H; }
+
+/* The white column on the left: icon-over-label items split by thin lines, the current one outlined in the accent
+ * colour, and the dark Close block at the bottom. Its right corners are rounded and it casts a soft shadow. */
+static void draw_rail(lib_t *L) {
+    /* soft shadow that follows the rounded corners: stacked rounded rects, each a little wider and fainter */
+    for (int i = 8; i >= 1; i--) rr_a(-30, 0, RAIL_W + 30 + i, SCREEN_H, 28 + i, (SDL_Color) {0, 0, 0, 5});
+    rr_a(-30, 0, RAIL_W + 30, SCREEN_H, 28, g_theme.card);
+    for (int i = 0; i < NAV_COUNT; i++) {
+        int y = nav_item_y(i), sel = L->nav_sel == i;
+        int next_sel = L->nav_sel == i - 1;
+        if (i && !sel && !next_sel) fill(14, y, RAIL_W - 28, 1, g_theme.border.r, g_theme.border.g, g_theme.border.b);
+        if (sel) {
+            /* pressed in: a recessed grey well, darker at the top with an inner shadow, lit along the bottom edge */
+            int wx = 8, wy = y + (i == 0 ? 8 : 5), ww = RAIL_W - 16, wh = NAV_H - 10 - (i == 0 ? 3 : 0);
+            SDL_Color pg = g_theme.page;
+            /* the first well's top-right corner follows the column's rounded corner (28 px, inset 8) */
+            int tr = i == 0 ? 20 : 12;
+            if (L->focus_rail) /* D-pad cursor is in the column: the same red ring the list uses */
+                rr4(wx - 4, wy - 4, ww + 8, wh + 9, 15, tr + 3, 15, 15, g_theme.accent);
+            rr4(wx, wy + 1, ww, wh, 12, tr, 12, 12, (SDL_Color) {255, 255, 255, 200});   /* bottom highlight */
+            rr4(wx, wy, ww, wh, 12, tr, 12, 12, (SDL_Color) {(uint8_t) (pg.r * 4 / 5), (uint8_t) (pg.g * 4 / 5), (uint8_t) (pg.b * 4 / 5), 255});
+            rr4(wx + 1, wy + 3, ww - 2, wh - 4, 11, tr - 1, 11, 11, pg);
+            for (int k = 0; k < 6; k++)                                                 /* inner shadow */
+                fill_a(wx + 10, wy + 2 + k, ww - 20, 1, 0, 0, 0, (uint8_t) (30 - k * 5));
+        }
+        /* filled grey icons with a soft drop shadow, like the system apps' */
+        SDL_Color ic = sel ? g_theme.accent : (SDL_Color) {104, 104, 104, 255};
+        int isz = 58, ix = RAIL_W / 2 - isz / 2, iy = y + NAV_H / 2 - isz / 2 - 14;
+        ui_icon_draw(i, ix + 1, iy + 3, isz, (SDL_Color) {0, 0, 0, 46});
+        ui_icon_draw(i, ix, iy, isz, ic);
+        const char *lbl = nav_label(i);
+        int tw = text_w(g_tiny, lbl);
+        text(g_tiny, lbl, RAIL_W / 2 - tw / 2, y + NAV_H / 2 + 16, sel ? g_theme.accent : g_theme.text, RAIL_W - 16);
+    }
+    /* Close: a dark block with a big grey X, rounded at the bottom right like the column */
+    int cy = SCREEN_H - CLOSE_H;
+    rr_a(-30, cy, RAIL_W + 30, CLOSE_H, 28, (SDL_Color) {70, 70, 70, 255});
+    vgrad(0, cy, RAIL_W - 28, CLOSE_H, (SDL_Color) {96, 96, 96, 255}, (SDL_Color) {58, 58, 58, 255});
+    vgrad(RAIL_W - 28, cy, 28, CLOSE_H - 28, (SDL_Color) {96, 96, 96, 255}, (SDL_Color) {66, 66, 66, 255});
+    cross(RAIL_W / 2, cy + 36, 34, 12, (SDL_Color) {200, 200, 200, 255});
+    int cw = text_w(g_tiny, "Close");
+    text(g_tiny, "Close", RAIL_W / 2 - cw / 2, cy + 64, (SDL_Color) {255, 255, 255, 255}, RAIL_W);
+}
+
+/* A framed picture: white rounded border and a soft shadow, like Wii U title icons. */
+static void framed(SDL_Texture *tx, const SDL_Rect *src, int x, int y, int w, int h) {
+    rr_a(x + 1, y + 3, w, h, 10, (SDL_Color) {0, 0, 0, 34});
+    rr_a(x, y, w, h, 10, (SDL_Color) {255, 255, 255, 255});
+    fill(x + 4, y + 4, w - 8, h - 8, 30, 30, 30);
     if (tx) {
-        SDL_Rect dst = {x, y, TILE_W, 166};
-        SDL_RenderCopy(g_ren, tx, NULL, &dst);
+        SDL_Rect d = {x + 4, y + 4, w - 8, h - 8};
+        SDL_RenderCopy(g_ren, tx, src, &d);
     }
+}
+
+/* One list row: framed picture, bold title, grey subtitle, pill badges, dashed divider below. */
+static void draw_tile(const rec_t *r, int x, int y, int is_sel, int select_mode) {
+    if (is_sel) {
+        rr_a(x - 10, y - 4, TILE_W + 20, TILE_H - 4, 10, g_theme.accent);
+        rr_a(x - 6, y, TILE_W + 12, TILE_H - 12, 7, g_theme.card);
+    }
+    int pw = 172, ph = 98, py = y + (TILE_H - 8 - ph) / 2;
+    framed(rec_texture((rec_t *) r), NULL, x, py, pw, ph);
     if (r->clip) {
-        fill(x + 8, y + 8, 56, 28, GOLD.r, GOLD.g, GOLD.b);
-        text(g_small, "clip", x + 14, y + 10, DARK, 60);
-    }
-    if (r->favorite) {
-        fill_a(x + TILE_W - 42, y + 6, 36, 36, 0, 0, 0, 140);
-        star(x + TILE_W - 24, y + 25, 14, GOLD);
+        rr_a(x + 8, py + 8, 46, 22, 6, g_theme.gold);
+        text(g_tiny, "Clip", x + 13, py + 9, (SDL_Color) {60, 40, 0, 255}, 40);
     }
     if (select_mode) {
-        fill_a(x + 8, y + 128, 30, 30, 0, 0, 0, 160);
-        fill(x + 11, y + 131, 24, 24, r->selected ? ACCENT.r : 200, r->selected ? ACCENT.g : 200,
-             r->selected ? ACCENT.b : 210);
-        if (r->selected) text(g_small, "v", x + 16, y + 129, WHITE, 24);
-        if (r->selected) fill_a(x, y, TILE_W, 166, ACCENT.r, ACCENT.g, ACCENT.b, 60);
+        SDL_Color ring = r->selected ? g_theme.accent : (SDL_Color) {255, 255, 255, 255};
+        fill_circle(x + pw - 20, py + 20, 13, (SDL_Color) {0, 0, 0, 90});
+        fill_circle(x + pw - 20, py + 20, 11, ring);
+        if (r->selected) fill_circle(x + pw - 20, py + 20, 5, (SDL_Color) {255, 255, 255, 255});
     }
-    char len[16];
-    fmt_time(r->duration_ms, len, sizeof len);
-    int lw = text_w(g_small, len) + 16;
-    fill_a(x + TILE_W - lw - 6, y + 130, lw, 30, 0, 0, 0, 200);
-    text(g_small, len, x + TILE_W - lw + 2, y + 132, WHITE, lw);
-    text(g_small, rec_label(r), x, y + 176, is_sel ? (SDL_Color) {120, 185, 255, 255} : WHITE, TILE_W);
+    int tx = x + pw + 18, tw = x + TILE_W - tx;
+    const char *label = rec_label(r);
+    int fav = r->favorite ? 30 : 0;
+    text_bold(g_mid, label, tx, y + 10, g_theme.text, tw - fav);
+    if (fav) {
+        int lw = text_w(g_mid, label) + 1;
+        star(tx + (lw < tw - fav ? lw : tw - fav) + 16, y + 26, 11, g_theme.gold);
+    }
     char line[160], date[32];
     struct tm *tm = gmtime(&r->mtime);
-    strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
-    if (r->title[0]) snprintf(line, sizeof line, "%s  |  %s", date, r->game);
-    else if (r->tags[0]) snprintf(line, sizeof line, "%s  |  %s", date, r->tags);
+    strftime(date, sizeof date, "%Y-%m-%d  %H:%M", tm);
+    if (r->title[0]) snprintf(line, sizeof line, "%s", r->game);
     else snprintf(line, sizeof line, "%s", date);
-    text(g_tiny, line, x, y + 204, GREY, TILE_W);
+    text(g_tiny, line, tx, y + 48, g_theme.muted, tw);
+    char len[24];
+    fmt_time(r->duration_ms, len, sizeof len);
+    SDL_Color pg = {178, 178, 178, 255}, pf = {255, 255, 255, 255};
+    int px = tx;
+    px += pill(px, y + 76, len, pg, pf) + 8;
+    if (r->nmarks) {
+        char m[24];
+        snprintf(m, sizeof m, "%u marker%s", r->nmarks, r->nmarks == 1 ? "" : "s");
+        px += pill(px, y + 76, m, pg, pf) + 8;
+    }
+    if (r->title[0] && px + 160 < x + TILE_W) text(g_tiny, date, px + 6, y + 79, g_theme.faint, x + TILE_W - px);
+    dashed_h(x, y + TILE_H - 4, TILE_W, g_theme.faint);
+}
+
+/* Copies src into out, cut short with "..." so it fits in max_w pixels. */
+static void fit_ellipsis(TTF_Font *f, const char *src, char *out, size_t cap, int max_w) {
+    snprintf(out, cap, "%s", src);
+    if (text_w(f, out) <= max_w) return;
+    size_t n = strlen(out);
+    while (n > 0) {
+        do n--; while (n > 0 && (out[n] & 0xC0) == 0x80); /* step back a whole UTF-8 character */
+        if (n + 4 > cap) continue;
+        memcpy(out + n, "...", 4);
+        if (text_w(f, out) <= max_w) return;
+    }
 }
 
 static void draw_tv_info(lib_t *L);
 
-static void draw_grid(void *c) {
+static void draw_toast(int x0);
+
+static void draw_settings(void *c) {
     lib_t *L = c;
-    SDL_SetRenderDrawColor(g_ren, 24, 26, 34, 255);
-    SDL_RenderClear(g_ren);
-    /* header: title, count, sort/filter, SD space */
-    text(g_font, L->select_mode ? "Select" : "Recordings", GRID_X, 18, WHITE, 400);
-    char count[64], desc[200];
+    ui_draw_background();
+    draw_band(GRID_X - 8, SCREEN_W - GRID_X - 16, "Settings", NULL);
+    int px = GRID_X + 8, pw = SCREEN_W - px - 32, py = GRID_Y + 6;
+    if (L->settings_sel == 0 && !L->focus_rail) {
+        rr_a(px - 10, py - 4, pw + 20, 78, 10, g_theme.accent);
+        rr_a(px - 6, py, pw + 12, 70, 7, g_theme.card);
+    }
+    text_bold(g_mid, "Theme", px + 8, py + 18, g_theme.text, 300);
+    const char *val = g_theme.dark ? "Dark" : "Light";
+    pill(px + pw - 24 - text_w(g_tiny, val) - 28, py + 22, val, (SDL_Color) {178, 178, 178, 255},
+         (SDL_Color) {255, 255, 255, 255});
+    dashed_h(px, py + 76, pw, g_theme.faint);
+    py += 100;
+    text_bold(g_mid, "Replaii", px + 8, py, g_theme.text, 600);
+    char ver[64];
+    snprintf(ver, sizeof ver, "Version %s  |  browses and plays wiiu-recorder recordings", VIEWER_VERSION);
+    text(g_tiny, ver, px + 8, py + 40, g_theme.muted, pw);
+    dashed_h(px, py + 76, pw, g_theme.faint);
+
+    draw_footer(0); /* runs behind the column so they join seamlessly */
+    int hx = GRID_X, hy = SCREEN_H - FOOTER_H + 10;
+    hx += hint(hx, hy, "A", "Change", VPAD_BUTTON_A);
+    hint(hx, hy, "B", "Back", VPAD_BUTTON_B);
+    draw_toast(RAIL_W);
+    draw_header(RAIL_W - 28, "Settings", NULL);
+    draw_rail(L);
+}
+
+static void band_text(lib_t *L, char *title, size_t tcap, char *right, size_t rcap) {
+    const char *t = L->select_mode ? "Select Recordings"
+                    : g_view_opts.favorites ? "Favorites"
+                    : g_view_opts.kind == KIND_CLIPS ? "Replay Clips"
+                    : g_view_opts.kind == KIND_RECORDINGS ? "Recordings"
+                                                          : "All Recordings";
+    snprintf(title, tcap, "%s", t);
     if (L->select_mode) {
         int n = 0;
         for (int i = 0; i < g_nrecs; i++) n += g_recs[i].selected;
-        snprintf(count, sizeof count, "%d selected", n);
-    } else if (g_nview == g_nrecs) {
-        snprintf(count, sizeof count, "%d", g_nrecs);
+        snprintf(right, rcap, "%d selected", n);
     } else {
-        snprintf(count, sizeof count, "%d of %d", g_nview, g_nrecs);
+        size_t l = snprintf(right, rcap, g_nview == g_nrecs ? "%d" : "%d of %d", g_nview, g_nrecs);
+        if (L->sd_ok && l < rcap) {
+            char fr[24];
+            fmt_bytes(L->sd_free, fr, sizeof fr);
+            snprintf(right + l, rcap - l, "   |   %s free", fr);
+        }
     }
-    int tw = text_w(g_font, L->select_mode ? "Select" : "Recordings");
-    text(g_small, count, GRID_X + tw + 16, 28, GREY, 300);
-    filter_desc(desc, sizeof desc);
-    text(g_tiny, desc, GRID_X, 62, ACCENT, 700);
-    if (L->sd_ok) {
-        char fr[24], tot[24], s[80];
-        fmt_bytes(L->sd_free, fr, sizeof fr);
-        fmt_bytes(L->sd_total, tot, sizeof tot);
-        snprintf(s, sizeof s, "SD card: %s free of %s", fr, tot);
-        int bw = 340, bx = SCREEN_W - GRID_X - bw, sw = text_w(g_tiny, s);
-        text(g_tiny, s, SCREEN_W - GRID_X - sw, 30, GREY, sw);
-        fill(bx, 58, bw, 10, 60, 64, 80);
-        uint64_t used = L->sd_total - L->sd_free;
-        int uw        = (int) ((double) bw * used / (double) L->sd_total);
-        int low       = L->sd_free < 2ull << 30;
-        fill(bx, 58, uw, 10, low ? RED.r : ACCENT.r, low ? RED.g : ACCENT.g, low ? RED.b : ACCENT.b);
+}
+
+static void draw_toast(int x0) {
+    if (SDL_GetTicks64() >= g_toast_until) return;
+    int w = text_w(g_small, g_toast) + 44;
+    rr_a(SCREEN_W - w - 24, SCREEN_H - FOOTER_H + 7, w, FOOTER_H - 14, (FOOTER_H - 14) / 2, g_theme.accent);
+    text(g_small, g_toast, SCREEN_W - w - 2, SCREEN_H - FOOTER_H + 12, g_theme.accent_text, w);
+    (void) x0;
+}
+
+static void draw_grid(void *c) {
+    lib_t *L = c;
+    ui_draw_background();
+    char title[64], right[96];
+    band_text(L, title, sizeof title, right, sizeof right);
+    draw_band(GRID_X - 8, SCREEN_W - GRID_X - 16, title, right);
+
+    if (g_nview == 0) {
+        int y = GRID_Y + 60;
+        text_bold(g_mid, g_nrecs ? "Nothing matches the filter" : "No recordings yet", GRID_X + 24, y, g_theme.text, 800);
+        text(g_small, g_nrecs ? "Change it with Sort, or pick Library." : "Recordings from the plugin appear here.",
+             GRID_X + 24, y + 44, g_theme.muted, 800);
     }
-    if (g_nview == 0)
-        text(g_font, g_nrecs ? "Nothing matches the filter (+ to change it)." : "No recordings yet.", GRID_X, GRID_Y + 40,
-             GREY, SCREEN_W);
-    int rows_visible  = (SCREEN_H - GRID_Y) / TILE_H + 1;
-    SDL_Rect grid_clip = {0, GRID_Y - 10, SCREEN_W, SCREEN_H - FOOTER_H - (GRID_Y - 10)};
+
+    SDL_Rect grid_clip = {RAIL_W, GRID_Y - 6, SCREEN_W - RAIL_W, SCREEN_H - FOOTER_H - (GRID_Y - 6)};
     SDL_RenderSetClipRect(g_ren, &grid_clip);
-    for (int i = L->top_row * COLS; i < g_nview && i < (L->top_row + rows_visible) * COLS; i++) {
-        int x = GRID_X + (i % COLS) * (TILE_W + 16), y = GRID_Y + (i / COLS - L->top_row) * TILE_H;
-        draw_tile(&g_recs[g_view[i]], x, y, i == L->sel, L->select_mode);
+    for (int i = L->top_row * COLS; i < g_nview && i < (L->top_row + ROWS_VIS + 1) * COLS; i++) {
+        int x = GRID_X + (i % COLS) * (TILE_W + TILE_GAP), y = GRID_Y + (i / COLS - L->top_row) * TILE_H;
+        draw_tile(&g_recs[g_view[i]], x, y, i == L->sel && !L->focus_rail, L->select_mode);
     }
     SDL_RenderSetClipRect(g_ren, NULL);
-    fill(0, SCREEN_H - FOOTER_H, SCREEN_W, FOOTER_H, 16, 17, 23);
-    fill(0, SCREEN_H - FOOTER_H, SCREEN_W, 1, 45, 48, 60);
-    int hx = GRID_X, hy = SCREEN_H - FOOTER_H + 11;
+
+    draw_footer(0); /* runs behind the column so they join seamlessly */
+    int hx = GRID_X, hy = SCREEN_H - FOOTER_H + 10;
     if (L->select_mode) {
         hx += hint(hx, hy, "A", "Select", VPAD_BUTTON_A);
         hx += hint(hx, hy, "X", "Actions", VPAD_BUTTON_X);
         hint(hx, hy, "B", "Done", VPAD_BUTTON_B);
     } else {
         hx += hint(hx, hy, "A", "Play", VPAD_BUTTON_A);
-        hx += hint(hx, hy, "X", "Details", VPAD_BUTTON_X);
+        hx += hint(hx, hy, "X", "Options", VPAD_BUTTON_X);
         hx += hint(hx, hy, "Y", "Favorite", VPAD_BUTTON_Y);
-        hx += hint(hx, hy, "+", "Sort & Filter", VPAD_BUTTON_PLUS);
         hint(hx, hy, "-", "Select", VPAD_BUTTON_MINUS);
     }
-    if (SDL_GetTicks64() < g_toast_until) {
-        int w = text_w(g_small, g_toast) + 40;
-        fill(SCREEN_W - w - GRID_X, SCREEN_H - FOOTER_H + 8, w, FOOTER_H - 16, 50, 110, 70);
-        text(g_small, g_toast, SCREEN_W - w - GRID_X + 20, SCREEN_H - FOOTER_H + 13, WHITE, w);
-    }
+    draw_toast(RAIL_W);
+    draw_header(RAIL_W - 28, "Replaii", sort_name(g_view_opts.sort));
+    draw_rail(L);
 }
 
 /* With both screens, the GamePad shows the grid (touch it) and the TV the selected recording in detail. */
 static void draw_library(void *c) {
-    if (g_scr == 0 && g_rens[1]) draw_tv_info(c);
-    else draw_grid(c);
+    lib_t *L = c;
+    if (g_scr == 0 && g_rens[1]) draw_tv_info(L);
+    else if (L->nav_sel == NAV_SETTINGS) draw_settings(L);
+    else draw_grid(L);
 }
 
+/* TV: the selected recording in detail, same language: glossy bar, band with its title, a white panel holding the
+ * framed picture and the info rows (dashed dividers), and the next few as framed pictures below. */
 static void draw_tv_info(lib_t *L) {
-    SDL_SetRenderDrawColor(g_ren, 24, 26, 34, 255);
-    SDL_RenderClear(g_ren);
-    char desc[200], count[64];
-    filter_desc(desc, sizeof desc);
-    snprintf(count, sizeof count, g_nview == g_nrecs ? "%d recordings" : "%d of %d recordings", g_nview, g_nrecs);
-    text(g_small, count, 60, 36, GREY, 500);
-    text(g_tiny, desc, 60, 66, ACCENT, 700);
-    if (L->sd_ok) {
-        char fr[24], tot[24], s[80];
-        fmt_bytes(L->sd_free, fr, sizeof fr);
-        fmt_bytes(L->sd_total, tot, sizeof tot);
-        snprintf(s, sizeof s, "SD card: %s free of %s", fr, tot);
-        text(g_tiny, s, SCREEN_W - 60 - text_w(g_tiny, s), 42, GREY, 500);
-    }
+    ui_draw_background();
+    draw_header(0, "Replaii", NULL); /* the TV has no touch: no tappable tab, no prompts */
     if (!g_nview) {
-        text(g_font, g_nrecs ? "Nothing matches the filter." : "No recordings yet.", 60, 300, GREY, SCREEN_W - 120);
+        draw_band(40, SCREEN_W - 80, g_nrecs ? "Nothing matches the filter" : "No recordings yet", NULL);
         return;
     }
     rec_t *r = &g_recs[g_view[L->sel < g_nview ? L->sel : 0]];
-    SDL_Rect big = {60, 110, 720, 405};
-    fill(big.x, big.y, big.w, big.h, 0, 0, 0);
-    SDL_Texture *bt = rec_texture(r);
-    if (bt) SDL_RenderCopy(g_ren, bt, NULL, &big);
+    char right[96], title[64];
+    band_text(L, title, sizeof title, right, sizeof right);
+    draw_band(40, SCREEN_W - 80, rec_label(r), right);
+
+    /* white panel */
+    int px = 40, py = BAND_Y + BAND_H + 16, pw = SCREEN_W - 80, ph = 410;
+    rr_a(px + 1, py + 3, pw, ph, 14, (SDL_Color) {0, 0, 0, 26});
+    rr_a(px, py, pw, ph, 14, g_theme.card);
+    int bx = px + 20, by = py + 20, bw = 648, bh = 370;
+    framed(rec_texture(r), NULL, bx, by, bw, bh);
     if (r->clip) {
-        fill(big.x + 14, big.y + 14, 70, 34, GOLD.r, GOLD.g, GOLD.b);
-        text(g_small, "Clip", big.x + 24, big.y + 18, DARK, 60);
+        rr_a(bx + 14, by + 14, 58, 28, 7, g_theme.gold);
+        text(g_tiny, "Clip", bx + 22, by + 17, (SDL_Color) {60, 40, 0, 255}, 50);
     }
-    /* markers along the bottom of the picture */
-    if (r->duration_ms)
+    if (r->duration_ms) /* markers along the bottom of the picture */
         for (uint32_t i = 0; i < r->nmarks; i++)
-            fill(big.x + (int) ((uint64_t) big.w * r->marks[i] / r->duration_ms) - 2, big.y + big.h - 14, 4, 14,
-                 GOLD.r, GOLD.g, GOLD.b);
-    int tx = 820, tw = SCREEN_W - tx - 60, y = 110;
-    text(g_font, rec_label(r), tx, y, WHITE, tw - (r->favorite ? 40 : 0));
-    if (r->favorite) star(tx + (text_w(g_font, rec_label(r)) < tw - 40 ? text_w(g_font, rec_label(r)) : tw - 40) + 24, y + 20, 14, GOLD);
-    y += 56;
-    if (r->title[0]) {
-        text(g_small, r->game, tx, y, GREY, tw);
-        y += 34;
-    }
+            fill(bx + 4 + (int) ((uint64_t) (bw - 8) * r->marks[i] / r->duration_ms) - 2, by + bh - 18, 4, 14,
+                 g_theme.gold.r, g_theme.gold.g, g_theme.gold.b);
+
+    int tx = bx + bw + 28, tw = px + pw - 24 - tx, y = by + 4;
+    text_bold(g_mid, r->title[0] ? r->game : (r->clip ? "Replay clip" : "Recording"), tx, y, g_theme.text,
+              tw - (r->favorite ? 36 : 0));
+    if (r->favorite) star(px + pw - 40, y + 16, 12, g_theme.gold);
+    y += 46;
     char line[160], a[24], b[24], date[48];
     struct tm *tm = gmtime(&r->mtime);
     strftime(date, sizeof date, "%Y-%m-%d  %H:%M", tm);
     fmt_time(r->duration_ms, a, sizeof a);
     fmt_bytes(r->bytes, b, sizeof b);
-#define ROW(label, ...)                                        \
-    do {                                                       \
-        snprintf(line, sizeof line, __VA_ARGS__);              \
-        text(g_tiny, label, tx, y + 8, GREY, 150);             \
-        text(g_small, line, tx + 120, y + 4, WHITE, tw - 120); \
-        y += 38;                                               \
+#define ROW(label, ...)                                                    \
+    do {                                                                   \
+        snprintf(line, sizeof line, __VA_ARGS__);                          \
+        dashed_h(tx, y, tw, g_theme.border);                               \
+        text(g_tiny, label, tx, y + 9, g_theme.muted, 120);                \
+        text(g_small, line, tx + 120, y + 6, g_theme.text, tw - 120);      \
+        y += 38;                                                           \
     } while (0)
-    y += 10;
     ROW("Date", "%s", date);
     ROW("Length", "%s", a);
     ROW("Size", "%s", b);
-    ROW("Type", "%s", r->clip ? "Replay clip" : "Recording");
-    ROW("TV", "%ux%u", r->tv_w, r->tv_h);
-    if (r->gp_w) ROW("GamePad", "%ux%u", r->gp_w, r->gp_h);
+    if (r->gp_w) ROW("Screens", "%ux%u  +  %ux%u", r->tv_w, r->tv_h, r->gp_w, r->gp_h);
+    else ROW("Screens", "TV %ux%u", r->tv_w, r->tv_h);
     ROW("Quality", "%s", codec_name(r->codec));
     ROW("Markers", "%u", r->nmarks);
     ROW("Tags", "%s", r->tags[0] ? r->tags : "None");
 #undef ROW
-    /* the next few in the list, small, under the picture */
-    int sx = 60, sy = 540;
-    text(g_tiny, "Up next", sx, sy, GREY, 200);
+
+    /* up next: framed pictures */
+    int sy = py + ph + 16;
+    text_bold(g_tiny, "Up next", 44, sy, g_theme.muted, 200);
     for (int i = 1; i <= 4 && L->sel + i < g_nview; i++) {
         rec_t *n = &g_recs[g_view[L->sel + i]];
-        SDL_Texture *ntx = rec_texture(n);
-        SDL_Rect d = {sx + (i - 1) * 300, sy + 30, 280, 112};
-        SDL_Rect src = {0, 22, THUMB_W, 136}; /* a wide crop */
-        fill(d.x, d.y, d.w, d.h, 0, 0, 0);
-        if (ntx) SDL_RenderCopy(g_ren, ntx, &src, &d);
-        fill_a(d.x, d.y + d.h - 30, d.w, 30, 0, 0, 0, 170);
-        text(g_tiny, rec_label(n), d.x + 8, d.y + d.h - 27, WHITE, d.w - 16);
+        int dx = 150 + (i - 1) * 250, tw = 192, th = 108; /* 16:9 picture with a one-line title under it */
+        framed(rec_texture(n), NULL, dx, sy - 6, tw, th);
+        char t[96];
+        fit_ellipsis(g_tiny, rec_label(n), t, sizeof t, tw - 4);
+        text(g_tiny, t, dx + 2, sy + th - 2, g_theme.text, tw);
     }
-    if (SDL_GetTicks64() < g_toast_until) {
-        int w = text_w(g_small, g_toast) + 40;
-        fill(SCREEN_W - w - 60, SCREEN_H - 70, w, 44, 50, 110, 70);
-        text(g_small, g_toast, SCREEN_W - w - 40, SCREEN_H - 64, WHITE, w);
-    }
+}
+
+/* Close (the column's bottom button): back to the Wii U Menu, the way HOME > Close would. */
+#ifdef __WIIU__
+#include <sysapp/launch.h>
+#endif
+static void app_close(void) {
+#ifdef __WIIU__
+    vlog("close button");
+    SYSLaunchMenu(); /* the system then asks the app to quit (SDL_QUIT), and the normal exit runs */
+#else
+    g_quit = 1;
+#endif
 }
 
 static void refresh_sd(void) { s_lib.sd_ok = sd_space(&s_lib.sd_free, &s_lib.sd_total); }
@@ -286,41 +482,11 @@ typedef struct {
     rec_t *r;
 } details_t;
 
+/* Under the Options dialog: the library itself (the TV already shows the recording's details; a second panel on the
+ * GamePad only got in the dialog's way). */
 static void draw_details(void *c) {
-    details_t *d = c;
-    rec_t *r     = d->r;
+    (void) c;
     draw_library(&s_lib);
-    fill_a(0, 0, SCREEN_W, SCREEN_H, 0, 0, 0, 150);
-    int x = 80, y = 70, w = SCREEN_W - 160;
-    fill(x, y, w, 300, 34, 37, 48);
-    fill(x, y, w, 2, ACCENT.r, ACCENT.g, ACCENT.b);
-    SDL_Texture *dtx = rec_texture(r);
-    if (dtx) {
-        SDL_Rect dst = {x + 24, y + 24, 400, 225};
-        SDL_RenderCopy(g_ren, dtx, NULL, &dst);
-    }
-    int tx = x + 450;
-    text(g_font, rec_label(r), tx, y + 20, WHITE, w - 480);
-    if (r->favorite) star(tx + text_w(g_font, rec_label(r)) + 24, y + 40, 14, GOLD);
-    char line[200], a[32], b[32], date[40];
-    struct tm *tm = gmtime(&r->mtime);
-    strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
-    int ly = y + 74;
-#define INFO(...)                                         \
-    do {                                                  \
-        snprintf(line, sizeof line, __VA_ARGS__);         \
-        text(g_small, line, tx, ly, GREY, w - 480);       \
-        ly += 30;                                         \
-    } while (0)
-    INFO("%s  |  %s", r->game, r->clip ? "Replay clip" : "Recording");
-    fmt_time(r->duration_ms, a, sizeof a);
-    fmt_bytes(r->bytes, b, sizeof b);
-    INFO("%s  |  %s  |  %s", date, a, b);
-    if (r->gp_w) INFO("TV %ux%u, GamePad %ux%u  |  %s", r->tv_w, r->tv_h, r->gp_w, r->gp_h, codec_name(r->codec));
-    else INFO("TV %ux%u  |  %s", r->tv_w, r->tv_h, codec_name(r->codec));
-    INFO("Tags: %s", r->tags[0] ? r->tags : "none");
-    INFO("Markers: %u", r->nmarks);
-#undef INFO
 }
 
 static void edit_title(rec_t *r, void (*under)(void *), void *ctx) {
@@ -533,10 +699,15 @@ int main(int argc, char **argv) {
 #else
     const Uint32 tv_flag = 0, gp_flag = 0; /* Mac preview: two desktop windows */
 #endif
-    SDL_Window *win  = SDL_CreateWindow("Recorder Viewer (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
+    SDL_Window *win  = SDL_CreateWindow("Replaii (TV)", 0, 0, SCREEN_W, SCREEN_H, tv_flag);
     ulog("tv window %p", (void *) win);
-    SDL_Window *gwin = SDL_CreateWindow("Recorder Viewer (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                        854, 480, gp_flag);
+#ifdef __WIIU__
+    int gp_w = 854, gp_h = 480;
+#else /* Mac preview captures (VIEWER_SHOT) render the GamePad unscaled: the software renderer drops 1 px rows */
+    int gp_w = getenv("VIEWER_SHOT") ? SCREEN_W : 854, gp_h = getenv("VIEWER_SHOT") ? SCREEN_H : 480;
+#endif
+    SDL_Window *gwin = SDL_CreateWindow("Replaii (GamePad)", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                        gp_w, gp_h, gp_flag);
     ulog("gamepad window %p", (void *) gwin);
     g_rens[0] = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     g_rens[1] = gwin ? SDL_CreateRenderer(gwin, -1, SDL_RENDERER_ACCELERATED) : NULL; /* one vsync wait per loop */
@@ -547,11 +718,14 @@ int main(int argc, char **argv) {
     uint32_t font_size = 0;
     OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &font_data, &font_size);
     g_font  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 34);
+    g_mid   = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 28);
     g_small = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 24);
     g_tiny  = TTF_OpenFontRW(SDL_RWFromConstMem(font_data, font_size), 1, 20);
     ulog("fonts %p %p %p (%u bytes)", (void *) g_font, (void *) g_small, (void *) g_tiny, font_size);
     ACPInitialize();
     ulog("acp ok");
+    theme_load();
+    ui_init();
     draw_progress(0, 0, 0); /* something on screen before anything slow */
     vlog("viewer %s start; renderers tv=%p gamepad=%p fonts %p %p %p", VIEWER_VERSION, (void *) g_rens[0],
          (void *) g_rens[1], (void *) g_font, (void *) g_small, (void *) g_tiny);
@@ -581,33 +755,79 @@ int main(int argc, char **argv) {
         lib_t *L   = &s_lib;
         if (in.touched && !in.tap && L->drag_y0 >= 0) { /* drag to scroll a row at a time */
             int dy = in.ty - L->drag_y0;
-            if (dy <= -TILE_H / 2 && (L->top_row + 2) * COLS < g_nview) L->top_row++, L->sel += COLS, L->drag_y0 = in.ty;
+            if (dy <= -TILE_H / 2 && (L->top_row + ROWS_VIS) * COLS < g_nview) L->top_row++, L->sel += COLS, L->drag_y0 = in.ty;
             if (dy >= TILE_H / 2 && L->top_row > 0) L->top_row--, L->sel -= COLS, L->drag_y0 = in.ty;
         }
         L->drag_y0 = in.touched ? (in.tap ? in.ty : L->drag_y0) : -1;
-        if (t & VPAD_BUTTON_RIGHT) L->sel++;
-        if (t & VPAD_BUTTON_LEFT) L->sel--;
-        if (t & VPAD_BUTTON_DOWN) L->sel += COLS;
-        if (t & VPAD_BUTTON_UP) L->sel -= COLS;
+        /* --- nav rail touch (GamePad) --- */
+        if (in.tap && in.tx < RAIL_W && in.ty >= SCREEN_H - CLOSE_H) { /* Close */
+            app_close();
+        } else if (in.tap && in.tx < RAIL_W) {
+            int nav = in.ty / NAV_H;
+            if (nav >= NAV_COUNT) nav = -1;
+            if (nav == NAV_LIBRARY) { L->nav_sel = NAV_LIBRARY; L->focus_rail = 0; g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); }
+            else if (nav == NAV_CLIPS) { L->nav_sel = NAV_CLIPS; L->focus_rail = 0; g_view_opts.kind = KIND_CLIPS; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); }
+            else if (nav == NAV_FAVORITES) { L->nav_sel = NAV_FAVORITES; L->focus_rail = 0; g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 1; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); }
+            else if (nav == NAV_SETTINGS) { L->nav_sel = NAV_SETTINGS; L->focus_rail = 0; ui_flash(); }
+        }
+
+        if (L->nav_sel == NAV_SETTINGS) {
+            if (L->focus_rail) {
+                if (t & VPAD_BUTTON_DOWN) L->nav_sel = (L->nav_sel + 1) % NAV_COUNT;
+                if (t & VPAD_BUTTON_UP) L->nav_sel = (L->nav_sel + NAV_COUNT - 1) % NAV_COUNT;
+                if (t & VPAD_BUTTON_RIGHT) L->focus_rail = 0;
+                if (t & VPAD_BUTTON_A) { /* activate nav */
+                    if (L->nav_sel != NAV_SETTINGS) { L->focus_rail = 0; }
+                }
+            } else {
+                if ((t & VPAD_BUTTON_A) || (t & VPAD_BUTTON_LEFT) || (t & VPAD_BUTTON_RIGHT)) {
+                    if (t & VPAD_BUTTON_LEFT) { L->focus_rail = 1; }
+                    else { theme_set(!g_theme.dark); theme_save(); ui_toast(g_theme.dark ? "Dark theme" : "Light theme"); }
+                }
+                if (t & VPAD_BUTTON_B) { L->nav_sel = NAV_LIBRARY; L->focus_rail = 0; }
+            }
+            if (g_quit) break;
+            present_both(draw_library, L);
+            continue;
+        }
+
+        /* focus movement between rail and grid */
+        if (L->focus_rail) {
+            if (t & VPAD_BUTTON_DOWN) L->nav_sel = (L->nav_sel + 1) % NAV_COUNT;
+            if (t & VPAD_BUTTON_UP) L->nav_sel = (L->nav_sel + NAV_COUNT - 1) % NAV_COUNT;
+            if (t & (VPAD_BUTTON_RIGHT | VPAD_BUTTON_A)) {
+                if (t & VPAD_BUTTON_A) {
+                    if (L->nav_sel == NAV_LIBRARY) { g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
+                    else if (L->nav_sel == NAV_CLIPS) { g_view_opts.kind = KIND_CLIPS; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
+                    else if (L->nav_sel == NAV_FAVORITES) { g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 1; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
+                    else if (L->nav_sel == NAV_SETTINGS) { L->focus_rail = 0; ui_flash(); }
+                } else { L->focus_rail = 0; }
+            }
+            if (t & VPAD_BUTTON_B) { L->focus_rail = 0; }
+        } else {
+            if ((t & VPAD_BUTTON_LEFT) && (L->sel % COLS == 0)) { L->focus_rail = 1; t &= ~VPAD_BUTTON_LEFT; }
+            if (t & VPAD_BUTTON_RIGHT) L->sel++;
+            if (t & VPAD_BUTTON_LEFT) L->sel--;
+            if (t & VPAD_BUTTON_DOWN) L->sel += COLS;
+            if (t & VPAD_BUTTON_UP) L->sel -= COLS;
+        }
         if (L->sel >= g_nview) L->sel = g_nview - 1;
         if (L->sel < 0) L->sel = 0;
-        if (in.tap && in.ty >= GRID_Y - 10 && in.ty < SCREEN_H - FOOTER_H) { /* tap a tile: select, tap again: open */
-            int col = (in.tx - GRID_X) / (TILE_W + 16), row = (in.ty - GRID_Y) / TILE_H;
+        if (in.tap && in.tx >= GRID_X && in.ty >= GRID_Y - 10 && in.ty < SCREEN_H - FOOTER_H) { /* tap a tile */
+            int col = (in.tx - GRID_X) / (TILE_W + TILE_GAP), row = (in.ty - GRID_Y) / TILE_H;
             int idx = (L->top_row + row) * COLS + col;
-            if (col >= 0 && col < COLS && in.tx >= GRID_X && idx >= 0 && idx < g_nview) {
+            if (col >= 0 && col < COLS && idx >= 0 && idx < g_nview) {
+                L->focus_rail = 0;
                 if (idx == L->sel) t |= VPAD_BUTTON_A;
                 else L->sel = idx;
             }
         }
         rec_t *cur = g_nview ? &g_recs[g_view[L->sel]] : NULL;
         if (L->select_mode) {
-            if ((t & VPAD_BUTTON_A) && cur) cur->selected = !cur->selected;
+            if ((t & VPAD_BUTTON_A) && cur && !L->focus_rail) cur->selected = !cur->selected;
             if (t & VPAD_BUTTON_X) selection_actions();
-            if (t & (VPAD_BUTTON_B | VPAD_BUTTON_MINUS)) {
-                L->select_mode = 0;
-                clear_selection();
-            }
-        } else {
+            if (t & (VPAD_BUTTON_B | VPAD_BUTTON_MINUS)) { L->select_mode = 0; clear_selection(); }
+        } else if (!L->focus_rail) {
             if ((t & VPAD_BUTTON_A) && cur) play_recording(cur);
             if ((t & VPAD_BUTTON_X) && cur) details(cur);
             if ((t & VPAD_BUTTON_Y) && cur) toggle_favorite(cur);
@@ -618,14 +838,21 @@ int main(int argc, char **argv) {
         if (L->sel >= g_nview) L->sel = g_nview ? g_nview - 1 : 0;
         int row = L->sel / COLS;
         if (row < L->top_row) L->top_row = row;
-        if (row > L->top_row + 1) L->top_row = row - 1;
+        if (row > L->top_row + ROWS_VIS - 1) L->top_row = row - ROWS_VIS + 1;
 #ifndef __WIIU__
         /* Mac preview: VIEWER_SHOT=file.bmp saves the library screen and exits (VIEWER_DETAILS=1: details panel). */
         const char *shot = getenv("VIEWER_SHOT");
-        if (shot && ++frames == 10) { /* saves <shot>.tv.bmp and <shot>.gamepad.bmp */
+        int video = getenv("VIEWER_VIDEO") ? atoi(getenv("VIEWER_VIDEO")) : 0; /* frames to save as a sequence */
+        if (shot && getenv("VIEWER_RAIL")) L->focus_rail = 1, L->nav_sel = atoi(getenv("VIEWER_RAIL"));
+        if (shot && ++frames >= 10) { /* saves <shot>.tv.bmp and <shot>.gamepad.bmp */
             for (int sc = 0; sc < 2; sc++) {
                 use_screen(sc);
-                if (getenv("VIEWER_DETAILS") && cur) {
+                if (getenv("VIEWER_LOADING")) {
+                    scan_progress_t v = {40, 100, 3, SDL_GetTicks64() - 6000};
+                    draw_progress_cb(&v);
+                } else if (getenv("VIEWER_MENU")) {
+                    ui_draw_menu_preview(atoi(getenv("VIEWER_MENU")), draw_library, L);
+                } else if (getenv("VIEWER_DETAILS") && cur) {
                     details_t d = {cur};
                     draw_details(&d);
                 } else {
@@ -636,16 +863,33 @@ int main(int argc, char **argv) {
                 SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, lw, lh, 32, SDL_PIXELFORMAT_ARGB8888);
                 SDL_RenderReadPixels(g_ren, NULL, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch);
                 char path[512];
-                snprintf(path, sizeof path, "%s.%s.bmp", shot, sc ? "gamepad" : "tv");
+                if (video) snprintf(path, sizeof path, "%s.%s.%04d.bmp", shot, sc ? "gamepad" : "tv", frames - 10);
+                else snprintf(path, sizeof path, "%s.%s.bmp", shot, sc ? "gamepad" : "tv");
                 SDL_SaveBMP(sf, path);
                 SDL_FreeSurface(sf);
             }
-            break;
+            if (frames - 10 + 1 >= video) break;
         }
 #endif
         present_both(draw_library, L);
         static int drawn;
         if (++drawn == 1 || drawn == 120) vlog("library frame %d drawn", drawn);
+        /* frame rate and where the time goes, over the first 300 frames after the first */
+        extern Uint64 g_bg_ticks, g_bg_tiles, g_draw_ticks[2], g_present_ticks[2];
+        static Uint64 t0;
+        if (drawn == 1) t0 = SDL_GetTicks64(), g_bg_ticks = g_bg_tiles = 0, g_draw_ticks[0] = g_draw_ticks[1] = g_present_ticks[0] = g_present_ticks[1] = 0;
+        else if (drawn == 301) { /* once per launch */
+            Uint64 ms = SDL_GetTicks64() - t0;
+            vlog("library: 300 frames in %llu ms (%.1f fps); shimmer %llu ms, %llu tiles", (unsigned long long) ms,
+                 300000.0 / (double) (ms ? ms : 1), (unsigned long long) (g_bg_ticks * 1000 / SDL_GetPerformanceFrequency()),
+                 (unsigned long long) g_bg_tiles);
+            Uint64 f = SDL_GetPerformanceFrequency() / 1000;
+            vlog("library: draw gp %llu tv %llu ms, present gp %llu tv %llu ms", (unsigned long long) (g_draw_ticks[1] / f),
+                 (unsigned long long) (g_draw_ticks[0] / f), (unsigned long long) (g_present_ticks[1] / f),
+                 (unsigned long long) (g_present_ticks[0] / f));
+            t0 = SDL_GetTicks64(), g_bg_ticks = g_bg_tiles = 0;
+            g_draw_ticks[0] = g_draw_ticks[1] = g_present_ticks[0] = g_present_ticks[1] = 0;
+        }
     }
 
     vlog("exit (quit=%d background=%d)", g_quit, g_background);
@@ -663,8 +907,10 @@ int main(int argc, char **argv) {
     if (gwin) SDL_DestroyWindow(gwin);
     if (win) SDL_DestroyWindow(win);
     ulog("exit: windows destroyed");
+    ui_icon_shutdown();
     TTF_CloseFont(g_tiny);
     TTF_CloseFont(g_small);
+    TTF_CloseFont(g_mid);
     TTF_CloseFont(g_font);
     ACPFinalize();
     TTF_Quit();

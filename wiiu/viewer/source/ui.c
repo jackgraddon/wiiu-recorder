@@ -17,13 +17,16 @@
 
 SDL_Renderer *g_rens[2], *g_ren;
 int g_scr;
-TTF_Font *g_font, *g_small, *g_tiny;
+TTF_Font *g_font, *g_mid, *g_small, *g_tiny;
 volatile int g_quit;
 char g_toast[96];
 uint64_t g_toast_until;
 
-const SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK = {20, 20, 28, 255},
-                ACCENT = {90, 160, 255, 255}, GOLD = {240, 190, 50, 255}, RED = {235, 90, 80, 255};
+theme_t g_theme;
+SDL_Color WHITE = {240, 240, 245, 255}, GREY = {150, 155, 170, 255}, DARK = {20, 20, 28, 255},
+          ACCENT = {228, 75, 75, 255}, GOLD = {240, 190, 50, 255}, RED = {235, 90, 80, 255};
+
+static SDL_Texture *s_bg_tex[2]; /* baked background pattern per renderer */
 
 /* ---- debug log ------------------------------------------------------------------------------------------------
  * sd:/wiiu-recorder/.viewer/viewer.log: every system event (background/foreground, window, quit), screen changes and
@@ -129,16 +132,71 @@ void use_screen(int i) {
     g_ren = g_rens[i];
 }
 
+/* Rendered text is cached per screen: making a texture from TTF output each frame (twice for bold or shadowed text)
+ * was most of the frame time on the Wii U. Entries unused for a while are reused, least recently used first. */
+#define TEXT_CACHE 256
+typedef struct {
+    TTF_Font *font;
+    uint32_t hash, rgba;
+    char str[96];
+    SDL_Texture *tex;
+    int w, h;
+    uint64_t used;
+} text_entry_t;
+static text_entry_t s_text_cache[2][TEXT_CACHE];
+static uint64_t s_text_frame;
+
+static SDL_Texture *text_tex(TTF_Font *font, const char *str, SDL_Color c, int *w, int *h) {
+    uint32_t hash = 2166136261u, rgba = (uint32_t) c.r << 24 | c.g << 16 | c.b << 8 | c.a;
+    for (const char *p = str; *p; p++) hash = (hash ^ (uint8_t) *p) * 16777619u;
+    int cacheable = strlen(str) < sizeof s_text_cache[0][0].str;
+    text_entry_t *cache = s_text_cache[g_scr], *lru = &cache[0];
+    if (cacheable)
+        for (int i = 0; i < TEXT_CACHE; i++) {
+            text_entry_t *e = &cache[i];
+            if (e->tex && e->hash == hash && e->font == font && e->rgba == rgba && !strcmp(e->str, str)) {
+                e->used = s_text_frame;
+                *w = e->w, *h = e->h;
+                return e->tex;
+            }
+            if (!e->tex || (lru->tex && e->used < lru->used)) lru = e;
+        }
+    SDL_Surface *s = TTF_RenderUTF8_Blended(font, str, c);
+    if (!s) return NULL;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(g_ren, s);
+    *w = s->w, *h = s->h;
+    SDL_FreeSurface(s);
+    if (!t || !cacheable) return t;
+    if (lru->tex) SDL_DestroyTexture(lru->tex);
+    *lru = (text_entry_t) {font, hash, rgba, "", t, *w, *h, s_text_frame};
+    snprintf(lru->str, sizeof lru->str, "%s", str);
+    return t;
+}
+
+/* Called once per frame (present_both), to age the text cache. */
+void text_cache_tick(void) { s_text_frame++; }
+
 void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w) {
     if (!str || !str[0] || max_w <= 0) return;
-    SDL_Surface *s = TTF_RenderUTF8_Blended(font, str, c);
-    if (!s) return;
-    SDL_Texture *t = SDL_CreateTextureFromSurface(g_ren, s);
-    int w          = s->w < max_w ? s->w : max_w;
-    SDL_Rect src = {0, 0, w, s->h}, dst = {x, y, w, s->h};
+    int tw = 0, th = 0, cacheable = strlen(str) < sizeof s_text_cache[0][0].str;
+    SDL_Texture *t = text_tex(font, str, c, &tw, &th);
+    if (!t) return;
+    int w = tw < max_w ? tw : max_w;
+    SDL_Rect src = {0, 0, w, th}, dst = {x, y, w, th};
     SDL_RenderCopy(g_ren, t, &src, &dst);
-    SDL_DestroyTexture(t);
-    SDL_FreeSurface(s);
+    if (!cacheable) SDL_DestroyTexture(t);
+}
+
+/* The system font has one weight; system apps' titles are heavier, so draw twice, 1 px apart. */
+void text_bold(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w) {
+    text(font, str, x, y, c, max_w);
+    text(font, str, x + 1, y, c, max_w);
+}
+
+/* White text on colour bars gets a soft dark shadow, as in the system apps' headers. */
+void text_shadow(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w) {
+    text(font, str, x + 1, y + 2, (SDL_Color) {0, 0, 0, 70}, max_w);
+    text(font, str, x, y, c, max_w);
 }
 
 int text_w(TTF_Font *font, const char *str) {
@@ -158,14 +216,14 @@ void fill_a(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t
 
 /* Filled polygon by scanlines (even-odd), drawn with plain rectangles. v0.5 used SDL_RenderGeometry for the round
  * button icons and the star; the Wii U renderer hung on launch with it, so shapes are rows of rectangles now. */
-static void fill_poly(const float *px, const float *py, int n, SDL_Color c) {
+static void fill_poly_c(const float *px, const float *py, int n, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     float ymin = py[0], ymax = py[0];
     for (int i = 1; i < n; i++) {
         if (py[i] < ymin) ymin = py[i];
         if (py[i] > ymax) ymax = py[i];
     }
-    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+    SDL_SetRenderDrawBlendMode(g_ren, a == 255 ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, r, g, b, a);
     for (int y = (int) ymin; y <= (int) ymax; y++) {
         float yc = y + 0.5f, xs[16];
         int k = 0;
@@ -179,13 +237,34 @@ static void fill_poly(const float *px, const float *py, int n, SDL_Color c) {
                 xs[j] = xs[j - 1], xs[j - 1] = t;
             }
         for (int i = 0; i + 1 < k; i += 2) {
-            SDL_Rect r = {(int) (xs[i] + 0.5f), y, (int) (xs[i + 1] + 0.5f) - (int) (xs[i] + 0.5f), 1};
-            if (r.w > 0) SDL_RenderFillRect(g_ren, &r);
+            SDL_Rect rrct = {(int) (xs[i] + 0.5f), y, (int) (xs[i + 1] + 0.5f) - (int) (xs[i] + 0.5f), 1};
+            if (rrct.w > 0) SDL_RenderFillRect(g_ren, &rrct);
         }
     }
 }
 
+static void fill_poly(const float *px, const float *py, int n, SDL_Color c) {
+    fill_poly_c(px, py, n, c.r, c.g, c.b, c.a);
+}
+
 /* A five-pointed star (favorites), drawn so it doesn't depend on the font having a glyph. */
+/* A thick X (the Close button). */
+void cross(int cx, int cy, int size, int thick, SDL_Color c) {
+    float h = size / 2.0f, t = thick / 2.0f;
+    float ax[4] = {cx - h - t, cx - h + t, cx + h + t, cx + h - t}, ay[4] = {cy - h + t, cy - h - t, cy + h - t, cy + h + t};
+    float bx[4] = {cx + h - t, cx + h + t, cx - h + t, cx - h - t}, by[4] = {cy - h - t, cy - h + t, cy + h + t, cy + h - t};
+    fill_poly_c(ax, ay, 4, c.r, c.g, c.b, c.a);
+    fill_poly_c(bx, by, 4, c.r, c.g, c.b, c.a);
+}
+
+/* A grey pill badge with white text (counts, lengths), as under Miiverse's community names. Returns its width. */
+int pill(int x, int y, const char *label, SDL_Color bg, SDL_Color fg) {
+    int w = text_w(g_tiny, label) + 28, h = 28;
+    rr_a(x, y, w, h, h / 2, bg);
+    text(g_tiny, label, x + 14, y + (h - TTF_FontHeight(g_tiny)) / 2, fg, w);
+    return w;
+}
+
 void star(int cx, int cy, int r, SDL_Color c) {
     float px[10], py[10];
     for (int i = 0; i < 10; i++) {
@@ -225,9 +304,9 @@ void hit_add(int x, int y, int w, int h, uint32_t mask) {
     if (g_scr == 1 && s_nhits_new < 32) s_hits_new[s_nhits_new++] = (hit_t) {{x, y, w, h}, mask};
 }
 
-static void circle(int cx, int cy, int r, SDL_Color c) {
-    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+static void circle_c(int cx, int cy, int r, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+    SDL_SetRenderDrawBlendMode(g_ren, ca == 255 ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, cr, cg, cb, ca);
     for (int dy = -r; dy < r; dy++) { /* one rectangle per row */
         float yc = dy + 0.5f;
         int hw   = (int) (sqrtf((float) (r * r) - yc * yc) + 0.5f);
@@ -236,19 +315,317 @@ static void circle(int cx, int cy, int r, SDL_Color c) {
     }
 }
 
+static void circle(int cx, int cy, int r, SDL_Color c) { circle_c(cx, cy, r, c.r, c.g, c.b, c.a); }
+/* One anti-aliased white disc per screen, drawn tinted for circles and for the corners of rounded rects: a single
+ * texture copy instead of one fill per scanline, and smooth edges like the system apps' (they draw these from
+ * images too). */
+#define CIRC 256
+static SDL_Texture *s_circ[2];
+static void make_circle(int i) {
+    if (s_circ[i] || !g_rens[i]) return;
+    SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, CIRC, CIRC, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!sf) return;
+    float r = CIRC / 2.0f;
+    for (int y = 0; y < CIRC; y++) {
+        uint8_t *row = (uint8_t *) sf->pixels + y * sf->pitch;
+        for (int x = 0; x < CIRC; x++) {
+            int n = 0; /* 4x4 supersampling */
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    float dx = x + (sx + 0.5f) / 4 - r, dy = y + (sy + 0.5f) / 4 - r;
+                    n += dx * dx + dy * dy <= r * r;
+                }
+            row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = 255;
+            row[x * 4 + 3] = (uint8_t) (n * 255 / 16);
+        }
+    }
+    s_circ[i] = SDL_CreateTextureFromSurface(g_rens[i], sf);
+    SDL_FreeSurface(sf);
+    if (s_circ[i]) SDL_SetTextureBlendMode(s_circ[i], SDL_BLENDMODE_BLEND);
+}
+
+/* the disc for whichever renderer is current (bake_bg switches g_ren without g_scr) */
+static SDL_Texture *circ_tex(void) { return g_ren == g_rens[1] ? s_circ[1] : g_ren == g_rens[0] ? s_circ[0] : NULL; }
+
+static int circ_copy(const SDL_Rect *src, const SDL_Rect *dst, SDL_Color c) {
+    SDL_Texture *t = circ_tex();
+    if (!t) return 0;
+    SDL_SetTextureColorMod(t, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(t, c.a);
+    SDL_RenderCopy(g_ren, t, src, dst);
+    return 1;
+}
+
+void fill_circle(int cx, int cy, int r, SDL_Color c) {
+    SDL_Rect d = {cx - r, cy - r, 2 * r, 2 * r};
+    if (!circ_copy(NULL, &d, c)) circle(cx, cy, r, c);
+}
+void fill_tri(float x1, float y1, float x2, float y2, float x3, float y3, SDL_Color c) {
+    float px[3] = {x1, x2, x3}, py[3] = {y1, y2, y3};
+    fill_poly(px, py, 3, c);
+}
+
+/* ---- theme ---------------------------------------------------------------------------------------------------- */
+static SDL_Color rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { return (SDL_Color) {r, g, b, a}; }
+
+static void theme_apply(int dark) {
+    g_theme.dark = dark;
+    if (dark) {
+        g_theme.page = rgba(24, 26, 34, 255);
+        g_theme.pattern = rgba(32, 35, 45, 255);
+        g_theme.card = rgba(36, 40, 52, 255);
+        g_theme.card_alt = rgba(46, 50, 64, 255);
+        g_theme.border = rgba(64, 70, 86, 255);
+        g_theme.text = rgba(240, 240, 245, 255);
+        g_theme.muted = rgba(156, 162, 178, 255);
+        g_theme.faint = rgba(110, 116, 132, 255);
+        g_theme.band = rgba(18, 20, 28, 255);
+        g_theme.band_text = rgba(240, 240, 245, 255);
+        g_theme.overlay = rgba(0, 0, 0, 160);
+    } else {
+        /* Wii U system apps: a pale grey page with faint lighter rounded squares, white panels, dark grey
+         * (not black) text, mid grey secondary text and pills. */
+        g_theme.page = rgba(232, 232, 232, 255);
+        g_theme.pattern = rgba(242, 242, 242, 255);
+        g_theme.card = rgba(255, 255, 255, 255);
+        g_theme.card_alt = rgba(250, 250, 250, 255);
+        g_theme.border = rgba(204, 204, 204, 255);
+        g_theme.text = rgba(50, 50, 50, 255);
+        g_theme.muted = rgba(136, 136, 136, 255);
+        g_theme.faint = rgba(178, 178, 178, 255);
+        g_theme.band = rgba(58, 58, 62, 255);
+        g_theme.band_text = rgba(245, 245, 245, 255);
+        g_theme.overlay = rgba(30, 30, 34, 110);
+    }
+    g_theme.accent = rgba(228, 75, 75, 255);
+    g_theme.accent_hi = rgba(248, 116, 108, 255);
+    g_theme.accent_lo = rgba(186, 46, 46, 255);
+    g_theme.accent_text = rgba(255, 255, 255, 255);
+    g_theme.danger = rgba(196, 44, 44, 255);
+    g_theme.gold = rgba(240, 190, 50, 255);
+    /* keep legacy names working for untouched call sites */
+    WHITE = g_theme.text;
+    GREY = g_theme.muted;
+    DARK = dark ? rgba(20, 20, 28, 255) : rgba(34, 34, 38, 255);
+    ACCENT = g_theme.accent;
+    GOLD = g_theme.gold;
+    RED = g_theme.danger;
+}
+
+static SDL_Texture *s_tile_tex[2];
+Uint64 g_bg_ticks, g_bg_tiles; /* time and copies spent on the background shimmer (logged by the library) */
+static void bake_bg(void) {
+    for (int i = 0; i < 2; i++) {
+        if (!g_rens[i]) continue;
+        make_circle(i);
+        if (s_bg_tex[i]) { SDL_DestroyTexture(s_bg_tex[i]); s_bg_tex[i] = NULL; }
+        SDL_RendererInfo info;
+        int can_target = SDL_GetRendererInfo(g_rens[i], &info) == 0 && (info.flags & SDL_RENDERER_TARGETTEXTURE);
+        if (!can_target) continue;
+        s_bg_tex[i] = SDL_CreateTexture(g_rens[i], SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+        if (!s_bg_tex[i]) continue;
+        SDL_SetTextureBlendMode(s_bg_tex[i], SDL_BLENDMODE_NONE);
+        SDL_Texture *prev = SDL_GetRenderTarget(g_rens[i]);
+        if (SDL_SetRenderTarget(g_rens[i], s_bg_tex[i]) != 0) { SDL_DestroyTexture(s_bg_tex[i]); s_bg_tex[i] = NULL; continue; }
+        SDL_SetRenderDrawBlendMode(g_rens[i], SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(g_rens[i], g_theme.page.r, g_theme.page.g, g_theme.page.b, 255);
+        SDL_RenderClear(g_rens[i]);
+        /* Wii U system-app page: large, faint rounded squares on alternate cells of a 64 px grid */
+        SDL_Renderer *was = g_ren;
+        g_ren = g_rens[i];
+        for (int y = 0, row = 0; y < SCREEN_H; y += 64, row++)
+            for (int x = (row % 2) * 64; x < SCREEN_W; x += 128) rr_a(x + 4, y + 4, 56, 56, 12, g_theme.pattern);
+        g_ren = was;
+        SDL_SetRenderTarget(g_rens[i], prev);
+        /* one white tile, drawn faintly over the pattern each frame to make the squares shimmer */
+        if (s_tile_tex[i]) { SDL_DestroyTexture(s_tile_tex[i]); s_tile_tex[i] = NULL; }
+        s_tile_tex[i] = SDL_CreateTexture(g_rens[i], SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 56, 56);
+        if (s_tile_tex[i] && SDL_SetRenderTarget(g_rens[i], s_tile_tex[i]) == 0) {
+            SDL_SetRenderDrawBlendMode(g_rens[i], SDL_BLENDMODE_NONE);
+            SDL_SetRenderDrawColor(g_rens[i], 255, 255, 255, 0);
+            SDL_RenderClear(g_rens[i]);
+            g_ren = g_rens[i];
+            rr_a(0, 0, 56, 56, 12, (SDL_Color) {255, 255, 255, 255});
+            g_ren = was;
+            SDL_SetRenderTarget(g_rens[i], prev);
+            SDL_SetTextureBlendMode(s_tile_tex[i], SDL_BLENDMODE_BLEND);
+        }
+    }
+}
+
+void theme_set(int dark) {
+    theme_apply(dark ? 1 : 0);
+    bake_bg();
+}
+
+int theme_is_dark(void) { return g_theme.dark; }
+
+void theme_load(void) {
+    int dark = 0;
+    FILE *f = fopen(ROOT "/.viewer/settings.txt", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof line, f)) {
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *v = eq + 1;
+            v[strcspn(v, "\r\n")] = 0;
+            if (!strcmp(line, "theme")) dark = !strcmp(v, "dark");
+        }
+        fclose(f);
+    }
+    theme_set(dark);
+}
+
+void theme_save(void) {
+    mkdir(ROOT "/.viewer", 0777);
+    char tmp[200], path[192];
+    snprintf(path, sizeof path, "%s/.viewer/settings.txt", ROOT);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "theme=%s\n", g_theme.dark ? "dark" : "light");
+    if (fclose(f) == 0) {
+        remove(path);
+        rename(tmp, path);
+    }
+}
+
+void ui_init(void) { bake_bg(); }
+
+void ui_draw_background(void) {
+    if (s_bg_tex[g_scr]) {
+        SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+        SDL_RenderCopy(g_ren, s_bg_tex[g_scr], NULL, NULL);
+        /* Each square slowly brightens and fades on its own cycle. Only squares above a threshold are drawn (a few
+         * dozen small copies of one texture per screen), so it costs little. */
+        SDL_Texture *tile = s_tile_tex[g_scr];
+        Uint64 c0 = SDL_GetPerformanceCounter();
+        if (tile) {
+            Uint64 now = SDL_GetTicks64();
+#ifndef __WIIU__
+            /* Mac preview video (VIEWER_VIDEO): a steady 30 fps clock, one tick per TV frame */
+            static Uint64 vframe;
+            if (getenv("VIEWER_VIDEO")) now = (g_scr == 0 ? vframe++ : vframe) * 1000 / 30;
+#endif
+            float t = (float) (now % 600000) / 1000.0f;
+            uint8_t peak = g_theme.dark ? 10 : 70;
+            for (int y = 0, row = 0; y < SCREEN_H; y += 64, row++)
+                for (int x = (row % 2) * 64; x < SCREEN_W; x += 128) {
+                    unsigned h = (unsigned) (x * 73856093u) ^ (unsigned) (y * 19349663u);
+                    float ph = (float) (h % 6283) / 1000.0f, sp = 0.35f + (float) (h >> 16 & 255) / 1024.0f;
+                    float v = sinf(t * sp + ph);
+                    if (v <= 0.2f) continue;
+                    v = (v - 0.2f) / 0.8f;
+                    SDL_SetTextureAlphaMod(tile, (uint8_t) (v * v * peak));
+                    SDL_Rect d = {x + 4, y + 4, 56, 56};
+                    SDL_RenderCopy(g_ren, tile, NULL, &d);
+                    g_bg_tiles++;
+                }
+        }
+        g_bg_ticks += SDL_GetPerformanceCounter() - c0;
+    } else {
+        SDL_SetRenderDrawColor(g_ren, g_theme.page.r, g_theme.page.g, g_theme.page.b, 255);
+        SDL_RenderClear(g_ren);
+    }
+}
+
+/* ---- primitives ----------------------------------------------------------------------------------------------- */
+void rr(int x, int y, int w, int h, int rad, SDL_Color c) { rr_a(x, y, w, h, rad, c); }
+
+/* Rounded rect with its own radius per corner (top-left, top-right, bottom-left, bottom-right): each quarter is
+ * drawn clipped from a rect with that corner's radius. */
+void rr4(int x, int y, int w, int h, int tl, int tr, int bl, int br, SDL_Color c) {
+    SDL_Rect old;
+    SDL_bool had = SDL_RenderIsClipEnabled(g_ren);
+    SDL_RenderGetClipRect(g_ren, &old);
+    int hw = w / 2, hh = h / 2, rad[4] = {tl, tr, bl, br};
+    SDL_Rect q[4] = {{x, y, hw, hh}, {x + hw, y, w - hw, hh}, {x, y + hh, hw, h - hh}, {x + hw, y + hh, w - hw, h - hh}};
+    for (int i = 0; i < 4; i++) {
+        SDL_RenderSetClipRect(g_ren, &q[i]);
+        rr_a(x, y, w, h, rad[i], c);
+    }
+    SDL_RenderSetClipRect(g_ren, had ? &old : NULL);
+}
+
+void rr_a(int x, int y, int w, int h, int rad, SDL_Color c) {
+    if (w <= 0 || h <= 0) return;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    if (rad <= 1) {
+        fill_a(x, y, w, h, c.r, c.g, c.b, c.a);
+        return;
+    }
+    SDL_SetRenderDrawBlendMode(g_ren, c.a == 255 ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, c.a);
+    if (circ_tex()) { /* corners: quarters of the anti-aliased disc; the rest: three rects */
+        const int H = CIRC / 2;
+        SDL_Rect body[3] = {{x, y + rad, w, h - rad * 2}, {x + rad, y, w - rad * 2, rad}, {x + rad, y + h - rad, w - rad * 2, rad}};
+        SDL_RenderFillRects(g_ren, body, 3);
+        SDL_Rect s0 = {0, 0, H, H}, s1 = {H, 0, H, H}, s2 = {0, H, H, H}, s3 = {H, H, H, H};
+        SDL_Rect d0 = {x, y, rad, rad}, d1 = {x + w - rad, y, rad, rad}, d2 = {x, y + h - rad, rad, rad},
+                 d3 = {x + w - rad, y + h - rad, rad, rad};
+        circ_copy(&s0, &d0, c), circ_copy(&s1, &d1, c), circ_copy(&s2, &d2, c), circ_copy(&s3, &d3, c);
+        return;
+    }
+    SDL_Rect mid = {x, y + rad, w, h - rad * 2};
+    SDL_Rect top = {x + rad, y, w - rad * 2, rad};
+    SDL_Rect bot = {x + rad, y + h - rad, w - rad * 2, rad};
+    SDL_RenderFillRect(g_ren, &mid);
+    SDL_RenderFillRect(g_ren, &top);
+    SDL_RenderFillRect(g_ren, &bot);
+    /* rounded corners: scanline circle quarters */
+    for (int dy = 0; dy < rad; dy++) {
+        float yc = rad - dy - 0.5f;
+        int hw = (int) (sqrtf((float) (rad * rad) - yc * yc) + 0.5f);
+        SDL_Rect r1 = {x + rad - hw, y + dy, hw, 1};
+        SDL_Rect r2 = {x + w - rad, y + dy, hw, 1};
+        SDL_Rect r3 = {x + rad - hw, y + h - 1 - dy, hw, 1};
+        SDL_Rect r4 = {x + w - rad, y + h - 1 - dy, hw, 1};
+        SDL_RenderFillRect(g_ren, &r1);
+        SDL_RenderFillRect(g_ren, &r2);
+        SDL_RenderFillRect(g_ren, &r3);
+        SDL_RenderFillRect(g_ren, &r4);
+    }
+}
+
+void vgrad(int x, int y, int w, int h, SDL_Color top, SDL_Color bot) {
+    if (h <= 0) return;
+    for (int i = 0; i < h; i++) {
+        uint8_t r = (uint8_t) (top.r + (bot.r - top.r) * i / h);
+        uint8_t g = (uint8_t) (top.g + (bot.g - top.g) * i / h);
+        uint8_t b = (uint8_t) (top.b + (bot.b - top.b) * i / h);
+        fill(x, y + i, w, 1, r, g, b);
+    }
+}
+
+void dashed_h(int x, int y, int w, SDL_Color c) {
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+    for (int i = 0; i < w; i += 12) {
+        int seg = w - i < 7 ? w - i : 7;
+        SDL_Rect r = {x + i, y, seg, 2};
+        SDL_RenderFillRect(g_ren, &r);
+    }
+}
+
 /* A GamePad button drawn as an icon: round for A/B/X/Y/+/-, a pill for L/R/ZL/ZR. Returns its width. */
 int button_icon(int x, int y, int h, const char *b) {
-    const SDL_Color face = {222, 224, 232, 255}, ink = {30, 32, 40, 255};
+    /* Wii U on-screen prompts: a dark grey disc (or pill) with a white letter */
+    SDL_Color face = rgba(80, 80, 80, 255), ink = rgba(255, 255, 255, 255), border = rgba(60, 60, 60, 255);
+    if (g_theme.dark) { face = rgba(222, 224, 232, 255); ink = rgba(40, 40, 46, 255); border = rgba(200, 202, 210, 255); }
     TTF_Font *f = h >= 30 ? g_small : g_tiny;
     int round   = strlen(b) == 1, w = round ? h : text_w(f, b) + h / 2 + 8;
+    int r = h / 2;
     if (round) {
-        circle(x + h / 2, y + h / 2, h / 2, face);
+        circle(x + r, y + r, r, border);
+        circle(x + r, y + r, r > 2 ? r - 2 : r, face);
     } else {
-        circle(x + h / 2, y + h / 2, h / 2, face);
-        circle(x + w - h / 2, y + h / 2, h / 2, face);
-        fill(x + h / 2, y, w - h, h, face.r, face.g, face.b);
+        rr_a(x, y, w, h, r, border);
+        rr_a(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : 1, face);
     }
-    if (!strcmp(b, "-")) { /* drawn, so it doesn't depend on the font having a minus sign */
+    if (!strcmp(b, "-")) {
         fill(x + h / 4, y + h / 2 - 2, h / 2, 4, ink.r, ink.g, ink.b);
         return w;
     }
@@ -258,9 +635,22 @@ int button_icon(int x, int y, int h, const char *b) {
 }
 
 /* "[A] Play": an icon and a Title Case label; also a tap target on the GamePad. Returns the width taken. */
+static uint32_t s_press_mask;
+static uint64_t s_press_at;
 int hint(int x, int y, const char *b, const char *label, uint32_t mask) {
-    int h = 30, w = button_icon(x, y, h, b);
-    text(g_small, label, x + w + 10, y + (h - TTF_FontHeight(g_small)) / 2, GREY, 400);
+    if (g_scr != 1) return 0; /* button prompts are GamePad-only: the TV shows no touch or button indicators */
+    int h = 30;
+    /* pressed in for a moment after it's tapped, like the Friend List's footer buttons */
+    if (mask && mask == s_press_mask && SDL_GetTicks64() - s_press_at < 220) {
+        int iw = strlen(b) == 1 ? h : text_w(h >= 30 ? g_small : g_tiny, b) + h / 2 + 8;
+        int tw = iw + 10 + text_w(g_small, label);
+        SDL_Color pg = g_theme.page;
+        rr_a(x - 12, y - 7, tw + 24, h + 14, (h + 14) / 2, (SDL_Color) {(uint8_t) (pg.r * 4 / 5), (uint8_t) (pg.g * 4 / 5), (uint8_t) (pg.b * 4 / 5), 255});
+        rr_a(x - 11, y - 5, tw + 22, h + 11, (h + 11) / 2, pg);
+        y += 1;
+    }
+    int w = button_icon(x, y, h, b);
+    text(g_small, label, x + w + 10, y + (h - TTF_FontHeight(g_small)) / 2, g_theme.text, 400);
     int total = w + 10 + text_w(g_small, label);
     if (mask) hit_add(x - 8, y - 10, total + 16, h + 20, mask);
     return total + 34;
@@ -315,6 +705,7 @@ int input_poll(input_t *in) {
             SDL_Rect *h = &s_hits[i].r;
             if (in->tx >= h->x && in->tx < h->x + h->w && in->ty >= h->y && in->ty < h->y + h->h) {
                 in->trig |= s_hits[i].mask;
+                s_press_mask = s_hits[i].mask, s_press_at = SDL_GetTicks64();
                 in->tap = 0; /* used */
                 break;
             }
@@ -324,11 +715,16 @@ int input_poll(input_t *in) {
     return 1;
 }
 
+static uint64_t s_flash_at;
+void ui_flash(void) { s_flash_at = SDL_GetTicks64(); }
+Uint64 g_draw_ticks[2], g_present_ticks[2]; /* per screen, for the library's fps log */
 void present_both(void (*draw)(void *ctx), void *ctx) {
     if (g_background || g_quit) { /* nothing may be drawn now; don't spin either */
         SDL_Delay(16);
         return;
     }
+    text_cache_tick();
+    float flash = (float) (SDL_GetTicks64() - s_flash_at) / 220.0f;
     for (int i = 1; i >= 0; i--) { /* GamePad first: the TV's present waits for vsync */
         if (!g_rens[i]) continue;
         use_screen(i);
@@ -336,13 +732,19 @@ void present_both(void (*draw)(void *ctx), void *ctx) {
         g_thumb_budget = 3; /* load at most a few thumbnails per frame from the SD card */
         static int first[2] = {1, 1};
         if (first[i]) vlog("present: first draw on %s", i ? "GamePad" : "TV");
+        Uint64 c0 = SDL_GetPerformanceCounter();
         draw(ctx);
+        g_draw_ticks[i] += SDL_GetPerformanceCounter() - c0;
         if (first[i]) vlog("present: first draw on %s done", i ? "GamePad" : "TV"), first[i] = 0;
         if (i == 1) { /* this frame's tap targets */
             memcpy(s_hits, s_hits_new, sizeof s_hits);
             s_nhits = s_nhits_new;
         }
+        if (flash < 1) /* screen change: a quick fade from white, like the Friend List */
+            fill_a(0, 0, SCREEN_W, SCREEN_H, 255, 255, 255, (uint8_t) (200 * (1 - flash)));
+        c0 = SDL_GetPerformanceCounter();
         SDL_RenderPresent(g_ren);
+        g_present_ticks[i] += SDL_GetPerformanceCounter() - c0;
     }
 }
 
@@ -359,61 +761,148 @@ typedef struct {
 #define ROW_H    50
 #define MAX_ROWS 9
 
-static void panel(int x, int y, int w, int h) {
-    fill_a(0, 0, SCREEN_W, SCREEN_H, 0, 0, 0, 150);
-    fill(x, y, w, h, 34, 37, 48);
-    fill(x, y, w, 2, ACCENT.r, ACCENT.g, ACCENT.b);
+/* Dialogs in the system-app style: the screen dims, a white rounded panel with a soft shadow, a glossy colour title
+ * strip, list rows split by dashed lines (the chosen one outlined), or, for a yes/no question, two wide buttons
+ * side by side. */
+#define TITLE_H 60
+#define BTN_H   64
+
+static float menu_open(void);
+static void panel(int x, int y, int w, int h, const char *title) {
+    fill_a(0, 0, SCREEN_W, SCREEN_H, g_theme.overlay.r, g_theme.overlay.g, g_theme.overlay.b, (uint8_t) (g_theme.overlay.a * menu_open()));
+    rr_a(x + 2, y + 5, w, h, 16, (SDL_Color) {0, 0, 0, 60});
+    rr_a(x, y, w, h, 16, g_theme.card);
+    if (title) {
+        rr_a(x, y, w, TITLE_H, 16, g_theme.accent);
+        fill(x, y + TITLE_H - 16, w, 16, g_theme.accent.r, g_theme.accent.g, g_theme.accent.b); /* square bottom */
+        vgrad(x + 16, y, w - 32, TITLE_H / 2, g_theme.accent_hi, g_theme.accent);
+        fill(x, y + TITLE_H - 2, w, 2, g_theme.accent_lo.r, g_theme.accent_lo.g, g_theme.accent_lo.b);
+        text_shadow(g_mid, title, x + 26, y + (TITLE_H - TTF_FontHeight(g_mid)) / 2, g_theme.accent_text, w - 52);
+    }
+}
+
+static int is_question(const menu_t *m) { return m->msg && m->n == 2; }
+
+static int menu_height(const menu_t *m) {
+    int rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
+    if (is_question(m)) return TITLE_H + 120 + BTN_H + 24;
+    return TITLE_H + 12 + (m->msg ? 64 : 0) + rows * ROW_H + 12 + (g_scr == 1 ? 52 : 0); /* + the prompts strip (GamePad) */
+}
+
+/* Dialogs rise into place and the dim fades in over ~180 ms (ease-out). 0..1 */
+static uint64_t s_menu_t0;
+static float menu_open(void) {
+    float t = (float) (SDL_GetTicks64() - s_menu_t0) / 180.0f;
+    if (t >= 1) return 1;
+    return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+static void menu_geom(const menu_t *m, int *x, int *y, int *msg_h) {
+    *msg_h = m->msg ? 64 : 0;
+    *x     = (SCREEN_W - MENU_W) / 2;
+    *y     = (SCREEN_H - menu_height(m)) / 2 + (int) (36 * (1 - menu_open()));
+}
+
+/* The rectangle of choice i (on screen), for drawing and for taps. */
+static int item_rect(const menu_t *m, int i, SDL_Rect *r) {
+    int x, y, msg_h;
+    menu_geom(m, &x, &y, &msg_h);
+    if (is_question(m)) {
+        int bw = (MENU_W - 24 * 3) / 2;
+        *r = (SDL_Rect) {x + 24 + i * (bw + 24), y + menu_height(m) - 24 - BTN_H, bw, BTN_H};
+        return 1;
+    }
+    int k = i - m->top, rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
+    if (k < 0 || k >= rows) return 0;
+    *r = (SDL_Rect) {x + 16, y + TITLE_H + 12 + msg_h + k * ROW_H, MENU_W - 32, ROW_H};
+    return 1;
 }
 
 static void draw_menu(void *c) {
     menu_t *m = c;
     if (m->under) m->under(m->ctx);
-    int rows = m->n < MAX_ROWS ? m->n : MAX_ROWS, msg_h = m->msg ? 70 : 0;
-    int h = 80 + msg_h + rows * ROW_H + 20, x = (SCREEN_W - MENU_W) / 2, y = (SCREEN_H - h) / 2;
-    panel(x, y, MENU_W, h);
-    text(g_font, m->title, x + 28, y + 20, WHITE, MENU_W - 56);
-    if (m->msg) text(g_small, m->msg, x + 28, y + 78, GREY, MENU_W - 56);
-    for (int i = 0; i < rows; i++) {
-        int k = m->top + i, ry = y + 80 + msg_h + i * ROW_H;
-        if (k == m->sel) fill(x + 12, ry, MENU_W - 24, ROW_H - 6, 60, 100, 170);
-        text(g_small, m->items[k], x + 28, ry + 10, WHITE, MENU_W - 56);
+    int x, y, msg_h, h = menu_height(m);
+    menu_geom(m, &x, &y, &msg_h);
+    panel(x, y, MENU_W, h, m->title);
+    if (is_question(m)) {
+        int mw = text_w(g_small, m->msg);
+        text(g_small, m->msg, x + (MENU_W - (mw < MENU_W - 48 ? mw : MENU_W - 48)) / 2, y + TITLE_H + 44, g_theme.text,
+             MENU_W - 48);
+        for (int i = 0; i < 2; i++) {
+            SDL_Rect r;
+            item_rect(m, i, &r);
+            int sel = i == m->sel;
+            if (sel) rr_a(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 14, g_theme.accent);
+            rr_a(r.x, r.y + 2, r.w, r.h, 11, (SDL_Color) {0, 0, 0, 40});
+            vgrad(r.x + 11, r.y, r.w - 22, r.h, (SDL_Color) {255, 255, 255, 255}, (SDL_Color) {226, 226, 226, 255});
+            rr_a(r.x, r.y, 12, r.h, 11, (SDL_Color) {244, 244, 244, 255});
+            rr_a(r.x + r.w - 12, r.y, 12, r.h, 11, (SDL_Color) {238, 238, 238, 255});
+            int tw = text_w(g_mid, m->items[i]);
+            text_bold(g_mid, m->items[i], r.x + (r.w - tw) / 2, r.y + (r.h - TTF_FontHeight(g_mid)) / 2,
+                      i == 1 ? g_theme.accent : g_theme.text, r.w);
+        }
+        return;
     }
-    if (m->top > 0) text(g_small, "...", x + MENU_W - 60, y + 80 + msg_h - 28, GREY, 40);
-    if (m->top + rows < m->n) text(g_small, "...", x + MENU_W - 60, y + h - 34, GREY, 40);
-    int hx = x + 28;
-    hx += hint(hx, y + h + 14, "A", "Choose", VPAD_BUTTON_A);
-    hint(hx, y + h + 14, "B", "Back", VPAD_BUTTON_B);
-}
-
-static void menu_geom(const menu_t *m, int *x, int *y, int *msg_h) {
+    if (m->msg) text(g_small, m->msg, x + 28, y + TITLE_H + 22, g_theme.muted, MENU_W - 56);
     int rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
-    *msg_h   = m->msg ? 70 : 0;
-    int h    = 80 + *msg_h + rows * ROW_H + 20;
-    *x       = (SCREEN_W - MENU_W) / 2;
-    *y       = (SCREEN_H - h) / 2;
+    for (int i = 0; i < rows; i++) {
+        int k = m->top + i;
+        SDL_Rect r;
+        item_rect(m, k, &r);
+        if (k == m->sel) {
+            rr_a(r.x, r.y + 2, r.w, r.h - 4, 9, g_theme.accent);
+            rr_a(r.x + 4, r.y + 6, r.w - 8, r.h - 12, 6, g_theme.card);
+        }
+        text(g_small, m->items[k], r.x + 18, r.y + (r.h - TTF_FontHeight(g_small)) / 2, g_theme.text, r.w - 36);
+        if (i + 1 < rows && k != m->sel && k + 1 != m->sel) dashed_h(r.x + 8, r.y + r.h - 1, r.w - 16, g_theme.border);
+    }
+    if (m->top > 0) fill_tri(x + MENU_W / 2 - 10, y + TITLE_H + 10, x + MENU_W / 2 + 10, y + TITLE_H + 10,
+                             x + MENU_W / 2, y + TITLE_H + 2, g_theme.faint);
+    if (m->top + rows < m->n) fill_tri(x + MENU_W / 2 - 10, y + h - 64, x + MENU_W / 2 + 10, y + h - 64,
+                                       x + MENU_W / 2, y + h - 56, g_theme.faint);
+    fill(x + 16, y + h - 54, MENU_W - 32, 1, g_theme.border.r, g_theme.border.g, g_theme.border.b);
+    int hx = x + 26;
+    hx += hint(hx, y + h - 42, "A", "Choose", VPAD_BUTTON_A);
+    hint(hx, y + h - 42, "B", "Back", VPAD_BUTTON_B);
 }
 
 static int run_menu(menu_t *m) {
     if (m->sel < 0 || m->sel >= m->n) m->sel = 0;
+    s_menu_t0 = SDL_GetTicks64();
     for (;;) {
         input_t in;
         if (!input_poll(&in)) return -1;
         if (in.trig & VPAD_BUTTON_B) return -1;
         if (in.trig & VPAD_BUTTON_A) return m->sel;
-        if (in.tap) { /* tap a row to choose it */
-            int x, y, msg_h, rows = m->n < MAX_ROWS ? m->n : MAX_ROWS;
+        if (in.tap) { /* tap a choice to pick it; tap outside the panel to cancel */
+            for (int i = 0; i < m->n; i++) {
+                SDL_Rect r;
+                if (item_rect(m, i, &r) && in.tx >= r.x && in.tx < r.x + r.w && in.ty >= r.y && in.ty < r.y + r.h)
+                    return i;
+            }
+            int x, y, msg_h;
             menu_geom(m, &x, &y, &msg_h);
-            int k = (in.ty - (y + 80 + msg_h)) / ROW_H;
-            if (in.tx >= x && in.tx < x + MENU_W && in.ty >= y + 80 + msg_h && k >= 0 && k < rows) return m->top + k;
-            if (in.tx < x || in.tx >= x + MENU_W || in.ty < y || in.ty > y + 80 + msg_h + rows * ROW_H + 20) return -1;
+            if (in.tx < x || in.tx >= x + MENU_W || in.ty < y || in.ty > y + menu_height(m)) return -1;
         }
-        if (in.trig & VPAD_BUTTON_UP) m->sel = (m->sel + m->n - 1) % m->n;
-        if (in.trig & VPAD_BUTTON_DOWN) m->sel = (m->sel + 1) % m->n;
+        uint32_t prev = is_question(m) ? VPAD_BUTTON_LEFT : VPAD_BUTTON_UP, next = is_question(m) ? VPAD_BUTTON_RIGHT : VPAD_BUTTON_DOWN;
+        if (in.trig & prev) m->sel = (m->sel + m->n - 1) % m->n;
+        if (in.trig & next) m->sel = (m->sel + 1) % m->n;
         if (m->sel < m->top) m->top = m->sel;
         if (m->sel >= m->top + MAX_ROWS) m->top = m->sel - MAX_ROWS + 1;
         present_both(draw_menu, m);
     }
 }
+
+#ifndef __WIIU__
+/* Mac preview captures (VIEWER_MENU=1 list, =2 question): draw a sample dialog once. */
+void ui_draw_menu_preview(int kind, void (*under)(void *), void *ctx) {
+    static const char *items[] = {"Play", "Edit title", "Edit tags", "Add to favorites", "Delete"};
+    static const char *yn[]    = {"Cancel", "Delete"};
+    menu_t m = {under, ctx, kind == 2 ? "Delete \"Cloud boost on CCB\"?" : "Cloud boost on CCB",
+                kind == 2 ? "Frees 25 MB. This can't be undone." : NULL, kind == 2 ? yn : items, kind == 2 ? 2 : 5, 1, 0};
+    draw_menu(&m);
+}
+#endif
 
 int ui_menu(const char *title, const char **items, int n, int sel, void (*under)(void *), void *ctx) {
     if (n <= 0) return -1;
@@ -459,27 +948,33 @@ static void key_rect(int row, int col, SDL_Rect *rc) {
 static void draw_kb(void *c) {
     kb_t *k = c;
     if (k->under) k->under(k->ctx);
-    panel(KB_X - 40, 110, 10 * KEY_W + 80, 560);
-    text(g_font, k->prompt, KB_X, 130, WHITE, 10 * KEY_W);
-    fill(KB_X, 186, 10 * KEY_W - 6, 56, 18, 20, 28);
+    panel(KB_X - 40, 110, 10 * KEY_W + 80, 560, NULL);
+    text(g_font, k->prompt, KB_X, 130, g_theme.text, 10 * KEY_W);
+    rr_a(KB_X, 186, 10 * KEY_W - 6, 56, 8, g_theme.card_alt);
+    rr_a(KB_X, 186, 10 * KEY_W - 6, 56, 8, (SDL_Color) {g_theme.border.r, g_theme.border.g, g_theme.border.b, 80});
+    fill(KB_X + 2, 188, 10 * KEY_W - 10, 52, g_theme.card_alt.r, g_theme.card_alt.g, g_theme.card_alt.b);
     char shown[300];
     snprintf(shown, sizeof shown, "%s_", k->buf);
     int w = text_w(g_font, shown), max = 10 * KEY_W - 30;
-    text(g_font, shown, KB_X + 12 + (w > max ? max - w : 0), 192, WHITE, w > max ? max : w); /* keep the end visible */
-    if (k->hint) text(g_tiny, k->hint, KB_X, 250, GREY, 10 * KEY_W);
+    text(g_font, shown, KB_X + 12 + (w > max ? max - w : 0), 192, g_theme.text, w > max ? max : w);
+    if (k->hint) text(g_tiny, k->hint, KB_X, 250, g_theme.muted, 10 * KEY_W);
     for (int r = 0; r < 5; r++) {
         int ncol = r < 4 ? 10 : K_SPECIAL;
         for (int cidx = 0; cidx < ncol; cidx++) {
             SDL_Rect rc;
             key_rect(r, cidx, &rc);
             int on = r == k->row && cidx == k->col;
-            fill(rc.x, rc.y, rc.w, rc.h, on ? 60 : 48, on ? 100 : 52, on ? 170 : 66);
+            SDL_Color kc = on ? g_theme.accent : g_theme.card_alt;
+            SDL_Color tc = on ? g_theme.accent_text : g_theme.text;
+            rr_a(rc.x, rc.y, rc.w, rc.h, 8, kc);
+            if (!on) rr_a(rc.x, rc.y, rc.w, rc.h, 8, (SDL_Color) {g_theme.border.r, g_theme.border.g, g_theme.border.b, 90});
+            if (!on) fill(rc.x + 1, rc.y + 1, rc.w - 2, rc.h - 2, kc.r, kc.g, kc.b);
             char lab[8];
             if (r < 4) snprintf(lab, sizeof lab, "%c", s_rows[k->shift][r][cidx]);
             else snprintf(lab, sizeof lab, "%s", s_special[cidx]);
-            if (r == 4 && cidx == K_SHIFT && k->shift) fill(rc.x, rc.y + rc.h - 4, rc.w, 4, GOLD.r, GOLD.g, GOLD.b);
+            if (r == 4 && cidx == K_SHIFT && k->shift) fill(rc.x + 6, rc.y + rc.h - 5, rc.w - 12, 3, GOLD.r, GOLD.g, GOLD.b);
             text(r < 4 ? g_font : g_small, lab, rc.x + (rc.w - text_w(r < 4 ? g_font : g_small, lab)) / 2,
-                 rc.y + (r < 4 ? 10 : 16), WHITE, rc.w);
+                 rc.y + (r < 4 ? 10 : 16), tc, rc.w);
         }
     }
     int hx = KB_X, hy = KB_Y + 5 * KEY_H + 4;

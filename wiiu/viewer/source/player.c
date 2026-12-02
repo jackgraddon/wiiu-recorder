@@ -36,6 +36,7 @@ typedef struct {
     uint32_t pend_time, pend_flags, pend_size;
     int64_t clock_base_rec;   /* recording time (us) at clock_base_wall; -1 = set on the next frame */
     uint64_t clock_base_wall; /* SDL_GetTicks64 ms */
+    int scrub; uint32_t scrub_ms; /* dragging the playhead: where it is, seek on release */
     uint32_t first_time, shown_time, seek_to; /* seek_to: skip TV frames before this time (us) */
     int paused, ended;
     uint64_t bar_until; /* show the bar until (ms) */
@@ -220,31 +221,43 @@ static uint32_t pos_ms(const player_t *p) {
 }
 
 /* ---- drawing -------------------------------------------------------------------------------------------------- */
+#define BAR_H 108
+#define BAR_X 48
 static void draw_bar(player_t *p) {
     rec_t *r = p->rec;
-    int y    = SCREEN_H - 92;
-    fill_a(0, y, SCREEN_W, 92, 0, 0, 0, 190);
-    uint32_t pos = pos_ms(p), len = r->duration_ms ? r->duration_ms : 1;
-    int bx = 40, bw = SCREEN_W - 80, by = y + 18;
-    fill(bx, by, bw, 8, 70, 74, 90);
-    fill(bx, by, (int) ((uint64_t) bw * (pos > len ? len : pos) / len), 8, ACCENT.r, ACCENT.g, ACCENT.b);
+    /* A light strip like the system apps' footers: grey track, accent fill, a white knob, dark text. */
+    int bar_h = BAR_H, y = SCREEN_H - bar_h;
+    fill_a(0, y, SCREEN_W, bar_h, 250, 250, 250, 238);
+    fill(0, y, SCREEN_W, 1, 200, 200, 200);
+    uint32_t pos = p->scrub ? p->scrub_ms : pos_ms(p), len = r->duration_ms ? r->duration_ms : 1;
+    int bx = BAR_X, bw = SCREEN_W - 2 * BAR_X, by = y + 20;
+    rr_a(bx, by, bw, 12, 6, (SDL_Color) {206, 206, 206, 255});
+    int fillw = (int) ((uint64_t) bw * (pos > len ? len : pos) / len);
+    if (fillw < 12) fillw = 12;
+    rr_a(bx, by, fillw, 12, 6, g_theme.accent);
+    fill_a(bx + 6, by + 1, fillw - 12, 4, 255, 255, 255, 60); /* gloss */
     for (uint32_t i = 0; i < r->nmarks; i++) {
         int mx = bx + (int) ((uint64_t) bw * (r->marks[i] > len ? len : r->marks[i]) / len);
-        fill(mx - 2, by - 6, 4, 20, GOLD.r, GOLD.g, GOLD.b);
+        rr_a(mx - 3, by - 5, 6, 22, 3, g_theme.gold);
     }
-    char a[24], b[24], line[200];
+    int kr = p->scrub ? 17 : 12; /* the knob grows while held */
+    fill_circle(bx + fillw, by + 8, kr + 1, (SDL_Color) {0, 0, 0, 50});
+    fill_circle(bx + fillw, by + 6, kr, (SDL_Color) {255, 255, 255, 255});
+    fill_circle(bx + fillw, by + 6, kr * 5 / 12, g_theme.accent);
+    char a[24], b[24], line[220];
     fmt_time(pos, a, sizeof a);
     fmt_time(r->duration_ms, b, sizeof b);
-    snprintf(line, sizeof line, "%s%s / %s", p->ended ? "Ended   " : p->paused ? "Paused   " : "", a, b);
-    text(g_small, line, bx, by + 26, WHITE, 400);
-    int hx = bx + 330, hy = by + 26;
+    snprintf(line, sizeof line, "%s%s / %s", p->ended ? "Ended  " : p->paused ? "Paused  " : "", a, b);
+    text_bold(g_small, line, bx, by + 30, g_theme.text, 340);
+    text(g_tiny, rec_label(r), bx, by + 60, g_theme.muted, 360);
+    int hx = bx + 360, hy = by + 34;
     hx += hint(hx, hy, "A", p->ended ? "Replay" : p->paused ? "Play" : "Pause", VPAD_BUTTON_A);
-    hx += hint(hx, hy, "L", "", VPAD_BUTTON_L) - 40;
-    hx += hint(hx, hy, "R", "5 s", VPAD_BUTTON_R);
-    hx += hint(hx, hy, "ZL", "", VPAD_BUTTON_ZL) - 40;
-    hx += hint(hx, hy, "ZR", "30 s", VPAD_BUTTON_ZR);
+    hx += hint(hx, hy, "L", "", VPAD_BUTTON_L) - 38;
+    hx += hint(hx, hy, "R", "5s", VPAD_BUTTON_R);
+    hx += hint(hx, hy, "ZL", "", VPAD_BUTTON_ZL) - 38;
+    hx += hint(hx, hy, "ZR", "30s", VPAD_BUTTON_ZR);
     if (r->nmarks) hx += hint(hx, hy, "X", "Markers", VPAD_BUTTON_X);
-    if (p->has_gp_audio) hx += hint(hx, hy, "Y", p->audio_stream ? "TV Audio" : "GamePad Audio", VPAD_BUTTON_Y);
+    if (p->has_gp_audio) hx += hint(hx, hy, "Y", p->audio_stream ? "TV Audio" : "GP Audio", VPAD_BUTTON_Y);
     hint(hx, hy, "B", "Back", VPAD_BUTTON_B);
 }
 
@@ -327,12 +340,21 @@ void play_recording(rec_t *r) {
         uint32_t t = in.trig;
         if (t & VPAD_BUTTON_B) break;
         if (t || in.tap) p.bar_until = SDL_GetTicks64() + 3000;
-        if (in.tap) { /* tap the bar to seek there, anywhere else to pause or play */
-            int bx = 40, bw = SCREEN_W - 80, by = SCREEN_H - 92 + 18;
-            if (in.ty >= by - 24 && in.ty <= by + 32 && in.tx >= bx && in.tx <= bx + bw)
-                seek_ms(&p, (int64_t) (in.tx - bx) * r->duration_ms / bw);
-            else if (in.ty < SCREEN_H - 92)
+        int bx = BAR_X, bw = SCREEN_W - 2 * BAR_X, by = SCREEN_H - BAR_H + 20;
+        if (in.tap) { /* touch the bar to grab the playhead (drag, seek on release), anywhere else to pause or play */
+            if (in.ty >= by - 24 && in.ty <= by + 32 && in.tx >= bx - 20 && in.tx <= bx + bw + 20) p.scrub = 1;
+            else if (in.ty < SCREEN_H - BAR_H)
                 t |= VPAD_BUTTON_A;
+        }
+        if (p.scrub) {
+            if (in.touched) {
+                int x = in.tx < bx ? bx : in.tx > bx + bw ? bx + bw : in.tx;
+                p.scrub_ms = (uint32_t) ((int64_t) (x - bx) * r->duration_ms / bw);
+                p.bar_until = SDL_GetTicks64() + 3000;
+            } else {
+                p.scrub = 0;
+                seek_ms(&p, p.scrub_ms);
+            }
         }
         if (t & VPAD_BUTTON_A) {
             if (p.ended) {

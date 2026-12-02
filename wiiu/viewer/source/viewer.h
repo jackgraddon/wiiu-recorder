@@ -1,4 +1,4 @@
-/* wiiu-recorder Viewer: shared declarations (v0.4).
+/* wiiu-recorder Viewer: shared declarations.
  *
  * library.c  recordings on the SD card, their info files, sorting/filtering, delete
  * ui.c       drawing on both screens, input, menus, dialogs, on-screen keyboard
@@ -45,6 +45,8 @@ typedef struct {
     int selected;       /* select mode */
     uint16_t *thumb;    /* THUMB_W x THUMB_H RGB565 once loaded (NULL before) */
     SDL_Texture *tex[2]; /* per screen: each renderer has its own textures */
+    SDL_Texture *icon[2];
+    int icon_state;     /* 0 unknown, 1 loaded/missing */
 } rec_t;
 
 extern rec_t *g_recs;
@@ -57,7 +59,8 @@ int library_save_info(rec_t *r);                /* writes info.txt; 0 on failure
 int library_delete(rec_t *r);                   /* removes the folder and its thumbnail; 0 on failure */
 int list_parts(const char *dir, char (*parts)[32], int max);
 SDL_Texture *rec_texture(rec_t *r); /* the thumbnail on the current screen's renderer; NULL until loaded */
-extern int g_thumb_budget;          /* thumbnails that may still be loaded from the SD card this frame */
+SDL_Texture *rec_icon(rec_t *r);     /* game iconTex per screen, lazily loaded; NULL if unavailable */
+extern int g_thumb_budget;          /* thumbnails/icons that may still be loaded from the SD card this frame */
 const char *codec_name(uint32_t codec);
 const char *rec_label(const rec_t *r);          /* title if set, else the game */
 int tags_has(const char *tags, const char *tag);
@@ -81,25 +84,55 @@ const char *kind_name(int k);
 int distinct_games(const char **out, int max);
 int distinct_tags(char (*out)[48], int max);
 
-#define VIEWER_VERSION "v0.5.5"
+#define VIEWER_VERSION "v0.6.0"
 
 /* ---- ui.c ------------------------------------------------------------------------------------------------------ */
 extern SDL_Renderer *g_rens[2], *g_ren;
 extern int g_scr;
-extern TTF_Font *g_font, *g_small, *g_tiny;
+extern TTF_Font *g_font, *g_mid, *g_small, *g_tiny;
 extern volatile int g_quit, g_background;
 void ui_event(const SDL_Event *ev); /* every event loop passes events here (quit, background) */
 void vlog(const char *fmt, ...);    /* sd:/wiiu-recorder/.viewer/viewer.log, and UDP */
 void ulog(const char *fmt, ...);    /* UDP port 4405 only */
 void vlog_close(void);
-extern const SDL_Color WHITE, GREY, DARK, ACCENT, GOLD, RED;
+
+/* Theme: light/dark system-app look inspired by Wii U system apps. Colors are mutable (theme_set swaps them); the
+ * old names remain for existing call sites. */
+typedef struct {
+    SDL_Color page, pattern, card, card_alt, border, text, muted, faint;
+    SDL_Color accent, accent_hi, accent_lo, accent_text;
+    SDL_Color band, band_text, danger, gold, overlay;
+    int dark;
+} theme_t;
+extern theme_t g_theme;
+extern SDL_Color WHITE, GREY, DARK, ACCENT, GOLD, RED;
+void theme_set(int dark);
+void theme_load(void);
+void theme_save(void);
+int theme_is_dark(void);
+
+void ui_init(void);
+void ui_draw_background(void); /* full-screen themed background for the current screen */
+void ui_icon_draw(int kind, int x, int y, int size, SDL_Color c);
+void ui_icon_shutdown(void);
 
 void use_screen(int i);
 void text(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w);
 int text_w(TTF_Font *font, const char *str);
 void fill(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b);
 void fill_a(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void rr(int x, int y, int w, int h, int rad, SDL_Color c);
+void rr_a(int x, int y, int w, int h, int rad, SDL_Color c);
+void rr4(int x, int y, int w, int h, int tl, int tr, int bl, int br, SDL_Color c);
+void vgrad(int x, int y, int w, int h, SDL_Color top, SDL_Color bot);
+void dashed_h(int x, int y, int w, SDL_Color c);
+void fill_circle(int cx, int cy, int r, SDL_Color c);
+void fill_tri(float x1, float y1, float x2, float y2, float x3, float y3, SDL_Color c);
 void star(int cx, int cy, int r, SDL_Color c);
+void text_bold(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w);
+void text_shadow(TTF_Font *font, const char *str, int x, int y, SDL_Color c, int max_w);
+void cross(int cx, int cy, int size, int thick, SDL_Color c);
+int pill(int x, int y, const char *label, SDL_Color bg, SDL_Color fg);
 void fmt_time(uint32_t ms, char *out, size_t cap);
 void fmt_bytes(uint64_t b, char *out, size_t cap);
 int button_icon(int x, int y, int h, const char *b);
@@ -116,8 +149,13 @@ int input_poll(input_t *in);
 
 /* Draws `draw(ctx)` on both screens and presents (GamePad first; the TV's present waits for vsync). */
 void present_both(void (*draw)(void *ctx), void *ctx);
+/* A quick fade from white on both screens, for switching views. */
+void ui_flash(void);
 
 /* Modal widgets drawn over `under(ctx)`. They return -1 on cancel (B) or quit. */
+#ifndef __WIIU__
+void ui_draw_menu_preview(int kind, void (*under)(void *), void *ctx);
+#endif
 int ui_menu(const char *title, const char **items, int n, int sel, void (*under)(void *), void *ctx);
 int ui_confirm(const char *title, const char *msg, const char *yes, void (*under)(void *), void *ctx);
 int ui_keyboard(const char *prompt, const char *hint, char *buf, size_t cap, void (*under)(void *), void *ctx);

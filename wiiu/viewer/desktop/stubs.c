@@ -11,7 +11,8 @@
 
 int OSGetSharedData(OSSharedDataType type, uint32_t unk, void **addr, uint32_t *size) {
     (void) type; (void) unk;
-    static const char *fonts[] = {"/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
+    /* the Wii U system font (CafeStd, the same file the console shares), copied from the console into dist/sysdump */
+    static const char *fonts[] = {"../../../dist/sysdump/fonts/CafeStd.ttf", "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
                                   "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial Unicode.ttf"};
     for (unsigned i = 0; i < sizeof fonts / sizeof *fonts; i++) {
         FILE *f = fopen(fonts[i], "rb");
@@ -34,6 +35,12 @@ int ACPGetTitleMetaXml(uint64_t tid, ACPMetaXml *meta) {
     case 0x000500001018DC00ull: strcpy(meta->longname_en, "Super Mario Maker"); return 0;
     }
     return -1;
+}
+
+int ACPGetTitleMetaDir(uint64_t tid, char *dir, unsigned int len) {
+    (void) tid;
+    if (len) dir[0] = 0;
+    return -1; /* desktop preview: no title icon files available */
 }
 
 int VPADRead(VPADChan chan, VPADStatus *s, uint32_t count, VPADReadError *error) {

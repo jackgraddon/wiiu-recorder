@@ -14,6 +14,7 @@
 
 #include "codec.h"
 #include "viewer.h"
+#include <SDL_image.h>
 
 rec_t *g_recs;
 int g_nrecs;
@@ -154,8 +155,7 @@ static int load_thumb(rec_t *r) {
     return ok;
 }
 
-/* Thumbnails are read from the cache when first drawn (a few per frame), not at start-up: reading all of them
- * (115 KB each) made start-up take seconds with a large library. */
+/* Thumbnails are read from the cache when first drawn (a few per frame), not at start-up. */
 int g_thumb_budget;
 
 SDL_Texture *rec_texture(rec_t *r) {
@@ -172,6 +172,47 @@ SDL_Texture *rec_texture(rec_t *r) {
     r->tex[k] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STATIC, THUMB_W, THUMB_H);
     if (r->tex[k]) SDL_UpdateTexture(r->tex[k], NULL, r->thumb, THUMB_W * 2);
     return r->tex[k];
+}
+
+static SDL_Texture *load_title_icon(const char *tid_hex) {
+    char dir[512] = {0};
+    uint64_t tid = strtoull(tid_hex, NULL, 16);
+    if (ACPGetTitleMetaDir(tid, dir, sizeof dir) != ACP_RESULT_SUCCESS || !dir[0]) return NULL;
+    char path[560];
+    snprintf(path, sizeof path, "%s/iconTex.tga", dir);
+    SDL_Surface *s = IMG_Load(path);
+    if (!s) {
+        /* some layouts keep iconTex.tga next to meta */
+        snprintf(path, sizeof path, "%s/../meta/iconTex.tga", dir);
+        s = IMG_Load(path);
+    }
+    if (!s) return NULL;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(g_ren, s);
+    SDL_FreeSurface(s);
+    return t;
+}
+
+SDL_Texture *rec_icon(rec_t *r) {
+    int k = g_scr;
+    if (r->icon[k]) return r->icon[k];
+    if (r->icon_state < 0) return NULL;
+    if (r->icon_state == 0) {
+        if (g_thumb_budget <= 0) return NULL;
+        g_thumb_budget--;
+        char tid[17];
+        memcpy(tid, r->name, 16); tid[16] = 0;
+        /* load icon for current renderer; others will load on demand */
+        r->icon[k] = load_title_icon(tid);
+        r->icon_state = 1;
+        if (!r->icon[k]) { r->icon_state = -1; return NULL; }
+        return r->icon[k];
+    }
+    /* state 1 means we tried; load for this renderer if missing */
+    if (g_thumb_budget <= 0) return NULL;
+    g_thumb_budget--;
+    char tid[17]; memcpy(tid, r->name, 16); tid[16] = 0;
+    r->icon[k] = load_title_icon(tid);
+    return r->icon[k];
 }
 
 static void save_thumb(const rec_t *r) {
@@ -296,8 +337,10 @@ static int mtime_cmp(const void *a, const void *b) {
 
 void library_scan(void (*progress)(uint32_t done, uint32_t total, int nnew)) {
     for (int i = 0; i < g_nrecs; i++) {
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < 2; k++) {
             if (g_recs[i].tex[k]) SDL_DestroyTexture(g_recs[i].tex[k]);
+            if (g_recs[i].icon[k]) SDL_DestroyTexture(g_recs[i].icon[k]);
+        }
         free(g_recs[i].thumb);
     }
     g_nrecs = 0;
@@ -414,10 +457,13 @@ int library_delete(rec_t *r) {
     remove(p);
     int ok = rmdir(dir) == 0;
     vlog("delete %s: %s", r->name, ok ? "ok" : "failed");
-    for (int k = 0; k < 2; k++)
+    for (int k = 0; k < 2; k++) {
         if (r->tex[k]) SDL_DestroyTexture(r->tex[k]), r->tex[k] = NULL;
+        if (r->icon[k]) SDL_DestroyTexture(r->icon[k]), r->icon[k] = NULL;
+    }
     free(r->thumb);
     r->thumb = NULL;
+    r->icon_state = 0;
     return ok;
 }
 
