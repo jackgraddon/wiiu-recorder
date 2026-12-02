@@ -14,7 +14,7 @@ counts calls to `GX2SwapScanBuffers`; it does not copy pixels or write recording
   destination. It is not installed in every Aroma setup; see the
   [standalone release](https://github.com/wiiu-env/LoggingModule/releases/tag/LoggingModule-20230723-083901).
   Without it, the probe falls back to UDP port 4405.
-- The `wiiu-recorder-capture-probe.wps` from the latest
+- The `wiiu-recorder.wps` from the latest
   [release](https://github.com/jackgraddon/wiiu-recorder/releases) (use **v0.0.12-libexport** or newer), or the artifact
   from the latest successful
   [Wii U plugin workflow](https://github.com/jackgraddon/wiiu-recorder/actions/workflows/wiiu-plugin.yml) run,
@@ -175,7 +175,7 @@ intentionally filesystem-free because v0.0.4's raw `FSOpenFile` call hung the co
 Power the console off by holding the power button, remove the SD card, and delete these files on a computer:
 
 - `sd:/wiiu/environments/aroma/plugins/wiiu-recorder-minimal.wps`
-- `sd:/wiiu/environments/aroma/plugins/wiiu-recorder-capture-probe.wps`
+- `sd:/wiiu/environments/aroma/plugins/wiiu-recorder.wps`
 
 Then reinstall only v0.0.5. FTP is not usable while the console is stuck inside the v0.0.4 filesystem call.
 

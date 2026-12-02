@@ -40,7 +40,7 @@ The probe still copies no pixels and writes no files; it counts `GX2SwapScanBuff
 - Published releases through **v0.0.12-libexport**:
   https://github.com/jackgraddon/wiiu-recorder/releases/tag/v0.0.12-libexport
 - CI run that built v0.0.12: `46448423285` succeeded. Artifact:
-  `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`, `.wups.meta` `version=v0.0.12-libexport`.
+  `/tmp/opencode/wiiu-probe-v12/wiiu-recorder.wps`, `.wups.meta` `version=v0.0.12-libexport`.
 - Installed probe downloaded read-only from the console:
   `/tmp/opencode/installed-wiiu-recorder-v12.wps`, `.wups.meta` `version=v0.0.12-libexport`, `wups=0.9.1`.
 - `make test` passes (`recorder_state: ok`) and `git diff --check` is clean.
@@ -138,7 +138,7 @@ To verify a `.wups.meta` version, read section `.wups.meta` from the ELF (it may
 - CI workflow: `.github/workflows/wiiu-plugin.yml`
 - Docker build image: `tools/wiiu/Dockerfile`
 - Captured UDP log: `/tmp/opencode/udplog.txt`
-- v0.0.12 CI artifact: `/tmp/opencode/wiiu-probe-v12/wiiu-recorder-capture-probe.wps`
+- v0.0.12 CI artifact: `/tmp/opencode/wiiu-probe-v12/wiiu-recorder.wps`
 - Installed v0.0.12 probe read from FTP: `/tmp/opencode/installed-wiiu-recorder-v12.wps`
 - Local source checkouts used for research:
   `/tmp/opencode/WiiUPluginLoaderBackend`, `/tmp/opencode/WiiUPluginSystem2`, `/tmp/opencode/FunctionPatcherModule`,
