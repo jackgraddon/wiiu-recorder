@@ -7,6 +7,7 @@ small ffmpeg bundled inside the app (see build.sh). From a checkout it also runs
 
     python3 tools/wiiu/converter/riiplay_converter.py [FOLDER]    # needs Tk, a C compiler and ffmpeg on PATH
 """
+import os
 import queue
 import subprocess
 import sys
@@ -56,7 +57,10 @@ def describe(rec):
 
 
 def open_in_file_manager(path):
-    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+    if sys.platform == "win32":
+        os.startfile(str(path))  # noqa: S606 - opens Explorer
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
 
 
 class App:
@@ -251,8 +255,9 @@ def main():
         return 0
     if "--self-test" in sys.argv:   # used by build.sh / CI: the bundled tools run
         rwu2mp4.ensure_tool()
-        subprocess.run([rwu2mp4.FFMPEG, "-hide_banner", "-version"], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([str(rwu2mp4.TOOL)], stderr=subprocess.DEVNULL)
+        subprocess.run([rwu2mp4.FFMPEG, "-hide_banner", "-version"], check=True, stdout=subprocess.DEVNULL,
+                       **rwu2mp4.NO_WINDOW)
+        subprocess.run([str(rwu2mp4.TOOL)], stderr=subprocess.DEVNULL, **rwu2mp4.NO_WINDOW)
         print(f"{APP} {VERSION}: ffmpeg and rwu2raw OK")
         return 0
     if "--convert" in sys.argv:     # headless: --convert FOLDER [--buttons] [--markers=S] (used by the tests)

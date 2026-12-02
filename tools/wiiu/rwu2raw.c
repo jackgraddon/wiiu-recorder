@@ -33,6 +33,11 @@
 
 #include "codec.h"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 static uint32_t be32(const uint8_t *p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | p[2] << 8 | p[3]; }
 
 /* ---- button overlay: a small GamePad diagram in the bottom-left corner ---- */
@@ -112,6 +117,9 @@ static uint8_t *read_file(const char *path, long *len) {
 
 /* usage: rwu2raw [-s stream] [-b] file.rwu [more parts...]   (parts of one recording, in order) */
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY); /* raw frames: no \n -> \r\n */
+#endif
     uint32_t want_stream = 0;
     int buttons = 0, first_file = 1, audio_mode = 0;
     while (first_file < argc && argv[first_file][0] == '-') {

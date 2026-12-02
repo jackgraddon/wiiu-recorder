@@ -4,10 +4,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(SPEC))
 BIN = os.environ["BIN_DIR"]
+EXT = ".exe" if sys.platform == "win32" else ""
 VERSION = os.environ.get("APP_VERSION", "1.0.0")
 
 a = Analysis([os.path.join(HERE, "riiplay_converter.py")], pathex=[os.path.dirname(HERE)],
-             binaries=[(os.path.join(BIN, "rwu2raw"), "."), (os.path.join(BIN, "ffmpeg"), ".")],
+             binaries=[(os.path.join(BIN, "rwu2raw" + EXT), "."), (os.path.join(BIN, "ffmpeg" + EXT), ".")],
              excludes=["numpy", "PIL"])
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="riiplay-converter", console=False,

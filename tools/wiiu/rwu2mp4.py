@@ -23,8 +23,11 @@ import threading
 # The Riiplay Converter app (tools/wiiu/converter) runs this module frozen, with rwu2raw and ffmpeg bundled next to it.
 BUNDLE = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None
 REPO = Path(__file__).resolve().parents[2]
-TOOL = Path(os.environ.get("RWU2RAW") or (BUNDLE / "rwu2raw" if BUNDLE else REPO / "dist" / "rwu2raw"))
-FFMPEG = os.environ.get("FFMPEG") or (str(BUNDLE / "ffmpeg") if BUNDLE else "ffmpeg")
+EXE = ".exe" if os.name == "nt" else ""
+TOOL = Path(os.environ.get("RWU2RAW") or (BUNDLE / f"rwu2raw{EXE}" if BUNDLE else REPO / "dist" / f"rwu2raw{EXE}"))
+FFMPEG = os.environ.get("FFMPEG") or (str(BUNDLE / f"ffmpeg{EXE}") if BUNDLE else "ffmpeg")
+# On Windows, keep the console tools from opening console windows when the converter app (a GUI) runs them.
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 SOURCES = [REPO / "tools" / "wiiu" / "rwu2raw.c", REPO / "codec" / "source" / "codec.c"]
 
 
@@ -85,9 +88,9 @@ def run(src, out=None, buttons=False, cut_s=0.0, which=("tv", "gamepad"), log=pr
         for i, t in enumerate(marks if cut_s else [], 1):
             clip = dest.with_name(f"{dest.stem}-mark{i}.mp4")
             start = max(0.0, t - cut_s)
-            subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", f"{start:.2f}", "-i", str(dest),
+            subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", f"{start:.2f}", "-nostdin", "-i", str(dest),
                             "-t", f"{t + 2 - start:.2f}", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                            str(clip)], check=True)
+                            str(clip)], check=True, stdin=subprocess.DEVNULL, **NO_WINDOW)
             log(f"  wrote {clip}")
     return rc
 
@@ -153,7 +156,7 @@ def extract_audio(src, stream):
     tmp = tempfile.NamedTemporaryFile(suffix=".pcm", delete=False)
     with tmp:
         res = subprocess.run([str(TOOL), "-a", "-s", str(stream)] + [str(p) for p in parts(src)], stdout=tmp,
-                             stderr=subprocess.PIPE)
+                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **NO_WINDOW)
     if res.returncode != 0 or Path(tmp.name).stat().st_size == 0:
         Path(tmp.name).unlink()
         return None, 48000
@@ -164,7 +167,7 @@ def extract_audio(src, stream):
 def convert(src, stream, out, buttons=False, marks=None, log=print, progress=None):
     pcm, rate = extract_audio(src, stream)
     cmd = [str(TOOL), "-s", str(stream)] + (["-b"] if buttons else []) + [str(p) for p in parts(src)]
-    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **NO_WINDOW)
     w, h, fps = dec.stderr.readline().decode().split()
     total = duration_s(src) if progress else None
     ff = subprocess.Popen(
@@ -173,7 +176,7 @@ def convert(src, stream, out, buttons=False, marks=None, log=print, progress=Non
         + (["-f", "s16be", "-ar", str(rate), "-ac", "2", "-i", str(pcm), "-c:a", "aac", "-b:a", "192k"] if pcm else [])
         + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"] + metadata_args(src)
         + ["-movflags", "+use_metadata_tags"] + (["-progress", "pipe:1", "-nostats"] if progress else []) + [str(out)],
-        stdin=dec.stdout, stdout=subprocess.PIPE if progress else None)
+        stdin=dec.stdout, stdout=subprocess.PIPE if progress else None, **NO_WINDOW)
     dec.stdout.close()
     err = []
     reader = threading.Thread(target=lambda: err.append(dec.stderr.read().decode()))
