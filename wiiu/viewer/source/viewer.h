@@ -84,7 +84,7 @@ const char *kind_name(int k);
 int distinct_games(const char **out, int max);
 int distinct_tags(char (*out)[48], int max);
 
-#define VIEWER_VERSION "v0.6.1"
+#define VIEWER_VERSION "v0.6.2"
 
 /* ---- ui.c ------------------------------------------------------------------------------------------------------ */
 extern SDL_Renderer *g_rens[2], *g_ren;

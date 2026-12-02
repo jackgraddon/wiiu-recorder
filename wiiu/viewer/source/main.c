@@ -462,6 +462,16 @@ static void draw_tv_info(lib_t *L) {
     }
 }
 
+/* A on a column item: show that place and move the D-pad cursor into it. */
+static void nav_activate(lib_t *L) {
+    if (L->nav_sel == NAV_LIBRARY) g_view_opts.kind = KIND_ALL, g_view_opts.favorites = 0;
+    else if (L->nav_sel == NAV_CLIPS) g_view_opts.kind = KIND_CLIPS, g_view_opts.favorites = 0;
+    else if (L->nav_sel == NAV_FAVORITES) g_view_opts.kind = KIND_ALL, g_view_opts.favorites = 1;
+    if (L->nav_sel != NAV_SETTINGS) view_rebuild(), L->sel = L->top_row = 0;
+    L->focus_rail = 0;
+    ui_flash();
+}
+
 /* Close (the column's bottom button): back to the Wii U Menu, the way HOME > Close would. */
 #ifdef __WIIU__
 #include <sysapp/launch.h>
@@ -776,9 +786,7 @@ int main(int argc, char **argv) {
                 if (t & VPAD_BUTTON_DOWN) L->nav_sel = (L->nav_sel + 1) % NAV_COUNT;
                 if (t & VPAD_BUTTON_UP) L->nav_sel = (L->nav_sel + NAV_COUNT - 1) % NAV_COUNT;
                 if (t & VPAD_BUTTON_RIGHT) L->focus_rail = 0;
-                if (t & VPAD_BUTTON_A) { /* activate nav */
-                    if (L->nav_sel != NAV_SETTINGS) { L->focus_rail = 0; }
-                }
+                if (t & VPAD_BUTTON_A) nav_activate(L); /* switches the view (from Settings too) */
             } else {
                 if ((t & VPAD_BUTTON_A) || (t & VPAD_BUTTON_LEFT) || (t & VPAD_BUTTON_RIGHT)) {
                     if (t & VPAD_BUTTON_LEFT) { L->focus_rail = 1; }
@@ -795,15 +803,11 @@ int main(int argc, char **argv) {
         if (L->focus_rail) {
             if (t & VPAD_BUTTON_DOWN) L->nav_sel = (L->nav_sel + 1) % NAV_COUNT;
             if (t & VPAD_BUTTON_UP) L->nav_sel = (L->nav_sel + NAV_COUNT - 1) % NAV_COUNT;
-            if (t & (VPAD_BUTTON_RIGHT | VPAD_BUTTON_A)) {
-                if (t & VPAD_BUTTON_A) {
-                    if (L->nav_sel == NAV_LIBRARY) { g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
-                    else if (L->nav_sel == NAV_CLIPS) { g_view_opts.kind = KIND_CLIPS; g_view_opts.favorites = 0; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
-                    else if (L->nav_sel == NAV_FAVORITES) { g_view_opts.kind = KIND_ALL; g_view_opts.favorites = 1; view_rebuild(); L->sel = L->top_row = 0; ui_flash(); L->focus_rail = 0; }
-                    else if (L->nav_sel == NAV_SETTINGS) { L->focus_rail = 0; ui_flash(); }
-                } else { L->focus_rail = 0; }
-            }
+            if (t & VPAD_BUTTON_A) nav_activate(L);
+            else if (t & VPAD_BUTTON_RIGHT) L->focus_rail = 0;
             if (t & VPAD_BUTTON_B) { L->focus_rail = 0; }
+            /* these were for the column: don't let them also act on the list below (A would play a recording) */
+            t &= ~(VPAD_BUTTON_A | VPAD_BUTTON_RIGHT | VPAD_BUTTON_B | VPAD_BUTTON_UP | VPAD_BUTTON_DOWN);
         } else {
             if ((t & VPAD_BUTTON_LEFT) && (L->sel % COLS == 0)) { L->focus_rail = 1; t &= ~VPAD_BUTTON_LEFT; }
             if (t & VPAD_BUTTON_RIGHT) L->sel++;
