@@ -60,7 +60,7 @@
 
 #include "codec.h"
 
-#define WR_VERSION "v0.9.0"
+#define WR_VERSION "v0.9.1"
 
 WUPS_PLUGIN_NAME("Capture Plugin");
 WUPS_PLUGIN_DESCRIPTION("Record the TV image of games to the SD card (.rwu, convert on a PC)");
@@ -2995,6 +2995,72 @@ static bool men_write_instr(uint32_t addr, uint32_t value) {
     return *(volatile uint32_t *) (uintptr_t) addr == value;
 }
 
+/* Rename the TVii icon's label: the Menu's messages (AllMessage.szs, UTF-16BE) are decompressed into its heap at
+ * start-up. A short-lived thread scans the Menu's memory a few times and rewrites "Nintendo TVii" to "Replaii"
+ * inside each string in place (shorter, so the rest is NUL-padded). Nothing on storage changes. */
+static const uint16_t s_tvii_u16[] = {'N', 'i', 'n', 't', 'e', 'n', 'd', 'o', ' ', 'T', 'V', 'i', 'i'};
+static const uint16_t s_replaii_u16[] = {'R', 'e', 'p', 'l', 'a', 'i', 'i'};
+#define WR_TVII_LEN    13u
+#define WR_REPLAII_LEN 7u
+
+/* p points at "Nintendo TVii" inside a NUL-terminated UTF-16 string; rewrite that string. */
+static void men_rename_at(uint16_t *p, uint32_t limit) {
+    uint16_t *src = p + WR_TVII_LEN, *dst = p;
+    for (uint32_t i = 0; i < WR_REPLAII_LEN; i++) *dst++ = s_replaii_u16[i];
+    uint32_t n = 0;
+    while (n < limit && src[n] != 0) n++;
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+    for (uint32_t i = n; i < n + (WR_TVII_LEN - WR_REPLAII_LEN); i++) dst[i] = 0;
+    DCFlushRange(p, (WR_TVII_LEN + n) * 2);
+}
+
+static uint32_t men_rename_pass(void) {
+    uint32_t done = 0;
+    for (uint32_t page = 0x10000000u; page < 0x50000000u; page += 0x1000u) {
+        if (!OSIsAddressValid(page)) continue;
+        const uint32_t *w = (const uint32_t *) (uintptr_t) page;
+        for (uint32_t i = 0; i < 0x1000u / 4u; i++) {
+            /* "Nintendo" holds "nt" at an even char offset or "te" at an odd one, so one of them is 4-aligned */
+            uint16_t *cand;
+            if (w[i] == 0x006E0074u) cand = (uint16_t *) &w[i] - 2;       /* N i [n t] */
+            else if (w[i] == 0x00740065u) cand = (uint16_t *) &w[i] - 3;  /* N i n [t e] */
+            else continue;
+            uint32_t a = (uint32_t) (uintptr_t) cand;
+            if (a < page || a + WR_TVII_LEN * 2 + 64 > page + 0x2000u) continue;
+            if (!OSIsAddressValid(page + 0x1000u) && a + WR_TVII_LEN * 2 + 64 > page + 0x1000u) continue;
+            if (memcmp(cand, s_tvii_u16, sizeof(s_tvii_u16)) != 0) continue;
+            men_rename_at(cand, 256);
+            done++;
+        }
+    }
+    return done;
+}
+
+static OSThread s_rename_thread __attribute__((aligned(16)));
+static uint8_t s_rename_stack[0x4000] __attribute__((aligned(16)));
+static int men_rename_main(int argc, void *argv) {
+    (void) argc; (void) argv;
+    static const uint32_t delays_ms[] = {1500, 3000, 5000, 8000, 12000};
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++) {
+        OSSleepTicks(OSMillisecondsToTicks(delays_ms[i]));
+        uint32_t n = men_rename_pass();
+        total += n;
+        wr_log("tvii label: pass %u renamed %u (total %u)", (unsigned) i, (unsigned) n, (unsigned) total);
+    }
+    return 0;
+}
+static void men_rename_start(void) {
+    memset(&s_rename_thread, 0, sizeof(s_rename_thread));
+    if (OSCreateThread(&s_rename_thread, (OSThreadEntryPointFn) (void *) men_rename_main, 0, NULL,
+                       s_rename_stack + sizeof(s_rename_stack), sizeof(s_rename_stack), 31,
+                       OS_THREAD_ATTRIB_AFFINITY_CPU0)) {
+        OSSetThreadName(&s_rename_thread, "wiiu-recorder tvii label");
+        OSDetachThread(&s_rename_thread);
+        OSResumeThread(&s_rename_thread);
+    }
+}
+
 static void men_show_tvii(void) {
     if (s_men_tvii_instr) return;
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI, men_dsi_cb);
@@ -3158,7 +3224,10 @@ ON_APPLICATION_START() {
     }
     s_notify_ready = NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
     uint64_t title = OSGetTitleID();
-    if (s_cfg_tvii && is_wiiu_menu(title)) men_show_tvii();
+    if (s_cfg_tvii && is_wiiu_menu(title)) {
+        men_show_tvii();
+        men_rename_start();
+    }
     if (!is_game_title(title) || s_patched_game) return;
     s_app_start = OSGetTime();
     s_game_upid = OSGetUPID();
