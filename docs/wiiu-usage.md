@@ -19,12 +19,12 @@
 
 ## Riiplay Converter (desktop app)
 
-A small app for Windows (x64), macOS (Apple silicon) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
+A small app for Windows (x64), macOS (Apple silicon, Intel) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
 ffmpeg inside. Download it from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest):
 
 - **Windows**: unzip `riiplay-converter-windows-x64.zip` anywhere and run `riiplay-converter\riiplay-converter.exe`.
   It isn't signed, so SmartScreen may say "Windows protected your PC": click **More info** → **Run anyway**.
-- **macOS**: unzip `riiplay-converter-macos-arm64.zip` and move **Riiplay Converter** to Applications. It isn't
+- **macOS**: unzip `riiplay-converter-macos-arm64.zip` (Intel Macs: `riiplay-converter-macos-x64.zip`) and move **Riiplay Converter** to Applications. It isn't
   notarized, so the first time right-click it → **Open** → **Open** (or run
   `xattr -dr com.apple.quarantine "/Applications/Riiplay Converter.app"`).
 - **Linux**: `tar xzf riiplay-converter-linux-x64.tar.gz` (or `-arm64`), then run `riiplay-converter/riiplay-converter`.
