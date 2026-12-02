@@ -19,9 +19,11 @@
 
 ## Riiplay Converter (desktop app)
 
-A small app for macOS (Apple silicon) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
+A small app for Windows (x64), macOS (Apple silicon) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
 ffmpeg inside. Download it from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest):
 
+- **Windows**: unzip `riiplay-converter-windows-x64.zip` anywhere and run `riiplay-converter\riiplay-converter.exe`.
+  It isn't signed, so SmartScreen may say "Windows protected your PC": click **More info** → **Run anyway**.
 - **macOS**: unzip `riiplay-converter-macos-arm64.zip` and move **Riiplay Converter** to Applications. It isn't
   notarized, so the first time right-click it → **Open** → **Open** (or run
   `xattr -dr com.apple.quarantine "/Applications/Riiplay Converter.app"`).
@@ -42,8 +44,9 @@ The MP4s are the same as `rwu2mp4.py` makes: H.264 (CRF 18) with AAC sound, and 
 in the metadata. Converting from the SD card works but is slow; copy the folders to the computer first for speed.
 
 `riiplay-converter --convert FOLDER [--buttons] [--markers=N]` converts without the window (Linux; on a Mac the
-binary is `Riiplay Converter.app/Contents/MacOS/riiplay-converter`). Build it yourself with
-`tools/wiiu/converter/build.sh` (macOS or Linux: needs Python 3 with Tk, `cc`, `nasm`, `git`, `curl`), or for Linux
+binary is `Riiplay Converter.app/Contents/MacOS/riiplay-converter`; on Windows `riiplay-converter.exe`, which prints
+nothing since it's a window app, so check the MP4s). Build it yourself with
+`tools/wiiu/converter/build.sh` (macOS, Linux, or Windows in an MSYS2 UCRT64 shell: needs Python 3 with Tk, `cc`, `nasm`, `git`, `curl`), or for Linux
 from any machine with `docker buildx build -f tools/wiiu/converter/Dockerfile -o out .`; the release workflow
 builds and attaches both.
 

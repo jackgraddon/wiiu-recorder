@@ -51,8 +51,8 @@ See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, Riiplay's cont
 
 ## Convert to MP4
 
-**Riiplay Converter** (macOS and Linux): download `riiplay-converter-macos-arm64.zip` or
-`riiplay-converter-linux-<arch>.tar.gz` from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest).
+**Riiplay Converter** (Windows, macOS and Linux): download `riiplay-converter-windows-x64.zip`,
+`riiplay-converter-macos-arm64.zip` or `riiplay-converter-linux-<arch>.tar.gz` from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest).
 Nothing else to install (ffmpeg is inside). Open a recording folder or the SD card's `wiiu-recorder` folder (or drop
 it on the app's icon on a Mac), tick the recordings, choose TV/GamePad, the button overlay and marker clips, and press
 **Convert**. Details in [`docs/wiiu-usage.md`](docs/wiiu-usage.md#riiplay-converter-desktop-app).
