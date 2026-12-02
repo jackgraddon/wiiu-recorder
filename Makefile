@@ -1,4 +1,4 @@
-# Convenience entry points for the Wii U fork. The 3DS build files remain in app/, plugin/, sysmod/.
+# Convenience entry points.
 .PHONY: all test wiiu-plugin wiiu-minimal clean
 
 all: test

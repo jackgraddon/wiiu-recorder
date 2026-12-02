@@ -10,10 +10,10 @@ A gameplay recorder for the Wii U, in two parts:
 - **Riiplay**, a Wii U Menu app for your clip library: browse, play, title, tag and favorite your recordings, in
   the style of the Wii U's own system apps.
 
-It also includes a desktop tool that converts recordings to MP4 for sharing!
+A desktop tool converts recordings to MP4 for sharing.
 
-It started as a fork of [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) and keeps that project's
-model: capture cheaply on the console, store compressed frames on the SD card, convert on a computer.
+Inspired by [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) and built on its model: capture cheaply on
+the console, store compressed frames on the SD card, convert on a computer.
 
 ## What it does
 
@@ -87,11 +87,9 @@ docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Riiplay Conv
 | [`wiiu/plugin/`](wiiu/plugin/) | Capture Plugin (capture, GPU downscale, encoders, writer, audio, Replay, settings, TVii button) |
 | [`wiiu/viewer/`](wiiu/viewer/) | Riiplay (SDL2); `assets/` holds its icon and brand SVGs, `desktop/` builds it for a computer |
 | [`wiiu/tests/`](wiiu/tests/) | Host tests for the recorder state machine |
-| [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0) |
+| [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0), adapted from 3DS Recorder |
 | [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers; `converter/` is the Riiplay Converter desktop app |
 | [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Riiplay design](docs/wiiu-viewer-app-design.md), [Riiplay console checks](docs/wiiu-viewer-test-notes.md) |
-| `app/`, `plugin/`, `sysmod/`, `spike/`, `prep/`, `web/`, `stats/`, `third_party/` | The original 3DS project, kept for reference and attribution |
-| [`README.3ds-upstream.md`](README.3ds-upstream.md) | The upstream 3DS README |
 
 ## Limits
 
@@ -99,13 +97,12 @@ docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Riiplay Conv
 - High resolution can't keep up in the busiest games (Mario Kart 8 races skip about half the TV frames).
 - Replay writes to the SD card continuously (~5 MB/s), so it is off by default.
 
-## Relationship to the original project
+## Credits
 
-A derivative work of 3DS Recorder by BolgarMaxym97, under the [MIT license](LICENSE). That license and the
-notices for bundled third-party components (`third_party/`, `web/vendor/`, `app/assets/fonts/`) are preserved.
-New Wii U code and files use the name `wiiu-recorder`; names in the preserved 3DS tree are left as they were.
-Please report Wii U issues here and 3DS issues to the original project.
+Inspired by [3DS Recorder](https://github.com/BolgarMaxym97/3ds-recorder) by BolgarMaxym97, which is still active
+and worth a look if you have a 3DS. The frame codecs in [`codec/`](codec/) are adapted from it, so its copyright
+notice stays in the [MIT license](LICENSE).
 
 ## License
 
-MIT (see [`LICENSE`](LICENSE)). Third-party components keep their own licenses and notices.
+MIT (see [`LICENSE`](LICENSE)).

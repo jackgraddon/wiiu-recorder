@@ -30,8 +30,7 @@ has no on-screen UI yet; it only maintains lifecycle state. Enabling `CAPTURE_HO
 does not copy or save pixels. See [`wiiu-capture-plan.md`](wiiu-capture-plan.md) before extending the hook.
 
 The build pattern follows the public `example_plugin` Makefile from the WiiUPluginSystem project (LGPL-3.0);
-no WUPS source, headers or binaries are vendored here. They are linked from the installed SDK. The 3DS build instructions for the preserved upstream tree remain in
-[`building.md`](building.md) (upstream 3DS documentation).
+no WUPS source, headers or binaries are vendored here. They are linked from the installed SDK.
 
 ## Docker build (no local toolchain)
 
@@ -51,12 +50,6 @@ Releases: the **Wii U release** workflow (`.github/workflows/wiiu-release.yml`, 
 published release; it can also be run by hand from the Actions tab. The zip is laid out like the SD card: extract
 it to the card's root. Reported hardware results go in
 [`wiiu-hardware-testing.md`](wiiu-hardware-testing.md).
-
-## Upstream 3DS build
-
-The original `app/`, `plugin/` and `sysmod/` targets still build with devkitARM, but they are **reference code
-for this fork** and produce the original 3DS artifacts (`3ds-recorder.cia`, `rec3ds.cxi`, `rec3ds-launch.3gx`).
-See [`building.md`](building.md) for those commands.
 
 ## Local build on macOS (preferred over CI)
 
