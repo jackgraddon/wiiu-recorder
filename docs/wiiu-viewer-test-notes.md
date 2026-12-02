@@ -49,7 +49,7 @@ Behaviour
 - [ ] Tapped footer prompts (Play, Options, ...) show a pressed-in pill for a moment.
 - [ ] Switching Library / Clips / Favorites / Settings fades quickly from white on both screens.
 
-## Replaii name, icon and splash (2026-12-01)
-- [ ] Wii U Menu shows the app as "Replaii" with the red TV icon (the Menu may need a restart to refresh its icon cache).
-- [ ] The start-up wait shows the Replaii splash on the TV and GamePad instead of a grey screen.
-- [ ] Header reads "Replaii"; Settings > About says "Replaii".
+## Riiplay name, icon and splash (2026-12-01)
+- [ ] Wii U Menu shows the app as "Riiplay" with the red TV icon (the Menu may need a restart to refresh its icon cache).
+- [ ] The start-up wait shows the Riiplay splash on the TV and GamePad instead of a grey screen.
+- [ ] Header reads "Riiplay"; Settings > About says "Riiplay".

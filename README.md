@@ -1,13 +1,13 @@
-<p align="center"><img src="wiiu/viewer/assets/brand/splash-tv.png" alt="Replaii" width="640"></p>
+<p align="center"><img src="wiiu/viewer/assets/brand/splash-tv.png" alt="Riiplay" width="640"></p>
 
-# Replaii
+# Riiplay
 
 A gameplay recorder for the Wii U, in two parts:
 
 - **Capture Plugin**, an [Aroma](https://aroma.foryour.cafe/) plugin that records the TV and GamePad screens with
   sound while you play and saves the recordings to the SD card. A Replay buffer lets you save the last 15 s to
   2 min after something happens.
-- **Replaii**, a Wii U Menu app for your clip library: browse, play, title, tag and favorite your recordings, in
+- **Riiplay**, a Wii U Menu app for your clip library: browse, play, title, tag and favorite your recordings, in
   the style of the Wii U's own system apps.
 
 It also includes a desktop tool that converts recordings to MP4 for sharing!
@@ -26,12 +26,12 @@ model: capture cheaply on the console, store compressed frames on the SD card, c
   Mario Kart 8 at 200cc the game stays at ~58-59 fps while recording, with ~1% of TV frames skipped.
 - **Settings in the Aroma menu** (L + D-pad Down + Minus): combos, frame rate (10/15/20 fps), resolution
   (Standard 640x360 or High 960x540 TV), quality (Fast, Smaller, Lossless), screens, Replay length and more.
-- **Replaii**: a library on the GamePad (All Recordings, Clips, Favorites; sort and filter by game or tag) with
+- **Riiplay**: a library on the GamePad (All Recordings, Clips, Favorites; sort and filter by game or tag) with
   the selected recording's details on the TV; title, tag, favorite or delete recordings; play the TV video on the
   TV and the GamePad video on the GamePad, with a draggable playhead and marker jumps. Touch or buttons
   throughout, light and dark themes.
 - **TVii button** (experimental): the plugin can put the Nintendo TVii icon back on the Wii U Menu and open
-  Replaii from it, patched in memory only (nothing is written to system storage).
+  Riiplay from it, patched in memory only (nothing is written to system storage).
 - **MP4 conversion** on a computer, with the recording's title, game and tags in the MP4's metadata, optional
   button overlay and marker clips.
 
@@ -42,20 +42,20 @@ Recordings are folders of 5-second `.rwu` parts in `sd:/wiiu-recorder/` (format:
 
 1. Extract `wiiu-recorder-sd.zip` to the root of the SD card. It holds both parts, laid out like the card:
    `wiiu/environments/aroma/plugins/wiiu-recorder.wps` (Capture Plugin) and `wiiu/apps/wiiu-recorder-viewer.wuhb`
-   (Replaii). Or copy the two files there yourself.
-2. Reboot the console. Replaii appears on the Wii U Menu.
+   (Riiplay). Or copy the two files there yourself.
+2. Reboot the console. Riiplay appears on the Wii U Menu.
 3. In a game, press **R + right stick click** to start/stop recording (**L + right stick click** saves a Replay
    clip when Replay is on). Wii Remotes: hold **1 + 2 + Down** to record, **1 + 2** to save a clip.
 
-See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, Replaii's controls and converting to MP4.
+See [`docs/wiiu-usage.md`](docs/wiiu-usage.md) for every setting, Riiplay's controls and converting to MP4.
 
 ## Convert to MP4
 
-**Replaii Converter** (macOS and Linux): download `replaii-converter-macos-arm64.zip` or
-`replaii-converter-linux-<arch>.tar.gz` from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest).
+**Riiplay Converter** (macOS and Linux): download `riiplay-converter-macos-arm64.zip` or
+`riiplay-converter-linux-<arch>.tar.gz` from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest).
 Nothing else to install (ffmpeg is inside). Open a recording folder or the SD card's `wiiu-recorder` folder (or drop
 it on the app's icon on a Mac), tick the recordings, choose TV/GamePad, the button overlay and marker clips, and press
-**Convert**. Details in [`docs/wiiu-usage.md`](docs/wiiu-usage.md#replaii-converter-desktop-app).
+**Convert**. Details in [`docs/wiiu-usage.md`](docs/wiiu-usage.md#riiplay-converter-desktop-app).
 
 From a checkout (needs a C compiler and ffmpeg), copy the recording folder from the SD card, then:
 
@@ -66,16 +66,16 @@ python3 tools/wiiu/rwu2mp4.py path/to/recording/ --buttons --markers=20       # 
 
 ## Build
 
-Requires devkitPro (devkitPPC, wut, WUPS, libfunctionpatcher, libnotifications; SDL2 for Replaii).
+Requires devkitPro (devkitPPC, wut, WUPS, libfunctionpatcher, libnotifications; SDL2 for Riiplay).
 
 ```sh
 make test                                   # host tests, no Wii U toolchain needed
 make -C wiiu/plugin CAPTURE_HOOK=1          # Capture Plugin: wiiu/plugin/wiiu-recorder.wps
-make -C wiiu/viewer                         # Replaii: wiiu/viewer/wiiu-recorder-viewer.wuhb
-make -C wiiu/viewer/desktop run             # Replaii on a Mac/PC (keyboard = GamePad), for UI work
+make -C wiiu/viewer                         # Riiplay: wiiu/viewer/wiiu-recorder-viewer.wuhb
+make -C wiiu/viewer/desktop run             # Riiplay on a Mac/PC (keyboard = GamePad), for UI work
 make -C wiiu/viewer/desktop icons brand     # redraw the column icons, app icon and splash from their SVGs
-tools/wiiu/converter/build.sh               # Replaii Converter for this Mac/Linux PC: dist/converter/*.zip|tar.gz
-docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Replaii Converter for Linux, from any machine
+tools/wiiu/converter/build.sh               # Riiplay Converter for this Mac/Linux PC: dist/converter/*.zip|tar.gz
+docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Riiplay Converter for Linux, from any machine
 ```
 
 [`docs/wiiu-building.md`](docs/wiiu-building.md) covers the toolchain and installing over FTP.
@@ -85,11 +85,11 @@ docker buildx build -f tools/wiiu/converter/Dockerfile -o out .   # Replaii Conv
 | Path | Role |
 |---|---|
 | [`wiiu/plugin/`](wiiu/plugin/) | Capture Plugin (capture, GPU downscale, encoders, writer, audio, Replay, settings, TVii button) |
-| [`wiiu/viewer/`](wiiu/viewer/) | Replaii (SDL2); `assets/` holds its icon and brand SVGs, `desktop/` builds it for a computer |
+| [`wiiu/viewer/`](wiiu/viewer/) | Riiplay (SDL2); `assets/` holds its icon and brand SVGs, `desktop/` builds it for a computer |
 | [`wiiu/tests/`](wiiu/tests/) | Host tests for the recorder state machine |
 | [`codec/`](codec/) | Frame codecs shared by the plugin, the Viewer and the tools (q565 lossless, c420 4:2:0) |
-| [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers; `converter/` is the Replaii Converter desktop app |
-| [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Replaii design](docs/wiiu-viewer-app-design.md), [Replaii console checks](docs/wiiu-viewer-test-notes.md) |
+| [`tools/wiiu/`](tools/wiiu/) | `rwu2raw` decoder, `rwu2mp4.py` converter, log and frame receivers; `converter/` is the Riiplay Converter desktop app |
+| [`docs/`](docs/) | [Usage](docs/wiiu-usage.md), [building](docs/wiiu-building.md), [hardware test log](docs/wiiu-hardware-testing.md), [roadmap](docs/wiiu-roadmap.md), [Riiplay design](docs/wiiu-viewer-app-design.md), [Riiplay console checks](docs/wiiu-viewer-test-notes.md) |
 | `app/`, `plugin/`, `sysmod/`, `spike/`, `prep/`, `web/`, `stats/`, `third_party/` | The original 3DS project, kept for reference and attribution |
 | [`README.3ds-upstream.md`](README.3ds-upstream.md) | The upstream 3DS README |
 

@@ -8,7 +8,7 @@
 3. Press the combo again to stop. Recordings also stop automatically after the configured length, before a file
    reaches the FAT32 size limit, or when you close the game (the file is finished first).
 4. Recordings are saved as folders: `sd:/wiiu-recorder/<title id>-<time>/part-0001.rwu, part-0002.rwu, ...`
-   (5-second parts). Convert them with the [Replaii Converter](#replaii-converter-desktop-app) app, or from a
+   (5-second parts). Convert them with the [Riiplay Converter](#riiplay-converter-desktop-app) app, or from a
    checkout (needs `cc` and `ffmpeg`):
 
    ```sh
@@ -17,15 +17,15 @@
 
    Older single `.rwu` files still convert the same way.
 
-## Replaii Converter (desktop app)
+## Riiplay Converter (desktop app)
 
 A small app for macOS (Apple silicon) and Linux (x86_64, arm64) that converts recordings to MP4, with its own
 ffmpeg inside. Download it from the [latest release](https://github.com/jackgraddon/wiiu-recorder/releases/latest):
 
-- **macOS**: unzip `replaii-converter-macos-arm64.zip` and move **Replaii Converter** to Applications. It isn't
+- **macOS**: unzip `riiplay-converter-macos-arm64.zip` and move **Riiplay Converter** to Applications. It isn't
   notarized, so the first time right-click it → **Open** → **Open** (or run
-  `xattr -dr com.apple.quarantine "/Applications/Replaii Converter.app"`).
-- **Linux**: `tar xzf replaii-converter-linux-x64.tar.gz` (or `-arm64`), then run `replaii-converter/replaii-converter`.
+  `xattr -dr com.apple.quarantine "/Applications/Riiplay Converter.app"`).
+- **Linux**: `tar xzf riiplay-converter-linux-x64.tar.gz` (or `-arm64`), then run `riiplay-converter/riiplay-converter`.
   Needs glibc 2.35+ (Ubuntu 22.04, Debian 12, Fedora 36 or newer).
 
 Then:
@@ -35,14 +35,14 @@ Then:
 2. Pick recordings in the list (shift/cmd/ctrl-click for several); it shows each one's game, title, length and screens.
 3. Choose the options: **TV** and/or **GamePad** (one MP4 each), **Show GamePad buttons on the TV video**
    (`--buttons`), and **Also cut a clip at each marker** with how many seconds before it (`--markers=N`; markers
-   added in Replaii count too). MP4s are saved next to each recording, or wherever **Save To…** points.
+   added in Riiplay count too). MP4s are saved next to each recording, or wherever **Save To…** points.
 4. **Convert**. The bar shows progress per recording and the log what was written; **Show MP4s** opens the folder.
 
-The MP4s are the same as `rwu2mp4.py` makes: H.264 (CRF 18) with AAC sound, and the title, game and tags from Replaii
+The MP4s are the same as `rwu2mp4.py` makes: H.264 (CRF 18) with AAC sound, and the title, game and tags from Riiplay
 in the metadata. Converting from the SD card works but is slow; copy the folders to the computer first for speed.
 
-`replaii-converter --convert FOLDER [--buttons] [--markers=N]` converts without the window (Linux; on a Mac the
-binary is `Replaii Converter.app/Contents/MacOS/replaii-converter`). Build it yourself with
+`riiplay-converter --convert FOLDER [--buttons] [--markers=N]` converts without the window (Linux; on a Mac the
+binary is `Riiplay Converter.app/Contents/MacOS/riiplay-converter`). Build it yourself with
 `tools/wiiu/converter/build.sh` (macOS or Linux: needs Python 3 with Tk, `cc`, `nasm`, `git`, `curl`), or for Linux
 from any machine with `docker buildx build -f tools/wiiu/converter/Dockerfile -o out .`; the release workflow
 builds and attaches both.
@@ -98,7 +98,7 @@ Menu names are kept short (v0.8.1); this table says what each one does.
 | Record inputs | Stores GamePad buttons/sticks with each frame (drawn with `--buttons`) | on / off | on |
 | Pre-warm SD | Does the ~10 s / 20 MB SD warm-up in the background ~15 s after a game starts, so the first recording starts instantly | on / off | off |
 | Debug log | Writes `sd:/wiiu-recorder/wiiu-recorder.log` (useful for bug reports) | on / off | off |
-| TVii icon opens Replaii | Shows the Nintendo TVii icon on the Wii U Menu and makes it open the viewer app. Takes effect the next time the Wii U Menu starts. **Tested only on firmware 5.5.2 USA — use at your own risk** (see below) | on / off | off |
+| TVii icon opens Riiplay | Shows the Nintendo TVii icon on the Wii U Menu and makes it open the viewer app. Takes effect the next time the Wii U Menu starts. **Tested only on firmware 5.5.2 USA — use at your own risk** (see below) | on / off | off |
 | Speed test | Diagnostic: turns off parts of the capture pipeline; resets on reboot | Off / Copy only / Copy + scale / Old copy / Ctx switch / No texture / 8-bit | Off |
 | SD speed test | Runs once before the next recording (~30 s), result shown on screen | turn on | off |
 | Reset settings | Resets everything to defaults when the menu closes | turn on | off |
@@ -125,10 +125,10 @@ Menu names are kept short (v0.8.1); this table says what each one does.
   screen can't be set up, a notification says so and the other screen is still recorded.
 - Source formats supported: R10G10B10A2, RGBA8 and sRGB RGBA8 TV buffers without MSAA.
 
-## TVii icon → Replaii (optional, experimental)
+## TVii icon → Riiplay (optional, experimental)
 
-With **TVii icon opens Replaii** on, the plugin re-shows the Nintendo TVii icon on the Wii U Menu and tapping it
-opens Replaii (`sd:/wiiu/apps/wiiu-recorder-viewer.wuhb`) instead of the discontinued TVii.
+With **TVii icon opens Riiplay** on, the plugin re-shows the Nintendo TVii icon on the Wii U Menu and tapping it
+opens Riiplay (`sd:/wiiu/apps/wiiu-recorder-viewer.wuhb`) instead of the discontinued TVii.
 
 - Everything happens in memory while the Wii U Menu runs; nothing on the console's system storage is changed.
   Turning the setting off (and restarting the Menu) puts everything back.
@@ -137,7 +137,7 @@ opens Replaii (`sd:/wiiu/apps/wiiu-recorder-viewer.wuhb`) instead of the discont
 - **Tested only on firmware 5.5.2 USA.** Other versions or regions may not show the icon, or in the worst case
   could freeze the Wii U Menu at start-up; if that happens, turn the setting off from the plugin menu or delete
   `wiiu-recorder.wps` from the SD card on a computer.
-- Started this way, Replaii opens without its splash screen.
+- Started this way, Riiplay opens without its splash screen.
 
 ## Viewer app (optional)
 
