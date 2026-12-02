@@ -6,7 +6,7 @@
 FROM ubuntu:22.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential nasm curl git xz-utils \
-      ca-certificates pkg-config python3 python3-venv python3-tk binutils && rm -rf /var/lib/apt/lists/*
+      ca-certificates pkg-config python3 python3-venv python3-tk libpython3.10 binutils && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # ffmpeg first, so changing the app does not rebuild it.
 COPY tools/wiiu/converter/build-ffmpeg.sh tools/wiiu/converter/
