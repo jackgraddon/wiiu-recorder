@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Replaii Converter: a small desktop app (macOS, Linux) that turns wiiu-recorder recordings into MP4s.
+"""Riiplay Converter: a small desktop app (macOS, Linux) that turns wiiu-recorder recordings into MP4s.
 
 Pick a recording folder, a .rwu file, or the whole wiiu-recorder folder from the SD card (or drop one on the app's
 icon), tick the recordings, choose the options and press Convert. It runs tools/wiiu/rwu2mp4.py, with rwu2raw and a
 small ffmpeg bundled inside the app (see build.sh). From a checkout it also runs as a script:
 
-    python3 tools/wiiu/converter/replaii_converter.py [FOLDER]    # needs Tk, a C compiler and ffmpeg on PATH
+    python3 tools/wiiu/converter/riiplay_converter.py [FOLDER]    # needs Tk, a C compiler and ffmpeg on PATH
 """
 import queue
 import subprocess
@@ -18,7 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rwu2mp4  # noqa: E402
 
-APP = "Replaii Converter"
+APP = "Riiplay Converter"
 VERSION = "1.0.0"
 
 

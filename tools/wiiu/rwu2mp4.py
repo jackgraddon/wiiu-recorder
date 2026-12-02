@@ -7,7 +7,7 @@
 --buttons draws the recorded GamePad buttons and sticks onto the TV video (recordings from v0.2.0 on).
 --markers[=SECONDS] also cuts a clip around each marker added while recording (v0.3.6+): the SECONDS before the
 marker (default 30) plus 2 s after, as <name>-tv-mark1.mp4, ... Marker times are always printed. Markers come from
-the recording itself and from info.txt (so ones added later in Replaii count too).
+the recording itself and from info.txt (so ones added later in Riiplay count too).
 
 Builds tools/wiiu/rwu2raw.c (with the upstream codec) into dist/rwu2raw on first use, decodes the recording to
 raw RGB565 frames, and pipes them to ffmpeg (H.264, CRF 18). See rwu2raw.c for the .rwu layout.
@@ -20,7 +20,7 @@ from pathlib import Path
 import os
 import threading
 
-# The Replaii Converter app (tools/wiiu/converter) runs this module frozen, with rwu2raw and ffmpeg bundled next to it.
+# The Riiplay Converter app (tools/wiiu/converter) runs this module frozen, with rwu2raw and ffmpeg bundled next to it.
 BUNDLE = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else None
 REPO = Path(__file__).resolve().parents[2]
 TOOL = Path(os.environ.get("RWU2RAW") or (BUNDLE / "rwu2raw" if BUNDLE else REPO / "dist" / "rwu2raw"))
@@ -113,7 +113,7 @@ def read_info(src):
 
 
 def info_marks(src):
-    """Markers in info.txt (milliseconds; also the ones added in Replaii), in seconds."""
+    """Markers in info.txt (milliseconds; also the ones added in Riiplay), in seconds."""
     out = []
     for v in read_info(src).get("markers", "").split(","):
         try:

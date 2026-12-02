@@ -1,4 +1,4 @@
-# PyInstaller spec for the Replaii Converter app; run through build.sh, which sets BIN_DIR (rwu2raw + ffmpeg).
+# PyInstaller spec for the Riiplay Converter app; run through build.sh, which sets BIN_DIR (rwu2raw + ffmpeg).
 import os
 import sys
 
@@ -6,16 +6,16 @@ HERE = os.path.dirname(os.path.abspath(SPEC))
 BIN = os.environ["BIN_DIR"]
 VERSION = os.environ.get("APP_VERSION", "1.0.0")
 
-a = Analysis([os.path.join(HERE, "replaii_converter.py")], pathex=[os.path.dirname(HERE)],
+a = Analysis([os.path.join(HERE, "riiplay_converter.py")], pathex=[os.path.dirname(HERE)],
              binaries=[(os.path.join(BIN, "rwu2raw"), "."), (os.path.join(BIN, "ffmpeg"), ".")],
              excludes=["numpy", "PIL"])
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="replaii-converter", console=False,
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="riiplay-converter", console=False,
           argv_emulation=False, strip=False, upx=False)
-coll = COLLECT(exe, a.binaries, a.datas, name="replaii-converter", strip=False, upx=False)
+coll = COLLECT(exe, a.binaries, a.datas, name="riiplay-converter", strip=False, upx=False)
 
 if sys.platform == "darwin":
-    app = BUNDLE(coll, name="Replaii Converter.app", bundle_identifier="com.jackgraddon.replaii-converter",
+    app = BUNDLE(coll, name="Riiplay Converter.app", bundle_identifier="com.jackgraddon.riiplay-converter",
                  version=VERSION,
                  info_plist={
                      "CFBundleShortVersionString": VERSION,

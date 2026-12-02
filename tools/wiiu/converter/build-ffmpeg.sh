@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a small, self-contained ffmpeg for the Replaii Converter app: x264 and ffmpeg from source, statically linked
+# Build a small, self-contained ffmpeg for the Riiplay Converter app: x264 and ffmpeg from source, statically linked
 # (only the system C library is linked dynamically), with just what rwu2mp4.py uses: raw RGB565 video and s16be PCM in,
 # H.264 (libx264) + AAC out to MP4, and MP4 back in for the marker clips. About 6 MB instead of ~80 MB.
 #

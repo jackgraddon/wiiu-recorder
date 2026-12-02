@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the Replaii Converter app for this machine (macOS or Linux) into dist/converter/:
-#   macOS: replaii-converter-macos-<arch>.zip   (Replaii Converter.app)
-#   Linux: replaii-converter-linux-<arch>.tar.gz (replaii-converter/ folder; run ./replaii-converter)
+# Build the Riiplay Converter app for this machine (macOS or Linux) into dist/converter/:
+#   macOS: riiplay-converter-macos-<arch>.zip   (Riiplay Converter.app)
+#   Linux: riiplay-converter-linux-<arch>.tar.gz (riiplay-converter/ folder; run ./riiplay-converter)
 #
 #     tools/wiiu/converter/build.sh            # needs python3 with Tk, cc, make, nasm, curl, git
 #
@@ -15,7 +15,7 @@ HERE="$REPO/tools/wiiu/converter"
 OUT="$REPO/dist/converter"
 BIN="$OUT/bin"
 PYTHON=${PYTHON:-python3}
-VERSION=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$HERE/replaii_converter.py")
+VERSION=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$HERE/riiplay_converter.py")
 ARCH=$(uname -m); [ "$ARCH" = aarch64 ] && ARCH=arm64; [ "$ARCH" = x86_64 ] && ARCH=x64
 mkdir -p "$BIN"
 
@@ -29,16 +29,16 @@ fi
 "$PYTHON" -c "import tkinter" || { echo "this python has no Tk (macOS: brew install python-tk; Linux: python3-tk)"; exit 1; }
 [ -x "$OUT/venv/bin/pyinstaller" ] || { "$PYTHON" -m venv "$OUT/venv" && "$OUT/venv/bin/pip" install -q pyinstaller; }
 BIN_DIR="$BIN" APP_VERSION="$VERSION" "$OUT/venv/bin/pyinstaller" --noconfirm --clean \
-  --distpath "$OUT/app" --workpath "$OUT/work" "$HERE/replaii-converter.spec"
+  --distpath "$OUT/app" --workpath "$OUT/work" "$HERE/riiplay-converter.spec"
 
 cd "$OUT/app"
 if [ "$(uname)" = Darwin ]; then
-  "Replaii Converter.app/Contents/MacOS/replaii-converter" --self-test
-  PKG="$OUT/replaii-converter-macos-$ARCH.zip"
-  rm -f "$PKG" && ditto -c -k --keepParent "Replaii Converter.app" "$PKG"
+  "Riiplay Converter.app/Contents/MacOS/riiplay-converter" --self-test
+  PKG="$OUT/riiplay-converter-macos-$ARCH.zip"
+  rm -f "$PKG" && ditto -c -k --keepParent "Riiplay Converter.app" "$PKG"
 else
-  replaii-converter/replaii-converter --self-test
-  PKG="$OUT/replaii-converter-linux-$ARCH.tar.gz"
-  tar czf "$PKG" replaii-converter
+  riiplay-converter/riiplay-converter --self-test
+  PKG="$OUT/riiplay-converter-linux-$ARCH.tar.gz"
+  tar czf "$PKG" riiplay-converter
 fi
 echo "wrote $PKG ($(du -h "$PKG" | cut -f1))"

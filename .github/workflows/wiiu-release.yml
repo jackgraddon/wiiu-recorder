@@ -1,6 +1,6 @@
-# The Wii U download: one zip laid out like the SD card (plugin + Replaii viewer app). Extract it to the root of the
+# The Wii U download: one zip laid out like the SD card (plugin + Riiplay viewer app). Extract it to the root of the
 # SD card. Built for every published release (attached as an asset) and on demand (as a workflow artifact).
-# Also the Replaii Converter desktop app (recordings to MP4) for macOS and Linux, attached the same way.
+# Also the Riiplay Converter desktop app (recordings to MP4) for macOS and Linux, attached the same way.
 name: Wii U release
 
 on:
@@ -37,13 +37,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build the Replaii Converter (Docker, Ubuntu 22.04)
+      - name: Build the Riiplay Converter (Docker, Ubuntu 22.04)
         run: docker buildx build --file tools/wiiu/converter/Dockerfile --output type=local,dest=out .
-      - run: ls -la out && tar tzf out/replaii-converter-linux-*.tar.gz | head
+      - run: ls -la out && tar tzf out/riiplay-converter-linux-*.tar.gz | head
       - uses: actions/upload-artifact@v4
         with:
           name: converter-${{ matrix.runner }}
-          path: out/replaii-converter-linux-*.tar.gz
+          path: out/riiplay-converter-linux-*.tar.gz
           if-no-files-found: error
 
   converter-macos:
@@ -54,12 +54,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: brew install nasm
-      - name: Build the Replaii Converter app
+      - name: Build the Riiplay Converter app
         run: PYTHON=python tools/wiiu/converter/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: converter-macos
-          path: dist/converter/replaii-converter-macos-*.zip
+          path: dist/converter/riiplay-converter-macos-*.zip
           if-no-files-found: error
 
   release-asset:
@@ -76,4 +76,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" wiiu-recorder-sd.zip replaii-converter-*.zip replaii-converter-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" wiiu-recorder-sd.zip riiplay-converter-*.zip riiplay-converter-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"

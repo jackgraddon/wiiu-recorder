@@ -1,8 +1,8 @@
-# Linux build of the Replaii Converter app (x86_64 or arm64, whatever the build platform is):
+# Linux build of the Riiplay Converter app (x86_64 or arm64, whatever the build platform is):
 #
 #     docker buildx build --file tools/wiiu/converter/Dockerfile --output type=local,dest=out .
 #
-# writes out/replaii-converter-linux-<arch>.tar.gz. Ubuntu 22.04, so it runs on glibc 2.35 and newer.
+# writes out/riiplay-converter-linux-<arch>.tar.gz. Ubuntu 22.04, so it runs on glibc 2.35 and newer.
 FROM ubuntu:22.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential nasm curl git xz-utils \
@@ -16,4 +16,4 @@ COPY tools/wiiu tools/wiiu
 RUN FFMPEG_BIN=/ffmpeg/ffmpeg tools/wiiu/converter/build.sh
 
 FROM scratch
-COPY --from=build /src/dist/converter/replaii-converter-linux-*.tar.gz /
+COPY --from=build /src/dist/converter/riiplay-converter-linux-*.tar.gz /
